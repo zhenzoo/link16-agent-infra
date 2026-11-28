@@ -1,22 +1,53 @@
-"""Adapter for the writing policy owned by the user's claude-config checkout."""
-from functools import lru_cache
-import importlib.util
+"""Apply Link16's shared text checks at delivery and product boundaries."""
 from pathlib import Path
+import re
 
-
-@lru_cache(maxsize=1)
-def checker():
-    path = Path.home() / ".claude-personal" / "scripts" / "text_lint.py"
-    if not path.is_file():
-        raise ValueError(f"缺少项目主号使用的文字检查器：{path}。请安装已审定的用户级检查器。")
-    spec = importlib.util.spec_from_file_location("link16_user_text_lint", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from text_lint import PARSERS, inspect
 
 
 def problems(text, fmt="markdown"):
-    return checker().inspect(text, fmt)
+    return inspect(text, fmt)
+
+
+def stop_feedback(text):
+    review = []
+    errors = inspect(text, review=review)
+    if errors:
+        return {"decision": "block", "reason": "text-lint\n" + "\n".join(errors[:12])}
+    if review:
+        return {"systemMessage": "\n".join(review[:4])}
+    return {}
+
+
+def file_feedback(tool, args, cwd):
+    if tool not in {"apply_patch", "Edit", "Write"}:
+        return {}
+    paths = []
+    if isinstance(args, dict):
+        paths.extend(args.get(k) for k in ("path", "file_path"))
+        patch = args.get("patch") or args.get("input") or args.get("command") or ""
+    else:
+        patch = args
+    if isinstance(patch, str):
+        paths.extend(re.findall(r"^\*\*\* (?:Update File|Add File|Move to): (.+)$", patch, re.M))
+    errors, review = [], []
+    for name in dict.fromkeys(p.strip() for p in paths if isinstance(p, str) and p.strip()):
+        path = Path(cwd or ".") / name
+        fmt = PARSERS.get(path.suffix.lower())
+        if not fmt or not path.is_file():
+            continue
+        notes = []
+        try:
+            issues = inspect(path.read_text(encoding="utf-8-sig"), fmt, review=notes)
+        except (OSError, UnicodeError):
+            issues = ["无法读取刚写入的文本，请检查编码和路径。"]
+        errors.extend(f"{path.name} · {issue}" for issue in issues)
+        review.extend(f"{path.name} · {note}" for note in notes)
+    if errors:
+        return {"decision": "block", "reason": "text-lint · 文件已写入，请修订。\n" + "\n".join(errors[:12])}
+    if review:
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n".join(review[:4])}}
+    return {}
 
 
 def require_text(text, fmt="markdown"):

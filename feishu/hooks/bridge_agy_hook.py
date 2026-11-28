@@ -312,6 +312,13 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
         _emit({"decision": "stop"})
         return
 
+    if term_reason == "NO_TOOL_CALL" and not continuation_active:
+        from user_text import problems
+        issues = problems(answer["text"])
+        if issues:
+            _emit({"decision": "continue", "reason": "text-lint\n" + "\n".join(issues[:12])})
+            return
+
     try:
         _append_outbox(sd, bot, answer)
         if cid:
@@ -331,6 +338,16 @@ def main() -> int:
     event = str(inp.get("hookEventName") or "")
     bot = os.environ.get("FEISHU_BRIDGE_SESSION")
     if not bot:
+        if (event == "Stop" and inp.get("transcriptPath") and
+                inp.get("terminationReason", "NO_TOOL_CALL") == "NO_TOOL_CALL" and
+                not inp.get("continuationActive") and not bridge_env.nested_agent(inp)):
+            from user_text import problems
+            _, final = agy_events.build_answer_record(inp["transcriptPath"],
+                                                      conversation_id=str(inp.get("conversationId") or ""))
+            issues = problems(final["text"])
+            if issues:
+                _emit({"decision": "continue", "reason": "text-lint\n" + "\n".join(issues[:12])})
+                return 0
         _noop(event)
         return 0
     if bridge_env.nested_agent(inp):

@@ -10,6 +10,12 @@ url: ""
 
 ## 🔵 feishu —— 飞书桥（`feishu/`）
 
+### 通用文字检查
+
+`python feishu/text_lint.py 草稿.md --review` 检查 Markdown、文本或 HTML，按位置返回问题。出口码 1 表示硬错误。长段提醒保留出口码 0，作者判断是否按证据、判断或行动另起段落。直接终端的 Codex Stop 复核答复，PostToolUse 复核补丁写入的文稿。飞书发送入口在拆卡前检查完整正文。项目在此基础上验证自己的数据、链接和规格。
+
+从标准输入使用 `--format markdown --emit` 可原样输出合规稿件。`--write 文件名` 只在检查通过后替换目标。跨机验收从同一提交运行 `python -m pytest -q tests/test_text_lint.py`，再用本机已安装的钩子测短答、密集列表、分层稿、长引文和坏表格。保留预期结果和实测结果，区分离线检查与真实投递。
+
 跨仓工作台入口是[主动工作流程](docs/SOP-150-proactive-agent-loop.md)和[调度 TASTE](docs/TASTE-010-proactive-dispatch.md)。`feishu/proactive_dispatch.py` 按目标机器检查、派单、查回执；`feishu/proactive_scanner.py` 从工作包生成审阅页；`feishu/proactive_report.py` 为额外的本人完工通知预览、发送和回读交互卡片。
 
 | 工具 | 职责 | 怎么调 |
