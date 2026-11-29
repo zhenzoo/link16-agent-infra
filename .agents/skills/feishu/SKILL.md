@@ -92,6 +92,7 @@ description: Link16 飞书/Lark 统一入口。用于读取任何飞书文档、
 | 飞书桥切换 Codex effort | 主人发 `/effort medium|high|xhigh` 保存当前 profile 的新会话默认，空闲会话同时切换并核验。智能体用 `python feishu/bridge_effort_cli.py medium|high|xhigh` 仅选择一次性下一回合，不改默认、不跨 `/new` |
 | 看门狗状态 | `python feishu/bridge_watchdog.py status` |
 | 查看或设置 cron | `python feishu/bridge_cron.py board`；详情读 `docs/ARCH-150-agent-cron.md` |
+| 在飞书网页转发已签原卡 | 业务原作者按下方「网页转发原卡」办理，并从实际收件人的私聊验收。 |
 | 审计 bot 权限 | `python feishu/bridge_scope_audit.py --all-env` |
 | 注册 bot | 先读 SOP-120/121，按用户模型/CWD和当前企业登记派生profile/名称/群，再 `register_feishu_app.py ... --dry-run`；已有明确创建授权即可加 `--background` 执行，不重复问许可。首个确认预填权限，已齐不再要求后台勾选 |
 | 企业新注册本人授权 | Monitor 自动请求与 SDK 相同的用户权限，认主后对本应用验本人、全量同意和姓名。手工恢复用 `python feishu/personnel_authorization.py --bot <bot> --registration-scopes --state <本任务目录> --background`。单独排查已有应用时用 `--capability`，加 `--check` 可仅核现状。 |
@@ -99,6 +100,12 @@ description: Link16 飞书/Lark 统一入口。用于读取任何飞书文档、
 | 已有 bot 改名 / 查后台链接 / 改名后新名不识别 | 先读 SOP-125；`python feishu/rename_bot.py plan --bot <原名或别名> --name <准确新名> --out feishu/_state/bot-renames/<本次操作>.json`，按状态给 console_url、watch 或 apply，最后 verify |
 
 表中没有的操作先读 `TOOLS.md`，不要另造脚本。
+
+### 网页转发原卡
+
+1. 本人确认原卡和实际收件人后，由原单指定的一位投递人在本人已登录且有权转发的飞书网页办理。核对租户与当前用户，用企业通讯录确认实名。送审时核对审核人；正式投递时核对最终收件人。
+2. 在来源原聊按消息编号或位置打开已签卡片，先到目标私聊查重。已有同版消息就验收该条。经办人具备该网页操作授权且原卡允许转发时，选择「转发」，核对唯一收件人，发送一次。结果不明时先查原聊。页面报错或限制转发时，记录原提示并交原单处理。应用 API 的权限由原应用独立核实。
+3. 在目标私聊打开新消息，核对发送人、卡片正文、表格、链接和配图。原单已配备 `feishu/proactive_message_review.py` 的采购业务使用 `--card-mid <原卡编号> --chat-id <实际私聊> --web-forward --verify-mid <新消息编号>` 只读验收，沿用原业务编号、通讯录及签稿资料。图片标识变化时逐张比对原图字节。验收通过后原作者按实际收件人登记送审或送达，主号核原单回执。
 
 ### 带评论改稿：先用现有批改工具
 
