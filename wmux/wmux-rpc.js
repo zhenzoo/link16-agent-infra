@@ -320,16 +320,19 @@ async function main() {
       }
       let started = false, written = "", n = 0;
       try {
-        await sendChunk(BP_START);
-        started = true;
         const characters = Array.from(WIN32_INPUT ? text.replace(/\r\n/g, "\n") : text);
-        for (let i = 0; i < characters.length; i += CHUNK) {
-          const chunk = characters.slice(i, i + CHUNK).join("");
-          await sendChunk(chunk);
-          written += chunk; n++; await sleep(DELAY);
+        const totalChunks = Math.max(1, Math.ceil(characters.length / CHUNK));
+        for (let idx = 0; idx < totalChunks; idx++) {
+          const chunk = characters.slice(idx * CHUNK, (idx + 1) * CHUNK).join("");
+          const isFirst = idx === 0;
+          const isLast = idx === totalChunks - 1;
+          const wire = (isFirst ? BP_START : "") + chunk + (isLast ? BP_END : "");
+          await sendChunk(wire);
+          written += chunk;
+          n++;
+          started = !isLast;
+          if (!isLast) await sleep(DELAY);
         }
-        await sendChunk(BP_END);
-        started = false;
       } catch (error) {
         if (!started && !written && error.fromServer) error.handoff = "not_written";
         if (started) { try { await sendChunk(BP_END); } catch {} }

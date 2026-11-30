@@ -1058,10 +1058,14 @@ def _prepare_tui_text(bot_name, message_id, text, *, runtime_bot=None):
         reason = "含制表符 TAB·内联会损坏"
     elif _cmdline_units(text) > SEND_MAX_CHARS:
         reason = "超长·内联会撑爆命令行上限"
-    elif (sys.platform == 'win32' and runtime_bot and agent_runtime.uses_app_server(runtime_bot)
+    elif (sys.platform == 'win32' and runtime_bot
+          and (agent_runtime.uses_app_server(runtime_bot)
+               or agent_runtime.runtime_name(runtime_bot) == 'agy')
           and ('\n' in text or '\r' in text or len(text) > 512)):
         # Windows Codex treats pasted newlines as editor keystrokes and can
-        # continue Markdown quotes. Submit a one-line reference to the verbatim body.
+        # continue Markdown quotes; Windows Antigravity CLI (agy) turns raw
+        # pasted newlines into literal `[13;5u` tokens and risks paste timeouts
+        # on long multi-chunk bodies. Submit a one-line reference instead.
         reason = "多行或长消息按编号保存，直接提交原文引用"
     if not reason:
         return text, ""
@@ -1084,8 +1088,14 @@ def _prepare_tui_text(bot_name, message_id, text, *, runtime_bot=None):
 
 
 def wmux(*cmd_args):
+    timeout = 30
+    if cmd_args and cmd_args[0] == "paste" and len(cmd_args) >= 3:
+        # Budget multi-chunk pastes against transient Wmux renderer parse-barrier
+        # stalls so Python does not SIGKILL mid-paste before BP_END and Enter.
+        chunks = max(1, -(-len(str(cmd_args[2])) // 100))
+        timeout = min(120, max(45, 15 + chunks * 8))
     r = subprocess.run(["node", str(WMUX_RPC), *cmd_args], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=30,   # 读取侧：解不了的字节打问号，不崩
+                       encoding="utf-8", errors="replace", timeout=timeout,   # 读取侧：解不了的字节打问号，不崩
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # 别闪黑窗抢鼠标焦点
     if r.returncode != 0:
         # Keep the actionable server reason before guard diagnostics, so the
@@ -2004,18 +2014,50 @@ def replace_session(bot, defaults, *, create=False):
         return result
 
 
+_AGY_PROMPT_RE = re.compile(r"(?m)^─{4,}[ \t]*\r?\n[ \t]*>(?:[ \t]|$)")
+_AGY_DIVIDER_RE = re.compile(r"(?m)^─{4,}[ \t]*$")
+_AGY_EMPTY_PLACEHOLDER_RE = re.compile(
+    r"^(?:(?:Auto|Plan|Ask|Review|YOLO|Safe)\s+mode:\s+[^\r\n]+\(shift\+tab to cycle\)"
+    r"|Type (?:your|a) message\.\.\.|Ask anything\.\.\.)$",
+    re.IGNORECASE,
+)
+
+
+def _agy_composer_draft(screen):
+    """Return the visible draft inside Antigravity CLI's bordered `>` composer, or None if unreadable."""
+    if not screen:
+        return None
+    starts = list(_AGY_PROMPT_RE.finditer(screen))
+    if not starts:
+        return None
+    tail = screen[starts[-1].end():]
+    end_match = _AGY_DIVIDER_RE.search(tail)
+    if not end_match:
+        return None
+    return tail[:end_match.start()].strip()
+
+
+def _agy_empty_composer(screen):
+    """True only when Antigravity CLI's live bordered `>` composer is visibly empty or shows a mode hint."""
+    draft = _agy_composer_draft(screen)
+    return draft == "" or bool(draft and _AGY_EMPTY_PLACEHOLDER_RE.fullmatch(draft))
+
+
 def _composer_holds_paste(screen, marker):
     """读屏判「我注入的内容还卡在输入框(composer)里没提交吗」（§2.12b 闭环校验用）。
-    composer = 屏幕【最后一个 Claude `❯`、Codex `›` 或 Kimi `│ >` 之后】的内容。
+    composer = 屏幕【最后一个 Claude `❯`、Codex `›`、Kimi `│ >` 或 Antigravity `────\\n>` 之后】的内容。
     卡住信号（2026-07-16 真机亲验 Claude Code v2.1.211）：
-      · 长消息折叠 → 含 `[Pasted text`
+      · 长消息折叠 → 含 `[Pasted text` / `[Pasted Content `
       · 短消息内联 → 含 marker 尾段（每条 marker 末尾都是信封 `… route=…]`·唯一好认）
     读不到提示符 / 空屏 → 返回 False（不据此误判卡住·交给 settle + 重按上限兜底·绝不空转）。"""
     if not screen:
         return False
     codex_prompts = list(re.finditer(r"(?m)^[ \t│║┃]*›(?:\s|$)", screen))
+    agy_prompts = list(_AGY_PROMPT_RE.finditer(screen))
+    agy_idx = screen.find(">", agy_prompts[-1].start()) if agy_prompts else -1
     idx = max(screen.rfind("❯"), screen.rfind("│ >"),
-              screen.find("›", codex_prompts[-1].start()) if codex_prompts else -1)
+              screen.find("›", codex_prompts[-1].start()) if codex_prompts else -1,
+              agy_idx)
     if idx >= 0 and screen.startswith("│ >", idx):
         idx += 2
     if idx < 0:
@@ -2067,6 +2109,7 @@ def _inject_unlocked(pty, workspace_id, marker, *, runtime_bot=None, require_nat
     require_native_receipt 用于崩溃恢复：没有本次 Wire 回执时，空 composer 也不能冒充提交成功。"""
     allow = ["--allow-ws", workspace_id]
     is_kimi = bool(runtime_bot and agent_runtime.runtime_name(runtime_bot) == "kimi")
+    is_agy = bool(runtime_bot and agent_runtime.runtime_name(runtime_bot) == "agy")
     steer_kimi = _kimi_active_turn(runtime_bot)
     win32_input = os.name == "nt" and runtime_bot and agent_runtime.runtime_name(runtime_bot) == "codex"
     is_codex = bool(runtime_bot and agent_runtime.uses_app_server(runtime_bot))
@@ -2080,6 +2123,15 @@ def _inject_unlocked(pty, workspace_id, marker, *, runtime_bot=None, require_nat
             raise bridge_inbox.InputSurfaceUnavailable('输入框无法读取；本次零写入') from exc
         if not empty:
             raise bridge_inbox.InputSurfaceUnavailable('输入框不是可核实的空稿；本次零写入')
+    elif is_agy:
+        # Same zero-write guard for Antigravity CLI: never glue a new message
+        # onto an unsubmitted or truncated composer draft.
+        try:
+            empty = _agy_empty_composer(read_screen(pty, None))
+        except RuntimeError as exc:
+            raise bridge_inbox.InputSurfaceUnavailable('输入框无法读取；本次零写入') from exc
+        if not empty:
+            raise bridge_inbox.InputSurfaceUnavailable('输入框已有未提交草稿或画面未就绪；本次零写入')
     wmux("paste", pty, marker, *allow,
          *(["--win32-input"] if win32_input else []))
     # ① 线性分档 settle（块数 = 字数÷100·向上取整）
@@ -4127,8 +4179,9 @@ def _run_bot(bot_name=None):
                     separator = " " if file_reason or agent_runtime.uses_app_server(bot) else " · "
                     marker = f"{text} [飞书 from={from_disp} to={bot['name']} via={via_disp}{separator}{env_route} mid={msg.id}]"
                     # 注入前快照各 jsonl mtime → _resolve_jsonl 据此辨「被本次注入唤醒的会话」（防旁观会话串台）
-                    pre = ({} if agent_runtime.runtime_name(bot) == 'codex' else
-                           {str(p): mt for p, mt in await asyncio.to_thread(_project_jsonls, bot)})
+                    pins_jsonl = bool(agent_runtime.runtime_spec(bot).pins_jsonl)
+                    pre = ({str(p): mt for p, mt in await asyncio.to_thread(_project_jsonls, bot)}
+                           if pins_jsonl else {})
                     inject_wall = time.time()
                     target_session = _codex_startup_record(bot).get("thread_id")
                     handoff = (dict(workspace_id=ws, pty=pty,
@@ -4150,9 +4203,9 @@ def _run_bot(bot_name=None):
                     blog(bot["name"], f"[{tid}] 已注入 pty={pty} pinned={'有' if pinned else '无(将探测)'}")
 
                     # v8：on_message 只「注入」；回复由 worker 会话的 hook→outbox→drainer 发（见 runner）。
-                    # ⚠️ jsonl 钉定在 v8 outbound 已不需要（drainer 读 outbox 不读 jsonl）→ 下面 re-pin 循环为 vestigial，
-                    #    现仅供 /screen 与 cmd_doctor 显示「钉没钉」·下一轮清理可整段删（保守：首轮先留）。
-                    if not pinned and agent_runtime.runtime_name(bot) != 'codex':
+                    # ⚠️ 仅 Claude Code（pins_jsonl=True）使用 _resolve_jsonl 钉定 transcript；
+                    #    Codex / Kimi / agy 均由原生事件或 hook 绑定会话，绝不空跑 10×2s=20s 轮询。
+                    if not pinned and pins_jsonl:
                         for _ in range(10):
                             jl = await asyncio.to_thread(_resolve_jsonl, bot, marker, None, inject_wall, pre)
                             if jl:

@@ -356,6 +356,21 @@ class WmuxRpcPasteRecoveryTests(unittest.TestCase):
         self.assertEqual(got["code"], 0, got["stderr"])
         self.assertIn("existing draftnew text", got["finalScreen"])
 
+    def test_short_paste_merges_bracketed_envelope_into_minimal_rpc_count(self):
+        short_got = self.via_paste("hello short message")
+        self.assertEqual(short_got["code"], 0, short_got["stderr"])
+        short_sends = [r["params"]["text"] for r in short_got["requests"] if r["method"] == "input.send"]
+        self.assertEqual(short_sends, ["\x1b[200~hello short message\x1b[201~"])
+
+        two_chunk_text = "x" * 150
+        two_got = self.via_paste(two_chunk_text)
+        self.assertEqual(two_got["code"], 0, two_got["stderr"])
+        two_sends = [r["params"]["text"] for r in two_got["requests"] if r["method"] == "input.send"]
+        self.assertEqual(len(two_sends), 2)
+        self.assertTrue(two_sends[0].startswith("\x1b[200~"))
+        self.assertTrue(two_sends[-1].endswith("\x1b[201~"))
+        self.assertEqual("".join(two_sends), "\x1b[200~" + two_chunk_text + "\x1b[201~")
+
 
 class WmuxAutonomySettingsTests(unittest.TestCase):
     def test_legacy_without_claims_finds_only_packaged_wmux_in_known_range(self):

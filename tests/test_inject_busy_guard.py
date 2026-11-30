@@ -198,6 +198,80 @@ class InjectBusyGuardTest(unittest.TestCase):
                         expected += ("--win32-input",)
                     self.assertEqual(calls[0], expected)
 
+    def test_agy_composer_holds_paste_and_ignores_submitted_history(self):
+        agy_stuck = (
+            "────────────────────────────────────────\n"
+            f"> {MARK}\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts   auto · Gemini 4 Neon · xhigh"
+        )
+        agy_submitted = (
+            "────────────────────────────────────────\n"
+            f"> {MARK}\n"
+            "⣷  Reviewing files... 2s\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "esc to cancel   auto · Gemini 4 Neon · xhigh"
+        )
+        agy_placeholder = (
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts   auto · Gemini 4 Neon · xhigh"
+        )
+        self.assertTrue(fb._composer_holds_paste(agy_stuck, MARK))
+        self.assertFalse(fb._composer_holds_paste(agy_submitted, MARK))
+        self.assertTrue(fb._agy_empty_composer(agy_submitted))
+        self.assertTrue(fb._agy_empty_composer(agy_placeholder))
+        self.assertFalse(fb._agy_empty_composer(agy_stuck))
+        self.assertFalse(fb._agy_empty_composer("partial unreadable screen"))
+
+    def test_agy_pre_paste_blocks_when_existing_draft_present_with_zero_writes(self):
+        agy_existing = (
+            "────────────────────────────────────────\n"
+            "> 前一条还没提交的半截草稿\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts"
+        )
+        calls = []
+        bot = {"name": "unit-agy", "agent": "agy"}
+        with mock.patch.object(fb, "wmux", side_effect=lambda *a: calls.append(a)), \
+             mock.patch.object(fb, "read_screen", return_value=agy_existing), \
+             mock.patch("time.sleep"):
+            with self.assertRaises(fb.bridge_inbox.InputSurfaceUnavailable):
+                fb._inject("pty", "ws", MARK, runtime_bot=bot)
+        self.assertEqual(calls, [], "已有未提交草稿时必须零写入，禁止拼接")
+
+    def test_agy_stuck_composer_retries_enter_until_cleared(self):
+        agy_empty = (
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts"
+        )
+        agy_stuck = (
+            "────────────────────────────────────────\n"
+            f"> {MARK}\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts"
+        )
+        screens = [agy_empty, agy_stuck, agy_empty]
+        calls = []
+        bot = {"name": "unit-agy", "agent": "agy"}
+        with mock.patch.object(fb, "wmux", side_effect=lambda *a: calls.append(a)), \
+             mock.patch.object(fb, "read_screen", side_effect=lambda *_a: screens.pop(0) if len(screens) > 1 else screens[0]), \
+             mock.patch("time.sleep"):
+            ok = fb._inject("pty", "ws", MARK, runtime_bot=bot)
+        self.assertTrue(ok)
+        self.assertEqual([c[0] for c in calls], ["paste", "enter", "enter"])
+
+    def test_markdown_blockquote_does_not_hijack_claude_or_codex_composer(self):
+        claude_screen = "output:\n> quoted line\n──────❯ " + MARK
+        self.assertTrue(fb._composer_holds_paste(claude_screen, MARK))
+        claude_clear = "output:\n> quoted " + MARK + "\n──────❯ "
+        self.assertFalse(fb._composer_holds_paste(claude_clear, MARK))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

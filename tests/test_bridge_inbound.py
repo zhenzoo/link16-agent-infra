@@ -174,6 +174,26 @@ class TuiTextHandoffTests(unittest.TestCase):
             self.assertEqual(saved.read_bytes(), body.strip().encode('utf-8'))
             self.assertEqual(len(list(Path(tmp).glob('bridge-inbox-unit-*.txt'))), 2)
 
+    def test_windows_agy_offloads_multiline_and_long_messages_to_one_line_file(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(feishu_bridge, 'STATE_DIR', Path(tmp)), \
+                mock.patch.object(feishu_bridge.sys, 'platform', 'win32'), \
+                mock.patch.object(feishu_bridge.agent_runtime, 'uses_app_server', return_value=False):
+            for mid, body in [
+                ('om_agy_multi', '第一行\n• 费用所属：带红星必填项\n• 付款日期：9 月 4 号'),
+                ('om_agy_long', '单行超长文本' * 120),
+            ]:
+                pointer, reason = feishu_bridge._prepare_tui_text(
+                    'unit', mid, body, runtime_bot={'agent': 'agy'})
+                self.assertTrue(reason)
+                self.assertEqual(len(pointer.splitlines()), 1)
+                saved = next(path for path in Path(tmp).glob('*.txt') if path.as_posix() in pointer)
+                self.assertEqual(saved.read_bytes(), body.encode('utf-8'))
+            # Short single-line message stays inline for low latency.
+            self.assertEqual(
+                feishu_bridge._prepare_tui_text('unit', 'om_agy_short', '好的，多谢🙏', runtime_bot={'agent': 'agy'}),
+                ('好的，多谢🙏', ''),
+            )
+
     def test_other_runtimes_retain_existing_inline_policy(self):
         with mock.patch.object(feishu_bridge.agent_runtime, 'uses_app_server', return_value=False):
             body = '保留其他平台的内联方式\n' * 150

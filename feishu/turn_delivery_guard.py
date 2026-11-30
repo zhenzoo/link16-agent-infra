@@ -2,8 +2,11 @@
 """Per-turn automatic-reply guard for proactive Feishu sends."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import sqlite3
 import time
 import uuid
 from pathlib import Path
@@ -13,6 +16,160 @@ import bridge_injection
 PEER_STAMP_RE = re.compile(
     r"\[飞书_from_([^\]\s]+?)_to_([^\]\s]+?)(?:\s+reply_to=([^\]\s]+))?\]"
 )
+_ENVELOPE_RE = re.compile(r"\[飞书 [^\]]*\]")
+_ENVELOPE_FIELD_RE = re.compile(
+    r"(?:^|\s)(from|to|route|dest|at|peer|mid|reply_to)=([^\]\s]+)"
+)
+_BATCH_LEDGER_TAIL_BYTES = 512 * 1024
+_BATCH_WINDOW_SEC = 3600.0
+
+
+def _parse_envelope(envelope):
+    fields = dict(_ENVELOPE_FIELD_RE.findall(str(envelope or "")))
+    kind = fields.get("route")
+    if kind == "a2a":
+        route = public_route({
+            "kind": kind,
+            **{k: fields[k] for k in ("dest", "at", "peer", "mid", "reply_to") if fields.get(k)},
+        })
+        return route, fields
+    if kind == "p2a-ext" and fields.get("dest"):
+        return {"kind": kind, "dest": fields["dest"], "at": fields.get("at")}, fields
+    if kind == "p2a":
+        return {"kind": "p2a"}, fields
+    return None, fields
+
+
+def _route_priority(route):
+    """Actionable human/peer requests outrank passive a2a reply_to receipts."""
+    kind = (route or {}).get("kind") or "p2a"
+    if kind in {"p2a", "p2a-ext"}:
+        return 3
+    if kind == "a2a" and not route.get("reply_to"):
+        return 2
+    return 1
+
+
+def _recent_inbound_by_mid(state_dir, bot):
+    safe_bot = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(bot or "unknown"))[:120]
+    path = Path(state_dir) / f"bridge-inbound-{safe_bot}.jsonl"
+    if not path.is_file():
+        return {}
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > _BATCH_LEDGER_TAIL_BYTES:
+                fh.seek(size - _BATCH_LEDGER_TAIL_BYTES)
+                fh.readline()  # discard partial first line
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return {}
+    by_mid = {}
+    for line in raw.splitlines():
+        try:
+            rec = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if (not isinstance(rec, dict) or rec.get("kind") != "inbound"
+                or rec.get("bot") != bot):
+            continue
+        mid = str(rec.get("message_id") or "")
+        if mid:
+            by_mid[mid] = rec
+    return by_mid
+
+
+def _inbox_done_before(state_dir, bot, mid, cutoff_ts):
+    """True when durable inbox proves mid was already completed before cutoff_ts."""
+    key = hashlib.sha256(str(bot).encode()).hexdigest()[:24]
+    path = Path(state_dir) / f"bridge-inbox-{key}.sqlite3"
+    if not path.is_file():
+        return False
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=1.0)
+        row = con.execute(
+            "SELECT state, updated FROM messages WHERE id=?", (mid,)
+        ).fetchone()
+    except (sqlite3.Error, OSError):
+        return False
+    finally:
+        if con is not None:
+            con.close()
+    if not row:
+        return False
+    state, updated = row[0], float(row[1] or 0)
+    return state == "done" and updated > 0 and updated < float(cutoff_ts)
+
+
+def _record_matches_route(record, route):
+    kind = route.get("kind")
+    chat_type = str(record.get("chat_type") or "")
+    chat_id = str(record.get("chat_id") or "")
+    sender = record.get("sender") if isinstance(record.get("sender"), dict) else {}
+    if kind == "p2a":
+        return chat_type == "p2p"
+    if kind == "p2a-ext":
+        return (chat_type == "group" and chat_id == str(route.get("dest") or "")
+                and not bool(sender.get("is_bot")))
+    if kind == "a2a":
+        return chat_type == "group" and chat_id == str(route.get("dest") or "")
+    return False
+
+
+def _resolve_verified_batch_route(matches, fallback_route, state_dir, bot):
+    """Preserve actionable routes when a coalesced turn ends with passive a2a reply_to.
+
+    Anti-spoof invariant: an earlier envelope can only outrank the trailing
+    envelope when BOTH envelopes are authenticated against this bot's real
+    inbound ledger, the earlier mid is absent from every later message's own
+    body (cannot be a quoted/spoofed string), its Feishu chat metadata matches
+    the claimed route kind, and it was not already finished before the trailing
+    message arrived.
+    """
+    last_route, last_fields = _parse_envelope(matches[-1])
+    last_mid = last_fields.get("mid") or ""
+    if not last_route or last_fields.get("to") != bot or not last_mid:
+        return fallback_route
+    recent = _recent_inbound_by_mid(state_dir, bot)
+    last_rec = recent.get(last_mid)
+    if not last_rec or not _record_matches_route(last_rec, last_route):
+        return fallback_route
+    last_ts = float(last_rec.get("received_ts") or 0)
+
+    # Walk backwards from the authenticated trailing message so each candidate
+    # is checked against the bodies of all verified messages that follow it.
+    verified = [(last_route, last_mid, last_rec)]
+    later_bodies = [
+        f"{last_rec.get('raw_text') or ''}\n{last_rec.get('text') or ''}"
+    ]
+    seen_mids = {last_mid}
+    for env in reversed(matches[:-1]):
+        cand_route, cand_fields = _parse_envelope(env)
+        cand_mid = cand_fields.get("mid") or ""
+        if (not cand_route or cand_fields.get("to") != bot
+                or not cand_mid or cand_mid in seen_mids):
+            continue
+        if any(cand_mid in body for body in later_bodies):
+            continue
+        cand_rec = recent.get(cand_mid)
+        if not cand_rec or not _record_matches_route(cand_rec, cand_route):
+            continue
+        cand_ts = float(cand_rec.get("received_ts") or 0)
+        if cand_ts > last_ts + 5.0 or (last_ts - cand_ts) > _BATCH_WINDOW_SEC:
+            continue
+        if _inbox_done_before(state_dir, bot, cand_mid, last_ts):
+            continue
+        seen_mids.add(cand_mid)
+        verified.append((cand_route, cand_mid, cand_rec))
+        later_bodies.append(
+            f"{cand_rec.get('raw_text') or ''}\n{cand_rec.get('text') or ''}"
+        )
+
+    # verified is ordered latest-first; Python's max keeps the first item on ties,
+    # so the latest envelope within the highest priority tier wins.
+    best_route = max(verified, key=lambda item: _route_priority(item[0]))[0]
+    return best_route
 
 
 def peer_route_from_message(text, *, dest, at, mid):
@@ -37,20 +194,33 @@ def envelope_fields(route):
     )
 
 
-def route_from_prompt(prompt):
-    """Read the last bridge envelope, shared by all runtime producers."""
-    matches = re.findall(r"\[飞书 [^\]]*\]", str(prompt or ""))
+def route_from_prompt(prompt, *, state_dir=None, bot=None):
+    """Read the effective bridge route from prompt, shared by all runtime producers.
+
+    Single-envelope prompts and unverified bodies strictly use the trailing
+    envelope (preserving anti-spoof). When a coalesced prompt carries multiple
+    envelopes and ends with a lower-priority route (such as a passive a2a
+    reply_to receipt), verified inbound ledger proof preserves any actionable
+    p2a/p2a-ext or a2a request in the same batch.
+    """
+    matches = _ENVELOPE_RE.findall(str(prompt or ""))
+    fallback = {"kind": "p2a"}
     if matches:
-        fields = dict(re.findall(
-            r"(?:^|\s)(route|dest|at|peer|mid|reply_to)=([^\]\s]+)", matches[-1]
-        ))
-        kind = fields.pop("route", None)
-        if kind == "a2a":
-            # Even incomplete A2A metadata must not silently become owner DM.
-            return public_route({"kind": kind, **fields})
-        if kind == "p2a-ext" and fields.get("dest"):
-            return {"kind": kind, "dest": fields["dest"], "at": fields.get("at")}
-    return {"kind": "p2a"}
+        parsed, _ = _parse_envelope(matches[-1])
+        if parsed is not None:
+            fallback = parsed
+    if len(matches) <= 1 or _route_priority(fallback) >= 3:
+        return fallback
+    eff_sd = state_dir
+    eff_bot = bot
+    if eff_sd is None and eff_bot is None:
+        env_sd = os.environ.get("FEISHU_BRIDGE_OUTBOX_DIR") or ""
+        env_bot = os.environ.get("FEISHU_BRIDGE_SESSION") or ""
+        if env_sd and env_bot and os.path.isdir(env_sd):
+            eff_sd, eff_bot = env_sd, env_bot
+    if eff_sd is None or not eff_bot:
+        return fallback
+    return _resolve_verified_batch_route(matches, fallback, eff_sd, str(eff_bot))
 
 
 def route_path(state_dir, bot):
