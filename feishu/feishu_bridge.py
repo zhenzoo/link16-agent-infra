@@ -948,7 +948,7 @@ def _verify_peer_app(bot, peer, mid, chat, expected_text):
     request = _peer_slash_request(expected_text, bot["name"])
     policy = agent_grant.primary_policy() if request and agent_grant.primary_command(request[1]) else None
     if policy is not None:
-        app, required_chat = policy.get(peer, (None, None))
+        app, required_chat = agent_grant.primary_binding(policy, peer) or (None, None)
         if required_chat != chat:
             return False
     elif rule is None:
@@ -992,11 +992,6 @@ def _gate_verdict(bot, sender, cmd, text=None, *, verified_peer=None, verified_a
     cap = _CAP_ALIAS.get(cap, cap)
     if not verified_peer and sender and sender == load_owner(bot["name"]):
         return True, "主人本人"
-    import agent_grant
-    if agent_grant.primary_command(cmd):
-        policy = agent_grant.primary_policy()
-        if policy is not None:
-            return agent_grant.review_primary(policy, verified_peer, verified_app, chat, text or cmd)
     try:
         from registry import name_for_open_id
     except ImportError:
@@ -1005,11 +1000,16 @@ def _gate_verdict(bot, sender, cmd, text=None, *, verified_peer=None, verified_a
         except ImportError:
             name_for_open_id = None
     who = verified_peer or (name_for_open_id(sender, default=None) if name_for_open_id and sender else None)
+    if who and who == bot["name"]:
+        return True, "自己关自己（永远放行）"
+    import agent_grant
+    if agent_grant.primary_command(cmd):
+        policy = agent_grant.primary_policy()
+        if policy is not None:
+            return agent_grant.review_primary(policy, verified_peer, verified_app, chat, text or cmd)
     src = "飞书发件应用" if verified_peer else "open_id"
     if who and agent_grant.project_rule(bot, who) is not None:
         return agent_grant.review_control(bot, who, verified_app, chat, text or cmd)
-    if who and who == bot["name"]:
-        return True, "自己关自己（永远放行）"
     if not who:
         return False, "发信应用身份未核实"
     if agent_grant.has_cap(who, cap, STATE_DIR, target=bot["name"]):

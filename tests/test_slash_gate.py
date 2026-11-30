@@ -31,23 +31,52 @@ def nested_bridge_function(name, env):
 
 
 class PrimaryPolicyTests(unittest.TestCase):
-    def test_missing_malformed_and_revoked_machine_policy(self):
-        reg = mock.MagicMock()
-        reg.REG_SZ = 1
-        seat = {"bot": "primary", "app_id": "cli_primary", "chat_id": "oc_group"}
-        with (mock.patch.object(agent_grant.os, "name", "nt"),
-              mock.patch.dict(sys.modules, {"winreg": reg})):
-            reg.OpenKey.side_effect = FileNotFoundError
-            self.assertIsNone(agent_grant.primary_policy())
-            reg.OpenKey.side_effect = None
-            reg.QueryValueEx.side_effect = FileNotFoundError
-            self.assertEqual(agent_grant.primary_policy(), {})
-            reg.QueryValueEx.side_effect = None
-            for rows in ([], [seat, seat], [{**seat, "chat_id": ""}]):
-                reg.QueryValueEx.return_value = (json.dumps(rows), reg.REG_SZ)
-                self.assertEqual(agent_grant.primary_policy(), {})
-            reg.QueryValueEx.return_value = (json.dumps([seat]), reg.REG_SZ)
-            self.assertEqual(agent_grant.primary_policy(), {"primary": ("cli_primary", "oc_group")})
+    def test_missing_malformed_machine_filtered_and_permanent_registry_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = Path(tmp) / "agent-registry.json"
+            self.assertIsNone(agent_grant.primary_policy(registry_path=reg_path))
+
+            reg_path.write_text(json.dumps({"machines": {"tb26": {"hostname": "HOST-TB26"}}}), encoding="utf-8")
+            self.assertIsNone(agent_grant.primary_policy(registry_path=reg_path))
+
+            seat = {"bot": "tb26-baseball", "app_id": "cli_primary", "chat_id": "oc_group",
+                    "machines": ["tb26", "tx26"]}
+            for rows in ([], [seat, seat], [{**seat, "chat_id": ""}], [{**seat, "machines": "bad"}]):
+                reg_path.write_text(json.dumps({
+                    "machines": {"tb26": {"hostname": "HOST-TB26"}},
+                    "session_controls": rows,
+                }), encoding="utf-8")
+                self.assertEqual(agent_grant.primary_policy(machine="tb26", registry_path=reg_path), {})
+
+            reg_path.write_text(json.dumps({
+                "machines": {
+                    "tb26": {"hostname": "HOST-TB26"},
+                    "tx26": {"hostname": "HOST-TX26"},
+                    "tb25": {"hostname": "HOST-TB25"},
+                },
+                "session_controls": [seat],
+            }), encoding="utf-8")
+            with mock.patch("agent_grant.socket.gethostname", return_value="HOST-TB26"):
+                self.assertEqual(agent_grant.primary_policy(registry_path=reg_path),
+                                 {"tb26-baseball": ("cli_primary", "oc_group")})
+            with mock.patch("agent_grant.socket.gethostname", return_value="HOST-TX26"):
+                self.assertEqual(agent_grant.primary_policy(registry_path=reg_path),
+                                 {"tb26-baseball": ("cli_primary", "oc_group")})
+            with mock.patch("agent_grant.socket.gethostname", return_value="HOST-TB25"):
+                self.assertEqual(agent_grant.primary_policy(registry_path=reg_path), {})
+
+            # Mixed-case bot names (e.g. tx26-3D-model) match case-insensitively.
+            tx_seat = {"bot": "tx26-3D-model", "app_id": "cli_tx", "chat_id": "oc_group", "machines": ["tx26"]}
+            reg_path.write_text(json.dumps({
+                "machines": {"tx26": {"hostname": "HOST-TX26"}},
+                "session_controls": [seat, tx_seat],
+            }), encoding="utf-8")
+            tx_pol = agent_grant.primary_policy(machine="tx26", registry_path=reg_path)
+            self.assertEqual(tx_pol, {
+                "tb26-baseball": ("cli_primary", "oc_group"),
+                "tx26-3D-model": ("cli_tx", "oc_group"),
+            })
+            self.assertEqual(agent_grant.primary_binding(tx_pol, "tx26-3d-model"), ("cli_tx", "oc_group"))
 
 
 class ExplicitCloseTests(unittest.IsolatedAsyncioTestCase):
@@ -343,6 +372,9 @@ class GateVerdictTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         feishu_bridge.STATE_DIR = Path(self._tmp.name)
         feishu_bridge.save_owner("victim", "ou_owner")
+        patcher = mock.patch.object(agent_grant, "primary_policy", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         feishu_bridge.STATE_DIR = self._prev
@@ -443,7 +475,7 @@ class GateVerdictTest(unittest.TestCase):
               mock.patch("feishu_rest.api", return_value={"code": 0, "data": {"items": [row]}})):
             for target in ("infra", "configuration", "newly-registered-worker"):
                 bot = {"name": target, "app_id": "cli_receiver", "app_secret": "fixture"}
-                for cmd in ("/new", "/close", "/account cxp2"):
+                for cmd in ("/new", "/close", "/stop", "/clear", "/screen", "/account", "/handoff", "/handoff cxp2", "/account cxp2"):
                     wire = peer_text("primary", target, cmd)
                     row["body"] = {"content": json.dumps({"text": wire})}
                     app = feishu_bridge._verify_peer_app(bot, "primary", "om_request", "oc_team", wire)
@@ -570,6 +602,9 @@ class GateIdentifiesPeerViaStampTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         feishu_bridge.STATE_DIR = Path(self._tmp.name)
         feishu_bridge.save_owner("victim", "ou_owner")
+        patcher = mock.patch.object(agent_grant, "primary_policy", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         (Path(self._tmp.name) / "bridge-grant-tb25-phd-taoci.json").write_text(
             json.dumps({"caps": ["close"], "expires_at": int(time.time()) + 3600}), encoding="utf-8")
 

@@ -409,11 +409,11 @@ def send_agent_message(bot, peer, text, *, reply_to=None, in_chat=None,
     """
     primary_binding = None
     if not reply_to:
-        from agent_grant import primary_command, primary_policy
+        from agent_grant import primary_binding as resolve_primary_binding, primary_command, primary_policy
         policy = primary_policy() if primary_command(text) else None
         if policy is not None:
             session = os.environ.get("FEISHU_BRIDGE_SESSION")
-            primary_binding = policy.get(bot)
+            primary_binding = resolve_primary_binding(policy, bot)
             if not primary_binding or (session and local_name(session) != local_name(bot)):
                 raise ValueError("会话控制必须由指定的 0 号位以自己的应用身份发送")
         from user_text import require_text

@@ -28,6 +28,15 @@
       "note": "所有 bot 都拉进这个群，a2a 才能互相 @"
     }
   ],
+  "_session_controls_README": "长期有效的 0 号位会话控制名单（跟随本名册跨机同步，不设过期时间、不逐个列目标、不写系统注册表）。每条绑定一个 0 号位应用（bot + app_id）与协作群（chat_id）；machines 指定它可控制哪些机器上的全部执行者（省略或写 \"*\" 表示同群全部机器）。接收桥仍向飞书服务器回查发件 app_id 与群 ID。",
+  "session_controls": [
+    {
+      "bot": "lap25-infra",
+      "app_id": "cli_0000000000000001",
+      "chat_id": "oc_0000000000000000000000000000example",
+      "machines": ["lap25", "desk24"]
+    }
+  ],
   "_tenants_README": "飞书应用属于【注册时选的组织/租户】。同一台机器可以同时有企业租户和个人租户的 bot，而 tenant_key 决定这只 bot 该进哪个共享 a2a 群 —— tenant_probe.py 读的就是这一段。查/判定用 `python feishu/tenant_probe.py`；未知 key、无群或多 key 时保持 unknown，必须显式选择，绝不按 bot 名字或同机多数票猜。只有一个租户的人留一条就够。",
   "tenants": [
     {

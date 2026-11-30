@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import socket
 import sys
 import time
 from pathlib import Path
@@ -87,60 +88,99 @@ def project_rule(bot, peer):
     return rule if isinstance(rule, dict) else {}
 
 
-def primary_policy():
-    """The machine administrator owns this policy. Bot registration cannot assign a seat."""
-    if os.name != "nt":
-        return None
-    import winreg
+def _current_machine(registry_data):
+    """Resolve this machine's key from agent-registry.json `machines` by hostname."""
+    host = socket.gethostname().casefold()
+    machines = registry_data.get("machines") if isinstance(registry_data, dict) else None
+    if isinstance(machines, dict):
+        for key, info in machines.items():
+            if isinstance(info, dict) and str(info.get("hostname") or "").casefold() == host:
+                return str(key).casefold()
+    return None
+
+
+def primary_policy(machine=None, *, registry_path=None):
+    """Read permanent 0-seat session controls from synced agent-registry.json."""
+    if registry_path is None:
+        from bridge_env import registry_path as resolve_registry_path  # noqa: PLC0415
+        path = Path(resolve_registry_path())
+    else:
+        path = Path(registry_path)
     try:
-        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                             r"SOFTWARE\Policies\Link16\SessionControl", 0,
-                             winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
+        data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return None  # An installation which has never enabled machine-wide policy.
-    except OSError:
+        return None
+    except (OSError, ValueError):
         return {}
-    try:
-        with key:
-            raw, kind = winreg.QueryValueEx(key, "PrimaryApplications")
-        rows = json.loads(raw) if kind == winreg.REG_SZ else None
-        if not isinstance(rows, list):
+    if not isinstance(data, dict) or "session_controls" not in data:
+        return None  # Installations without session_controls keep legacy fallback.
+    rows = data.get("session_controls")
+    if not isinstance(rows, list):
+        return {}
+    target_machine = "*" if machine == "*" else (
+        str(machine).casefold() if machine else _current_machine(data)
+    )
+    policy = {}
+    apps = set()
+    seen_peers = set()
+    for row in rows:
+        if not isinstance(row, dict):
             return {}
-        policy = {}
-        apps = set()
-        for row in rows:
-            if not isinstance(row, dict):
+        peer, app, chat = (row.get(k) for k in ("bot", "app_id", "chat_id"))
+        if (not all(isinstance(v, str) for v in (peer, app, chat))
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", peer)
+                or not re.fullmatch(r"cli_[a-zA-Z0-9]+", app)
+                or not re.fullmatch(r"oc_[a-zA-Z0-9]+", chat)):
+            return {}
+        machines = row.get("machines")
+        if machines is not None and machines != "*":
+            if (not isinstance(machines, list)
+                    or not all(isinstance(m, str) and m.strip() for m in machines)):
                 return {}
-            peer, app, chat = (row.get(k) for k in ("bot", "app_id", "chat_id"))
-            if (not all(isinstance(v, str) for v in (peer, app, chat))
-                    or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", peer)
-                    or not re.fullmatch(r"cli_[a-zA-Z0-9]+", app)
-                    or not re.fullmatch(r"oc_[a-zA-Z0-9]+", chat)
-                    or peer in policy or app in apps):
-                return {}
-            policy[peer] = (app, chat)
-            apps.add(app)
-        return policy
-    except (OSError, ValueError, TypeError):
-        return {}  # Active but missing/invalid policy means that nobody holds the role.
+            allowed = {m.strip().casefold() for m in machines}
+            if target_machine != "*" and "*" not in allowed:
+                if not target_machine or target_machine not in allowed:
+                    continue
+        peer_key = peer.casefold()
+        if peer_key in seen_peers or app in apps:
+            return {}
+        policy[peer] = (app, chat)
+        seen_peers.add(peer_key)
+        apps.add(app)
+    return policy
+
+
+def primary_binding(policy, peer):
+    """Look up a primary binding with case-insensitive bot name fallback."""
+    if not isinstance(policy, dict) or not isinstance(peer, str):
+        return None
+    direct = policy.get(peer)
+    if direct is not None:
+        return direct
+    folded = peer.casefold()
+    for key, value in policy.items():
+        if isinstance(key, str) and key.casefold() == folded:
+            return value
+    return None
 
 
 def primary_command(command):
     words = command.split() if isinstance(command, str) else []
     # Other lifecycle commands also replace a workspace. They must not fall
-    # through to a legacy wildcard grant when a primary policy is installed.
+    # through to a legacy wildcard grant when session_controls is configured.
     return bool(words and words[0].lower() in (
         "/new", "/close", "/account", "/acc", "/账号", "/cd", "/clear",
-        "/handoff", "/交接", "/接手"))
+        "/handoff", "/交接", "/接手", "/stop", "/screen"))
 
 
 def review_primary(policy, peer, app, chat, command):
-    binding = policy.get(peer)
+    binding = primary_binding(policy, peer)
     if not binding or binding != (app, chat):
         return False, "此命令只接受指定协作群内经飞书核实的 0 号位应用"
-    if command in ("/new", "/close"):
-        return True, "已核实机器策略指定的 0 号位、发件应用和协作群"
-    account = re.fullmatch(r"/(?:account|acc|账号) ([a-z0-9][a-z0-9_-]{0,63})", command)
+    if command in ("/new", "/close", "/stop", "/clear", "/screen",
+                   "/account", "/acc", "/账号", "/handoff", "/交接", "/接手"):
+        return True, "已核实名册指定的 0 号位、发件应用和协作群"
+    account = re.fullmatch(r"/(?:account|acc|账号|handoff|交接|接手) ([a-z0-9][a-z0-9_-]{0,63})", command)
     if account:
         import agent_runtime
         if account[1] in agent_runtime.account_aliases():
@@ -181,7 +221,7 @@ def cmd_review(args):
         return 2
     policy = primary_policy() if primary_command(args.command) else None
     if policy is not None:
-        app, chat = policy.get(args.bot, (None, None))
+        app, chat = primary_binding(policy, args.bot) or (None, None)
         ok, reason = review_primary(policy, args.bot, app, chat, args.command)
     else:
         rule = project_rule(bot, args.bot) or {}
