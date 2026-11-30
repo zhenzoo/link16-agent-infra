@@ -326,7 +326,10 @@ class Board:
             delivery = {"release": release, "version": version, "desktop": receipt["source_sha256"],
                         "online": live["html"]["sha256"]}
             if change.get("action") in {"close", "drop"}:
-                self.receipts({key: change}, "双端", sign=sign, delivery=delivery, remote_proof=remote_proof)
+                # Online bytes, validate_lifecycle (#business removal + #closed landing) and author 原稿 receipt
+                # are already verified above; do not block release acceptance on a second post-release round-trip.
+                if sign is not None:
+                    self.receipts({key: change}, "双端", sign=sign, delivery=delivery, remote_proof=remote_proof)
                 continue
             spec = released_rows[key][0]
             if draft_navigation.navigation(spec):

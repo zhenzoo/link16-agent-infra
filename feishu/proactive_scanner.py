@@ -1019,10 +1019,17 @@ def _project_timeline(config, closed, tasks, output_dir, *, daily=False, closed_
     esc = html.escape
     # Only explicit decisions and delivered files are eligible for project history.
     entries = []
+    archived_by_id = {n["id"]: n for n in archived_nodes if n.get("id")}
+    merged_ids = set()
     for entry in config.get("nodes", []):
         previous = closed.get(entry.get("closed_id"), {})
-        entries.append({**previous, **entry})
-    entries.extend(archived_nodes)
+        combined = {**previous, **entry}
+        eid = combined.get("id")
+        if eid and eid in archived_by_id:
+            combined = {**combined, **archived_by_id[eid]}
+            merged_ids.add(eid)
+        entries.append(combined)
+    entries.extend(n for n in archived_nodes if not (n.get("id") and n["id"] in merged_ids))
     entries.extend(task for task in tasks if task.get("closed") is True)
     months = list(config.get("months") or [])
     lanes = list(config.get("tracks") or [])

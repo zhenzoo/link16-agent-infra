@@ -326,6 +326,76 @@ def make_board_renderer(board_bot: str, desktop_dir: Path | None = None):
     return render_candidate
 
 
+def verify_author_receipt_message(
+    board_bot: str,
+    receipt_mid: str,
+    expected_author: str,
+    payload_for_digest: dict,
+    *,
+    read_msg=None,
+    resolve_app_id=None,
+) -> dict:
+    """Verify an existing Feishu message sent by the row's registered author app (unforgeable SDK proof)."""
+    if not re.fullmatch(r"om_[A-Za-z0-9]+", receipt_mid or ""):
+        raise ValueError("作者闭环回执缺少有效飞书消息编号（om_*）")
+    if signoff.same_agent(expected_author, board_bot):
+        raise PermissionError("主号（0号位）不能作为业务行作者闭环")
+    if read_msg is None:
+        from proactive_message_review import read_message as read_msg
+    if resolve_app_id is None:
+        resolve_app_id = resolve_author_app_id
+    reader_bot = os.environ.get("FEISHU_BRIDGE_SESSION") or board_bot
+    note = read_msg(reader_bot, receipt_mid)
+    if note.get("deleted") is not False:
+        raise PermissionError("作者闭环回执消息已撤回或无效：" + receipt_mid)
+    expected_app = resolve_app_id(board_bot, expected_author)
+    sender = note.get("sender") or {}
+    if (sender.get("sender_type") != "app"
+            or sender.get("id_type") != "app_id"
+            or sender.get("id") != expected_app):
+        raise PermissionError(
+            f"作者闭环回执发送方应用不符：期望 {expected_author}（{expected_app}），实际 {sender.get('id')}"
+        )
+    return {
+        "verified": True,
+        "remote_mid": receipt_mid,
+        "sender_app_id": expected_app,
+        "author": expected_author,
+        "payload_sha256": canonical_digest(payload_for_digest),
+    }
+
+
+def close_from_receipt(
+    board_bot: str,
+    receipt_mid: str,
+    close_request: dict,
+    plan_path: Path,
+    render_candidate,
+    *,
+    read_msg=None,
+    resolve_app_id=None,
+) -> dict:
+    """Close a business row using an already-sent, Feishu-SDK-authenticated author receipt message."""
+    row = close_request.get("id") or close_request.get("row")
+    if not row:
+        raise ValueError("close-from-receipt 缺少行编号（id/row）")
+    plan = signoff.read(plan_path)
+    board = signoff.Board(plan)
+    original = board.original.get(row)
+    if not original:
+        raise ValueError("原工作台不存在待闭环的业务行：" + row)
+    original_author = original[1]["agent"]
+    remote_proof = verify_author_receipt_message(
+        board_bot,
+        receipt_mid,
+        original_author,
+        {"row": row, "receipt_mid": receipt_mid, "request": close_request},
+        read_msg=read_msg,
+        resolve_app_id=resolve_app_id,
+    )
+    return signoff.close_row(plan_path, close_request, render_candidate, remote_proof=remote_proof)
+
+
 def apply_remote_envelope(
     board_bot: str,
     mid: str,
@@ -552,6 +622,25 @@ def main(argv=None):
     p_apply.add_argument("--online-only", action="store_true")
     p_apply.add_argument("--publish", action="store_true", help="落盘后立即运行 refresh-board.py 发布线上并刷新本地镜像")
 
+    p_cfr = sub.add_parser("close-from-receipt", help="凭作者已发送并经飞书服务端核验的回执原消息直接闭环离栏")
+    p_cfr.add_argument("--board-bot", default="tb26-baseball")
+    p_cfr.add_argument("--row", required=True)
+    p_cfr.add_argument("--receipt-mid", required=True, help="原行作者发来的飞书回执消息 om_*")
+    p_cfr.add_argument("--spec", type=Path, help="闭环载荷 JSON 文件")
+    p_cfr.add_argument("--track")
+    p_cfr.add_argument("--date")
+    p_cfr.add_argument("--kind", choices=["file", "meeting"], default="file")
+    p_cfr.add_argument("--title")
+    p_cfr.add_argument("--node-id")
+    p_cfr.add_argument("--deliverable")
+    p_cfr.add_argument("--counterparty")
+    p_cfr.add_argument("--source")
+    p_cfr.add_argument("--edition")
+    p_cfr.add_argument("--background")
+    p_cfr.add_argument("--question")
+    p_cfr.add_argument("--respondent")
+    p_cfr.add_argument("--result")
+
     p_insp = sub.add_parser("inspect", help="查看工作台当前在栏行、已闭环、已作废与项目时间线轨")
     p_insp.add_argument("--board-bot", default="tb26-baseball")
     p_insp.add_argument("--html", type=Path)
@@ -644,6 +733,20 @@ def main(argv=None):
             )
             res = send_remote_envelope(env, sender_bot=author)
             print(json.dumps(res, ensure_ascii=False))
+            return 0
+
+        if args.cmd == "close-from-receipt":
+            payload = _close_payload_from_args(args)
+            paths = _board_paths(args.board_bot)
+            with injection_lock(paths["run_dir"], "publish", "original-private-board", timeout=900):
+                entry = close_from_receipt(
+                    args.board_bot,
+                    args.receipt_mid,
+                    payload,
+                    paths["plan"],
+                    make_board_renderer(args.board_bot),
+                )
+            print(json.dumps({"ok": True, "mode": "receipt", "op": "close", "receipt_mid": args.receipt_mid, "closed": entry}, ensure_ascii=False))
             return 0
 
         if args.cmd == "apply-remote":

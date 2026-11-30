@@ -261,3 +261,78 @@ def test_cross_machine_negative_spoofing_tampering_and_zero_seat(tmp_path, monke
     )
     assert applied["ok"] is True and applied["op"] == "update"
     assert gate.read(plan_file)["outcomes"][0]["label"] == "发给永林哥原消息（已核）"
+
+
+def test_close_from_receipt_merges_existing_timeline_node_and_skips_second_round_signoff(tmp_path, monkeypatch):
+    root, url, local, plan_file, plan, render_plan, package = _setup_board(tmp_path, monkeypatch)
+    app_map = {"tx26-3d-model-2": "cli_aa77f466b3b8dcf0", "tb26-baseball-7": "cli_aa4483b459789cf2"}
+    resolve_app = lambda bot, author: app_map[gate.normalize_agent(author)]
+
+    # Render with a pre-existing timeline node sharing the same id="grip-wings-sent"
+    base_tl = {
+        "months": ["2026-11"],
+        "tracks": ["TC101S · 外观 ID", "TC101S · 三脚架"],
+        "nodes": [{
+            "id": "grip-wings-sent", "track": "TC101S · 外观 ID", "date": "2026-11-25",
+            "kind": "file", "title": "整翼握持下压", "edition": "旧版",
+            "links": [{"label": "旧链", "url": "https://example.org/old"}],
+        }],
+    }
+
+    def render_with_existing(data):
+        tl = _project_timeline(base_tl, {}, [], tmp_path, daily=True, closed_outcomes=data.get("closed_outcomes"))
+        return render("朱镇", datetime.fromisoformat("2026-11-30T14:55:00+08:00"),
+                      [dict(i, results=[]) for i in plan["items"]], "", tl, url, data)
+
+    close_req = {
+        "id": "grip",
+        "deliverable": "修订三版动图已送达并确认",
+        "counterparty": "苏永林",
+        "timeline_node": {
+            "id": "grip-wings-sent", "track": "TC101S · 外观 ID", "date": "2026-11-25",
+            "kind": "file", "title": "整翼握持下压", "edition": "闭环订正版",
+            "links": [{"label": "pos 131", "url": "https://applink.feishu.cn/client/chat/open?openChatId=oc_71042c8570c9fce01d6e55407fd18b5d&position=131"}],
+        },
+    }
+
+    # Negative: wrong sender app_id rejected
+    with pytest.raises(PermissionError, match="发送方应用不符"):
+        sync.close_from_receipt(
+            "tb26-baseball", "om_wrongsender01", close_req, plan_file, render_with_existing,
+            read_msg=lambda bot, mid: {
+                "message_id": mid, "deleted": False, "msg_type": "text", "content": "closed",
+                "sender": {"sender_type": "app", "id_type": "app_id", "id": app_map["tb26-baseball-7"]},
+            },
+            resolve_app_id=resolve_app,
+        )
+
+    # Positive: authentic tx26-3D-model-2 receipt merges in place (no duplicate node!)
+    entry = sync.close_from_receipt(
+        "tb26-baseball", "om_realtx26msg01", close_req, plan_file, render_with_existing,
+        read_msg=lambda bot, mid: {
+            "message_id": mid, "deleted": False, "msg_type": "text", "content": "closed",
+            "sender": {"sender_type": "app", "id_type": "app_id", "id": app_map["tx26-3d-model-2"]},
+        },
+        resolve_app_id=resolve_app,
+    )
+    assert entry["id"] == "grip"
+    updated = gate.read(plan_file)
+    local.write_text(render_with_existing(updated), encoding="utf-8")
+    built = pack(local, root / "mobile", archive_paths=True, round_plan=updated)
+    ver = built["version"]
+    mobile_html = root / "mobile" / ver / "index.html"
+    dom = BeautifulSoup(mobile_html.read_bytes(), "html.parser")
+    # Exactly 1 merged node (not 2 duplicates), with updated link & data-closed-business-id
+    nodes = dom.select('#closed .timeline-node[data-record-id="grip-wings-sent"]')
+    assert len(nodes) == 1
+    assert nodes[0].get("data-closed-business-id") == "grip"
+    assert "position=131" in str(nodes[0])
+
+    # Single-pass release acceptance: Board.released() succeeds without a second post-release round-trip
+    deployed = mobile_html.read_bytes().replace(b"<head>", b'<head><base href="/app/app_17jp5a69h73/">', 1)
+    _save(tmp_path / "evidence/private-live-302-all-files.json", dict(
+        app_id="app_17jp5a69h73", url=url, release_id="302", version=ver,
+        html={"status": 200, "sha256": gate.digest(deployed)},
+    ))
+    assert gate.Board(updated).released("302", ver) == ["grip"]
+
