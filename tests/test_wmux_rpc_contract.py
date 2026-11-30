@@ -378,6 +378,28 @@ class WmuxAutonomySettingsTests(unittest.TestCase):
                 wmux_session.enable_autonomy("ws-test")
         connect.assert_not_called()
 
+    def test_uptime_claim_finds_window_alongside_a_reused_legacy_pid(self):
+        with tempfile.TemporaryDirectory() as temp:
+            claims = Path(temp) / ".cache" / "wmux-cdp"
+            claims.mkdir(parents=True)
+            (claims / "wmux-cdp-18801.lock").write_text("123")
+            (claims / "wmux-cdp-18802.lock").write_text("456 uptime=81\n")
+            (claims / "wmux-cdp-18803.lock").write_text("456 unexpected")
+            endpoint = "ws://127.0.0.1:18802/devtools/page/main"
+            row = dict(type="page", title="wmux", webSocketDebuggerUrl=endpoint,
+                       url="file:///C:/wmux/.vite/renderer/main_window/index.html")
+
+            def open_url(url, timeout):
+                if url == "http://127.0.0.1:18801/json/list":
+                    raise OSError("stale port")
+                self.assertEqual(url, "http://127.0.0.1:18802/json/list")
+                return io.BytesIO(json.dumps([row]).encode())
+
+            with mock.patch.object(wmux_session.Path, "home", return_value=Path(temp)), \
+                    mock.patch("codex_startup.process_alive", return_value=True):
+                targets = wmux_session._wmux_settings_targets(mock.Mock(open=open_url))
+            self.assertEqual(targets, [endpoint])
+
     def test_missing_native_api_is_an_explicit_failure(self):
         socket = mock.MagicMock()
         socket.__enter__.return_value = socket

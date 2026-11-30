@@ -446,9 +446,12 @@ def _wmux_settings_targets(opener):
             port = int(claim.stem.removeprefix("wmux-cdp-"))
             if not 18800 <= port < 18900:
                 continue
-            # Dead claims survive app exit. Probe only a live owner, locally.
+            # Older Wmux wrote just the PID. 4.17 appends the system uptime.
+            owner = re.fullmatch(r"([1-9][0-9]*)(?: +uptime=[0-9]+)?", claim.read_text().strip())
+            if not owner:
+                continue
             from codex_startup import process_alive
-            if not process_alive(int(claim.read_text().strip())):
+            if not process_alive(int(owner[1])):
                 continue
             ports.add(port)
         except (OSError, ValueError, KeyError):
