@@ -187,9 +187,15 @@ def snapshot(doc, rows, native=None):
             raise DocStructureError(f"评论{cid}缺失关联状态")
         blocks = sorted(_relation_blocks(relation.get("relation", {})))
         selection = selected.get(cid, [])
+        bound = None
         if embedded:
-            blocks, bound = synced_evidence(doc, row, native or {}, selection)
-        elif not whole and not deleted and not blocks:
+            try:
+                blocks, bound = synced_evidence(doc, row, native or {}, selection)
+            except DocStructureError:
+                if not row["is_solved"]:
+                    raise
+                blocks = sorted({p[0] for p in selection})
+        elif not whole and not deleted and not blocks and not row["is_solved"]:
             raise DocStructureError(f"评论{cid}尚有原文但无法定位；禁止猜测")
         if selection and not embedded:
             blocks = _resolved_selection_blocks(doc, cid, selection, blocks)
@@ -209,17 +215,39 @@ def snapshot(doc, rows, native=None):
             "replies": [{k: r.get(k) for k in
                          ("reply_id", "user_id", "create_time", "content")} for r in replies],
         }
-        if embedded:
+        if embedded and bound is not None:
             records[cid]["synced"] = bound
     if set(selected) - set(records):
         raise DocStructureError("正文引用的评论未全部读到")
     return records
 
 
-def verify_comments(before, after):
+def _active_inline(record):
+    """Return True iff an inline comment is unresolved and still anchored to live text."""
+    return not record.get("deleted") and not record.get("whole") and not record.get("solved")
+
+
+def _solved_anchor_only_change(old, new, affected_blocks):
+    """Allow anchor/detachment changes only for already-solved comments on edited blocks."""
+    if not affected_blocks or not old.get("solved") or old.get("whole"):
+        return False
+    immutable = ("author", "created", "solved", "whole", "replies")
+    if any(old.get(k) != new.get(k) for k in immutable):
+        return False
+    if old.get("deleted") is True and new.get("deleted") is not True:
+        return False
+    return bool(set(old.get("blocks") or ()) & affected_blocks)
+
+
+def verify_comments(before, after, *, affected_blocks=None):
     if set(before) != set(after):
         raise DocStructureError("评论集合变化：缺失或新增；先检查实际文档，不自动补发")
-    changed = [cid for cid in before if before[cid] != after[cid]]
+    allowed = set(affected_blocks or ())
+    changed = [
+        cid for cid in before
+        if before[cid] != after[cid]
+        and not _solved_anchor_only_change(before[cid], after[cid], allowed)
+    ]
     if changed:
         raise DocStructureError("评论内容/状态/原文关联变化：" + ", ".join(changed))
     return {"comments_verified": True, "comments_checked": len(before)}
@@ -239,23 +267,46 @@ def text_slots(root):
     yield from walk(root)
 
 
+def _active_text_slots(root, active_aliases):
+    """Yield text/tail slots marked only when an unresolved comment ref wraps the slot."""
+    def walk(node, block=None, marked=False):
+        block = node.get("id", block)
+        refs = set(node.get("comment-refs", "").replace(",", " ").split())
+        marked = marked or bool(refs & active_aliases)
+        if node.text:
+            yield node, "text", block, marked
+        for child in node:
+            yield from walk(child, block, marked)
+            if child.tail:
+                yield child, "tail", block, marked
+    yield from walk(root)
+
+
 def preflight(doc, records, body):
     root = _tree(doc)
     command = body["command"]
-    protected = {bid for r in records.values() if not r["deleted"] and not r["whole"]
+    protected = {bid for r in records.values() if _active_inline(r)
                  for bid in r["blocks"]}
-    unknown_selections = {bid for r in records.values() if not r["deleted"] and not r["whole"]
+    unknown_selections = {bid for r in records.values() if _active_inline(r)
                           for bid in r["blocks"] if bid not in {p[0] for p in r["selection"]}}
+    affected = set()
     if command == "overwrite" and records:
         raise DocStructureError("整篇覆盖含评论文档被拒绝；使用edit-text或无评论块的局部补丁")
     if command == "str_replace":
         pattern = body["pattern"]
-        slots = [s for s in text_slots(root) if pattern in getattr(s[0], s[1])]
+        aliases = comment_aliases(doc)
+        active_aliases = {ref for ref, cid in aliases.items()
+                          if cid not in records or _active_inline(records[cid])}
+        slots = [s for s in _active_text_slots(root, active_aliases) if pattern in getattr(s[0], s[1])]
         if len(slots) != 1 or getattr(slots[0][0], slots[0][1]).count(pattern) != 1:
             raise DocStructureError("替换旧文须唯一且位于同一文字片段；跨格式/跨块匹配不猜测")
         _, _, bid, marked = slots[0]
-        if marked or bid in unknown_selections or any(bid in r["blocks"] for r in records.values() if "synced" in r):
+        if marked or bid in unknown_selections or any(
+            bid in r["blocks"] for r in records.values() if "synced" in r and _active_inline(r)
+        ):
             raise DocStructureError(f"替换覆盖评论选区（块{bid}）；保留原句首尾也不保证评论语义，禁止自动重建评论")
+        if bid:
+            affected = {bid}
     elif command == "block_replace":
         ids = [x for x in str(body.get("block_id", "")).split(",") if x]
         if not ids:
@@ -291,7 +342,11 @@ def preflight(doc, records, body):
     elif command == "block_insert_after":
         if not body.get("block_id") or not any(n.get("id") == body["block_id"] for n in root.iter()):
             raise DocStructureError("插入锚点不存在；重读后再定位")
-    return {"comment_preflight": "passed", "protected_blocks": sorted(protected)}
+    return {
+        "comment_preflight": "passed",
+        "protected_blocks": sorted(protected),
+        "affected_blocks": sorted(affected),
+    }
 
 
 def text_patch(doc, change):

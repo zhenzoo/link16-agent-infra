@@ -73,7 +73,9 @@ def _verified(api, args, bot, token, journal, doc, comments):
         verified["verified_image_copies"] = evidence
     else:
         verified = verify_xml(journal["expected"], doc["content"])
-    verified.update(verify_comments(journal["comments"], comments))
+    verified.update(verify_comments(
+        journal["comments"], comments, affected_blocks=journal.get("affected_blocks"),
+    ))
     if int(doc["revision_id"]) <= int(journal["before"]["revision_id"]):
         raise DocStructureError("回读版本未前进，不能证明此次修改生效")
     journal.update(state="verified", after_revision=doc["revision_id"])
@@ -160,9 +162,10 @@ def _write_docx(api, args, bot, info, patch):
             expected = (content if command == "overwrite" else
                         doc["content"] + content if command == "append" else body.get("expected_document"))
         xml_contract(expected or "")
-        preflight(doc, comments, body)
+        preflight_info = preflight(doc, comments, body)
         journal = {"state": "prepared", "signature": signature, "binding": current_binding,
-                   "before": doc, "comments": comments, "expected": expected}
+                   "before": doc, "comments": comments, "expected": expected,
+                   "affected_blocks": preflight_info.get("affected_blocks", [])}
         if moving:
             journal["move"] = {"sources": sources, "anchor": anchor}
         if "image_sha256" in body:
@@ -227,7 +230,7 @@ def checkpoint(api, token, url, bot, pending):
     if journal["state"] != "verified" or doc["revision_id"] != journal["after_revision"]:
         raise DocStructureError("核验后文档版本又变化，保留pending并停止；不得沿用外部修改")
     verify_xml(journal["expected"], doc["content"])
-    verify_comments(journal["comments"], comments)
+    verify_comments(journal["comments"], comments, affected_blocks=journal.get("affected_blocks"))
     return doc, comments
 
 

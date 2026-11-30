@@ -83,7 +83,7 @@ def check_comment_ranges(doc, records, source_ids, anchor_id):
     moved_ids = {n.get('id') for source in body.iter() if source.get('id') in selected
                  for n in source.iter() if n.get('id')}
     for cid, record in records.items():
-        if record['deleted'] or record['whole']:
+        if record.get('deleted') or record.get('whole') or record.get('solved'):
             continue
         bound = set(record['blocks'])
         if moved_ids & bound and (not bound.issubset(moved_ids) or 'synced' in record):
