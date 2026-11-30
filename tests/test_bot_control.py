@@ -107,6 +107,34 @@ class BotControlTests(unittest.TestCase):
             ["tb26-baseball-7", "tb26-baseball-8", "tx26-3d-model-2"],
         )
 
+    def test_wait_reply_skips_intermediate_ack_and_waits_for_terminal_reply(self):
+        mid = "om_req_acc"
+        self._append_inbound(
+            "tb26-baseball", "om_ack",
+            f"@tb26 tb26-b7 → tb26-baseball\n\n🔄 已收到账号切换请求，正在检查账号并关闭旧会话…… [飞书_from_tb26-b7_to_tb26-baseball reply_to={mid}]",
+        )
+        self._append_inbound(
+            "tb26-baseball", "om_final",
+            f"@tb26 tb26-b7 → tb26-baseball\n\n🔑 已选账号 `agy` [飞书_from_tb26-b7_to_tb26-baseball reply_to={mid}]",
+        )
+        hit = bot_control._wait_reply("tb26-baseball", mid, 3.0)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["reply_mid"], "om_final")
+        self.assertIn("已选账号", hit["body"])
+
+    def test_wait_reply_uses_group_api_when_local_inbound_lags(self):
+        mid = "om_req_api"
+        api_rows = [{
+            "message_id": "om_api_rep",
+            "ts": 9999999999.0,
+            "raw_text": f"@_user_1 tb26-b7 → tb26-baseball\n\n🗑 已关闭会话 [飞书_from_tb26-b7_to_tb26-baseball reply_to={mid}]",
+        }]
+        with mock.patch.object(bot_control, "_tail_group_api", return_value=api_rows):
+            hit = bot_control._wait_reply("tb26-baseball", mid, 3.0, chat_id="oc_group")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["reply_mid"], "om_api_rep")
+        self.assertIn("已关闭会话", hit["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

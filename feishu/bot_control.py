@@ -15,7 +15,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
+import urllib.request
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -31,6 +34,16 @@ DEFAULT_CMD_TIMEOUT = 35.0
 DEFAULT_NEW_TIMEOUT = 120.0
 DEFAULT_HELLO_TIMEOUT = 90.0
 POLL_INTERVAL = 0.4
+API_CACHE_TTL = 0.8
+TOKEN_CACHE_TTL = 1800.0
+
+_API_CACHE_LOCK = threading.Lock()
+_API_CACHE: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+_TOKEN_CACHE: dict[str, tuple[float, str]] = {}
+
+_ACK_PREFIXES = (
+    "🔄 已收到",
+)
 
 _REFUSAL_MARKERS = (
     "已拒绝",
@@ -69,6 +82,129 @@ def _is_error_reply(body: str) -> bool:
     if not stripped:
         return False
     return any(stripped.startswith(marker) or marker in stripped[:40] for marker in _REFUSAL_MARKERS)
+
+
+def _is_ack_reply(body: str) -> bool:
+    stripped = (body or "").lstrip()
+    return any(stripped.startswith(prefix) for prefix in _ACK_PREFIXES)
+
+
+def _extract_msg_text(msg_type: str, content_raw: str) -> str:
+    if not content_raw:
+        return ""
+    try:
+        obj = json.loads(content_raw)
+    except ValueError:
+        return str(content_raw)
+    if msg_type == "text" and isinstance(obj, dict):
+        return str(obj.get("text") or "")
+    parts: list[str] = []
+
+    def _walk(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("text"), str):
+                parts.append(node["text"])
+            if isinstance(node.get("content"), str) and node.get("tag") in ("markdown", "lark_md"):
+                parts.append(node["content"])
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                _walk(v)
+
+    _walk(obj)
+    return "\n".join(parts)
+
+
+def _cached_tenant_token(sender: str) -> str | None:
+    now = time.monotonic()
+    with _API_CACHE_LOCK:
+        hit = _TOKEN_CACHE.get(sender)
+        if hit and now - hit[0] < TOKEN_CACHE_TTL:
+            return hit[1]
+    try:
+        import send_feishu_msg
+        app_id, app_secret = send_feishu_msg._bot_creds(sender)
+        token = send_feishu_msg._tenant_token(app_id, app_secret)
+    except Exception:  # noqa: BLE001
+        return None
+    if token:
+        with _API_CACHE_LOCK:
+            _TOKEN_CACHE[sender] = (time.monotonic(), token)
+    return token
+
+
+def _tail_group_api(sender: str, chat_id: str, page_size: int = 40) -> list[dict]:
+    """Read recent messages directly from Feishu group API (bypasses local bridge queue latency)."""
+    if not chat_id:
+        return []
+    key = (sender, chat_id)
+    now = time.monotonic()
+    with _API_CACHE_LOCK:
+        hit = _API_CACHE.get(key)
+        if hit and now - hit[0] < API_CACHE_TTL:
+            return hit[1]
+    token = _cached_tenant_token(sender)
+    if not token:
+        return []
+    qs = urllib.parse.urlencode({
+        "container_id_type": "chat",
+        "container_id": chat_id,
+        "sort_type": "ByCreateTimeDesc",
+        "page_size": str(page_size),
+    })
+    req = urllib.request.Request(
+        f"https://open.feishu.cn/open-apis/im/v1/messages?{qs}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    rows: list[dict] = []
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if data.get("code") == 0:
+            items = (data.get("data") or {}).get("items") or []
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                ct = it.get("create_time")
+                try:
+                    ts = float(ct) / 1000.0 if ct is not None else 0.0
+                except (TypeError, ValueError):
+                    ts = 0.0
+                raw = _extract_msg_text(
+                    str(it.get("msg_type") or ""),
+                    str((it.get("body") or {}).get("content") or ""),
+                )
+                rows.append({
+                    "message_id": it.get("message_id"),
+                    "ts": ts,
+                    "raw_text": raw,
+                })
+    except Exception:  # noqa: BLE001
+        return []
+    with _API_CACHE_LOCK:
+        _API_CACHE[key] = (time.monotonic(), rows)
+    return rows
+
+
+def _match_reply(rows: list[dict], marker: str, sent_at: float) -> dict | None:
+    for row in rows:
+        raw = str(row.get("raw_text") or "")
+        if marker not in raw:
+            continue
+        ts = float(row.get("ts") or 0.0)
+        if sent_at and ts and ts + 5.0 < sent_at:
+            continue
+        body = _strip_envelope(raw)
+        if _is_ack_reply(body):
+            continue
+        return {
+            "reply_mid": row.get("message_id"),
+            "ts": ts,
+            "body": body,
+            "raw_text": raw,
+        }
+    return None
 
 
 def _needs_proactive(sender: str, target: str, explicit: bool) -> bool:
@@ -115,24 +251,19 @@ def _tail_inbound(sender: str, max_lines: int = 80) -> list[dict]:
 
 
 def _wait_reply(sender: str, request_mid: str, timeout: float, *,
-                sent_at: float = 0.0, poll_interval: float = POLL_INTERVAL) -> dict | None:
-    """Wait for the peer's reply_to=<request_mid> record in local inbound ledger."""
+                sent_at: float = 0.0, chat_id: str | None = None,
+                poll_interval: float = POLL_INTERVAL) -> dict | None:
+    """Wait for the peer's terminal reply_to=<request_mid> via local ledger + Feishu group API."""
     deadline = time.monotonic() + max(1.0, float(timeout))
     marker = f"reply_to={request_mid}"
     while True:
-        for row in reversed(_tail_inbound(sender)):
-            raw = str(row.get("raw_text") or "")
-            if marker in raw:
-                ts = float(row.get("ts") or 0.0)
-                if sent_at and ts and ts + 5.0 < sent_at:
-                    continue
-                body = _strip_envelope(raw)
-                return {
-                    "reply_mid": row.get("message_id"),
-                    "ts": ts,
-                    "body": body,
-                    "raw_text": raw,
-                }
+        hit = _match_reply(list(reversed(_tail_inbound(sender))), marker, sent_at)
+        if hit:
+            return hit
+        if chat_id:
+            hit = _match_reply(_tail_group_api(sender, chat_id), marker, sent_at)
+            if hit:
+                return hit
         if time.monotonic() >= deadline:
             return None
         time.sleep(poll_interval)
@@ -199,7 +330,7 @@ def run_sequence(sender: str, target: str, commands: list[str], *,
             steps.append({**sent, "status": "sent_no_wait", "elapsed_sec": round(time.time() - t0, 2)})
             continue
         timeout = _timeout_for(text, cmd_timeout, new_timeout, hello_timeout)
-        reply = _wait_reply(sender, sent["request_mid"], timeout, sent_at=t0)
+        reply = _wait_reply(sender, sent["request_mid"], timeout, sent_at=t0, chat_id=sent.get("to"))
         elapsed = round(time.time() - t0, 2)
         if not reply:
             steps.append({**sent, "status": "timeout", "timeout_sec": timeout, "elapsed_sec": elapsed})
