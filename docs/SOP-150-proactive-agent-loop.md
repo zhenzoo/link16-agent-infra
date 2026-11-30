@@ -18,7 +18,7 @@ read_when:
   - 在任何电脑上为某只 Link16 智能体开启 24h Proactive 主动模式
   - 定时任务触发 Proactive 巡检与工作台刷新
   - 主人确认工作台中的表格拟填项或待发草稿，准备执行落表或以主人身份外发
-last_reviewed: 2026-11-28
+last_reviewed: 2026-11-30
 ---
 
 # SOP-150 · Link16 Proactive Agent 24h 主动闭环
@@ -46,6 +46,15 @@ last_reviewed: 2026-11-28
 本人提出项目事项或要求闭环，主号按业务查原单并派给原作者。原作者读原件、制作成品、自验，回填自己的工作台行与项目进度。有实际节点就按真实日期补项目日轴；涉及对接人就核实名、联系结果或待办动作。换机后仍由同一作者续办，主号核双端签回和同版预览后向本人汇报。独立复核者只读原件。
 
 **会话控制。** 0 号位的跨机与本机会话控制名单统一登记在跨机同步名册 `~/.claude-personal/link16/agent-registry.json` 的 `session_controls` 中（不依赖 Windows `HKLM` 注册表）。每条绑定一个 0 号位应用（`bot` + `app_id`）、协作群（`chat_id`）及受管机器列表（`machines`，省略或 `*` 表示同群全部机器）。接收桥逐条向飞书服务端回查原消息，核对发件应用、群、目标、原文和发送时间，对受管机器全部执行者放行 `/account`（只读查账号与切号 `/account <本机已登记账号>`）、`/screen`、`/close`、`/new`、`/stop`、`/clear`、`/handoff [profile]`。角色随名册长期生效，新注册执行者自动继承接收规则；修改或撤销后重启对应机器飞书桥即生效。
+
+**0 号位防自做硬约束（2026-11-30 主人拍板，覆盖四平台）。** 凡登记在 `session_controls` 的 0 号位总控（当前为 `tb26-baseball`、`tx26-3d-model`），职责严格限定为分派、转发、催办、验收汇总与工作台串行发布；**严禁亲自调研、查仓库代码、查历史会话占用上下文、改业务文件或执行业务脚本**。该规则由 `feishu/zero_seat_guard.py` 与四平台统一 `PreToolUse` 钩子 `feishu/hooks/bridge_zero_seat_pretool.py`（Claude Code、Codex、Kimi Code、Antigravity CLI 共用）机械拦截并落盘审计（`feishu/_state/zero-seat-audit-<bot>.jsonl`）：
+- **允许的协调工具与路径**：`session_work.py`、`send_feishu_msg.py`、`send_feishu_file.py`、`bot_control.py`、`bridge_history.py`、`proactive_*.py`、`refresh-board.py`、`text_lint.py`、`open_local.py`、`agent_profile_cli.py platforms`，以及读写 `PLAN-890*`、`scratch/` 临时转交稿与自有 `feishu/_state/proactive/<bot>/` 状态（读取额外放行自有 `bridge-inbox-<bot>-*.txt` 与 Link16 规范入口）。
+- **拦截动作**：联网搜索、代码检索（`Grep`/`Glob`）、读取业务仓代码或他人历史、写业务代码/文档、执行非白名单脚本或串联命令（如 `&& git log`、`python -c`）。非 0 号位与非托管终端自动放行。
+
+**A2A 防漏收三层硬保护（2026-11-30，覆盖四平台）。** 为根治 0 号位派单静默消失或收不到执行者结论，由 `feishu/a2a_delivery_guard.py` 串联入站、巡检与出站三道机械闸门：
+- **注入失败即时回源**：执行者桥收到带请求 `mid` 的 A2A 派单后在 `bridge-a2a-pending-<bot>.json` 登记；若粘贴/注入抛不可重试异常，桥立刻自动带真实 `<at>` 与 `reply_to=<mid>` 回传失败回执给请求方。
+- **开跑超时与退回空框自动告警**：`bridge_doctor` 每 30 秒核对未结 A2A 请求；若执行者非 `active` 且终端出现致命报错（如 `agy` 冷启 `Eligibility check failed: EOF`、认证或流断连）或超 60 秒零 outbox 活动并退回空提示符，桥自动幂等发回一次 `@peer` 异常回执，不再让 0 号位死等。
+- **回源 `@` 与群发强校验**：`send_feishu_msg.py` 拒绝向已登记协作群发无 `@` 纯文本，也拒绝正文出现字面 `@<已登记bot>` 却未附带真实 `<at>` 标签的死提醒；续跑孤立终答缺路由时自动回绑唯一未结 A2A 原单。
 
 实际操作统一走 `$feishu` 的高层组合入口 `python feishu/bot_control.py`（`status` 查资格与可控名单、`inspect` 一键查账号与截屏、`switch --account <profile> --close [--new]` 批量换号、`run` 执行任意命令链），不再逐条手工发令等待。在目标机运行 `python feishu/agent_grant.py review --bot <主号> --target <执行者> --command "/account"` 可只读核验本机配置；未配置 `session_controls` 的旧安装仍兼容原有逐目标 `project_controls`。
 

@@ -536,6 +536,7 @@ def write_hooks_settings(state_dir, hooks_dir):
     workline_stop = (Path(hooks_dir) / "bridge_workline_stop.py").as_posix()
     post = (Path(hooks_dir) / "bridge_posttool.py").as_posix()
     pre = (Path(hooks_dir) / "bridge_pretool.py").as_posix()
+    zero_seat_pre = (Path(hooks_dir) / "bridge_zero_seat_pretool.py").as_posix()
     ups = (Path(hooks_dir) / "bridge_userprompt.py").as_posix()
     cfg = {
         # 🚫 飞书桥【禁用 AskUserQuestion】（2026-06-22 用户决议·根治）：裸工具名 deny = 把它从模型上下文整个拿掉，
@@ -556,10 +557,13 @@ def write_hooks_settings(state_dir, hooks_dir):
             {"type": "command", "command": f'python "{stop}"', "timeout": 15, "async": True}]}],
         "PostToolUse": [{"matcher": PROGRESS_TOOLS, "hooks": [
             {"type": "command", "command": f'python "{post}"', "timeout": 10, "async": True}]}],
-        # PreToolUse(AskUserQuestion→写 kind:"ask")保留但【现已 dormant】：上面 deny 后 AskUserQuestion 永不触发
-        # → 此 hook 不再开火（留着是为「删 deny 即恢复」·不删它）。async 不阻塞。
-        "PreToolUse": [{"matcher": "AskUserQuestion", "hooks": [
-            {"type": "command", "command": f'python "{pre}"', "timeout": 10, "async": True}]}],
+        # PreToolUse：0 号位防自做同步门禁 + 保留 dormant 的 AskUserQuestion hook
+        "PreToolUse": [
+            {"matcher": ".*", "hooks": [
+                {"type": "command", "command": f'python "{zero_seat_pre}" --runtime claude', "timeout": 5}]},
+            {"matcher": "AskUserQuestion", "hooks": [
+                {"type": "command", "command": f'python "{pre}"', "timeout": 10, "async": True}]},
+        ],
     }}
     Path(state_dir).mkdir(parents=True, exist_ok=True)   # fresh repo(link16/新机 clone)首跑状态目录还不存在·先建（xhs 里桥借住的 _autopilot 早有·故旧桥从没暴露这缺口）
     p = Path(state_dir) / "bridge-hooks.json"

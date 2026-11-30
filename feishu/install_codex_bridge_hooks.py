@@ -33,12 +33,17 @@ def bridge_hooks(repo: Path) -> dict:
     workline_stop = repo / "feishu" / "hooks" / "bridge_workline_stop.py"
     post = repo / "feishu" / "hooks" / "codex_bridge_posttool.py"
     route = repo / "feishu" / "hooks" / "bridge_userprompt.py"
+    zero_seat = repo / "feishu" / "hooks" / "bridge_zero_seat_pretool.py"
     return {
         "Stop": [{
             "hooks": [
                 {"type": "command", "command": _hook_cmd(workline_stop), "timeout": 5},
                 {"type": "command", "command": _hook_cmd(stop), "timeout": 10},
             ],
+        }],
+        "PreToolUse": [{
+            "matcher": ".*",
+            "hooks": [{"type": "command", "command": f"{_hook_cmd(zero_seat)} --runtime codex", "timeout": 5}],
         }],
         "PostToolUse": [{
             # Current Codex canonical hook surfaces. Edit/Write are documented
@@ -92,6 +97,7 @@ def _is_bridge_command(command: str | None) -> bool:
         "/hooks/codex_bridge_posttool.py",
         "/hooks/bridge_userprompt.py",
         "/hooks/bridge_workline_stop.py",
+        "/hooks/bridge_zero_seat_pretool.py",
     ))
 
 

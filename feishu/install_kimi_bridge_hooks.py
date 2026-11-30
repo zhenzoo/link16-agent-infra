@@ -15,6 +15,7 @@ _HOOKS = (
     ("UserPromptSubmit", "bridge_userprompt.py", None),
     ("Stop", "bridge_workline_stop.py", None),
     ("PreToolUse", "bridge_kimi_pretool.py", "AskUserQuestion"),
+    ("PreToolUse", "bridge_zero_seat_pretool.py", None),
 )
 
 
@@ -25,6 +26,8 @@ def default_kimi_home() -> Path:
 
 def _hook_command(repo: Path, name="bridge_userprompt.py") -> str:
     hook = repo / "feishu" / "hooks" / name
+    if name == "bridge_zero_seat_pretool.py":
+        return f'python "{hook.as_posix()}" --runtime kimi'
     return f'python "{hook.as_posix()}"'
 
 

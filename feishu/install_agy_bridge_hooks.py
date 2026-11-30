@@ -29,8 +29,14 @@ def _hook_command(repo: Path) -> str:
     return f'python "{hook.as_posix()}"'
 
 
+def _zero_seat_command(repo: Path) -> str:
+    hook = repo / "feishu" / "hooks" / "bridge_zero_seat_pretool.py"
+    return f'python "{hook.as_posix()}" --runtime agy'
+
+
 def bridge_hook_spec(repo: Path) -> dict:
     cmd = _hook_command(repo)
+    zero_seat_cmd = _zero_seat_command(repo)
     return {
         "enabled": True,
         "SessionStart": [{"type": "command", "command": cmd, "timeout": 10}],
@@ -39,7 +45,11 @@ def bridge_hook_spec(repo: Path) -> dict:
             {
                 "matcher": "ask_question",
                 "hooks": [{"type": "command", "command": cmd, "timeout": 10}],
-            }
+            },
+            {
+                "matcher": "*",
+                "hooks": [{"type": "command", "command": zero_seat_cmd, "timeout": 5}],
+            },
         ],
         "PostToolUse": [
             {
@@ -83,15 +93,19 @@ def _load_json_object(path: Path, label: str) -> dict:
 def hooks_plan(agy_home: Path, repo: Path) -> tuple[dict, str | None]:
     agy_home, repo = Path(agy_home), Path(repo).resolve()
     target = agy_home / "config" / "hooks.json"
-    hook_file = repo / "feishu" / "hooks" / "bridge_agy_hook.py"
-    if not hook_file.is_file():
+    required_files = [
+        repo / "feishu" / "hooks" / "bridge_agy_hook.py",
+        repo / "feishu" / "hooks" / "bridge_zero_seat_pretool.py",
+    ]
+    missing = [str(path) for path in required_files if not path.is_file()]
+    if missing:
         return (
             {
                 "kind": "agy-bridge-hook",
                 "path": str(target),
                 "status": "conflict",
                 "error": "bridge hook script missing",
-                "missing": [str(hook_file)],
+                "missing": missing,
             },
             None,
         )
