@@ -118,6 +118,7 @@ import bridge_doctor  # noqa: E402  (v8 机械自愈：outbox 卡→自动修·�
 import bridge_process
 import kimi_process
 import bridge_injection  # noqa: E402  (桥/cron/watchdog/注册监督器跨进程共享注入锁)
+import a2a_delivery_guard  # noqa: E402  (四平台 A2A 防漏收：注入失败/退回空框自动回源告警与回址保底)
 import bridge_inbound  # noqa: E402  (accepted inbound 先于 slash/session 持久化)
 import bridge_inbox  # noqa: E402
 import bridge_control  # noqa: E402
@@ -2948,6 +2949,8 @@ async def _deliver_peer_result(bot_name, text, route, purpose, fragment):
         recorded = bool(sent["ok"] and sent["message_id"]) and _record_automatic_outbound(
             bot_name, sent["route"], sent["to"], text, sent["message_id"], fragment,
         )
+        if sent["ok"]:
+            a2a_delivery_guard.mark_answered(STATE_DIR, bot_name, route["mid"])
         receipt(bot_name, {**base, "kind": "peer_result", "target": sent["to"],
                            "delivered": sent["ok"], "via": sent["via"],
                            "mid": sent["message_id"], "err": sent["err"],
@@ -2960,7 +2963,13 @@ async def _deliver_peer_result(bot_name, text, route, purpose, fragment):
 
 
 async def _deliver_routed_new(bot, bot_name, text, route, purpose, fragment, route_to_dest):
-    effective = route if isinstance(route, dict) else (_load_turn_route(bot_name) or {"kind": "p2a"})
+    if isinstance(route, dict):
+        effective = route
+    else:
+        loaded = _load_turn_route(bot_name)
+        if purpose != "progress":
+            loaded = a2a_delivery_guard.resolve_open_return_route(STATE_DIR, bot_name, loaded)
+        effective = loaded or {"kind": "p2a"}
     kind = effective.get("kind") or "p2a"
     if kind == "a2a" and effective.get("peer"):
         return await _deliver_peer_result(bot_name, text, effective, purpose, fragment)
@@ -4151,6 +4160,7 @@ def _run_bot(bot_name=None):
                     # from/to stamp may carry reply_to=<original mid>: results
                     # still enter the session but never trigger automatic echo/DM.
                     env_route = "route=p2a"
+                    peer_route = None
                     if is_group:
                         _gid = getattr(msg, "chat_id", "") or ""
                         _gname = _group_display(_gid)                          # via=<群名>（名册·API 源头·ARCH-140 §7）
@@ -4189,6 +4199,12 @@ def _run_bot(bot_name=None):
                                     chat_id=msg.chat_id)
                                if agent_runtime.uses_app_server(bot) else None)
                     _check_startup_cancelled(bot)
+                    _obx_path = bridge_outbox.outbox_path(str(STATE_DIR), bot["name"])
+                    _obx_size0 = os.path.getsize(_obx_path) if os.path.exists(_obx_path) else 0
+                    if peer_route and not peer_route.get("reply_to"):
+                        a2a_delivery_guard.record_inbound_request(
+                            STATE_DIR, bot["name"], peer_route, outbox_size=_obx_size0,
+                        )
                     durable_inbox.boundary(msg.id, prompt=marker, session=target_session, handoff=handoff)
                     inject_ok = await asyncio.to_thread(
                         _inject, pty, ws, marker, idle_bot=bot if temporary_effort else None,
@@ -4200,6 +4216,11 @@ def _run_bot(bot_name=None):
                     # cannot prove non-delivery and must never trigger a replay.
                     if not inject_ok:
                         raise RuntimeError('终端交接结果不明；保留原记录，不自动重贴')
+                    if peer_route and not peer_route.get("reply_to"):
+                        _obx_size1 = os.path.getsize(_obx_path) if os.path.exists(_obx_path) else _obx_size0
+                        a2a_delivery_guard.mark_injected(
+                            STATE_DIR, bot["name"], msg.id, outbox_size=_obx_size1,
+                        )
                     blog(bot["name"], f"[{tid}] 已注入 pty={pty} pinned={'有' if pinned else '无(将探测)'}")
 
                     # v8：on_message 只「注入」；回复由 worker 会话的 hook→outbox→drainer 发（见 runner）。
@@ -4219,6 +4240,18 @@ def _run_bot(bot_name=None):
                 except Exception as e:  # noqa: BLE001
                     err = str(e)
                     blog(bot["name"], f"❌ 处理 {sender} 出错: {err[:300]}")
+                    if (peer_route and not peer_route.get("reply_to")
+                            and not isinstance(e, bridge_inbox.RetryableHandoffError)):
+                        try:
+                            await asyncio.to_thread(
+                                a2a_delivery_guard.notify_failure_once,
+                                STATE_DIR, bot["name"], msg.id,
+                                stage="桥入站注入失败",
+                                detail=f"{type(e).__name__}: {err[:200]}",
+                                runtime=agent_runtime.runtime_name(bot),
+                            )
+                        except Exception:  # noqa: BLE001 — 告警失败不掩盖原始异常
+                            pass
                     raise  # durable consumer retains preparation / submission state
         return on_message
 
@@ -4379,6 +4412,34 @@ def _run_bot(bot_name=None):
                         blog(bname, f"原生会话历史确认接收 {recovered} 条消息，已补齐收件回执")
                 except Exception as exc:
                     blog(bname, f"接收回执核对暂未完成，下轮继续：{type(exc).__name__}")
+            if a2a_delivery_guard.open_requests(STATE_DIR, bname):
+                try:
+                    def _check_a2a_open():
+                        act = bridge_activity.read_activity(STATE_DIR, bot).get("state") or "unknown"
+                        obx = bridge_outbox.outbox_path(ad, bname)
+                        sz = os.path.getsize(obx) if os.path.exists(obx) else 0
+                        scr = ""
+                        if act != "active":
+                            rec_pin = load_session(bname) or {}
+                            if rec_pin.get("pty"):
+                                try:
+                                    scr = read_screen(rec_pin["pty"], 25)
+                                except Exception:  # noqa: BLE001
+                                    scr = ""
+                        return a2a_delivery_guard.inspect_pending_requests(
+                            STATE_DIR, bname,
+                            activity_state=act,
+                            outbox_size=sz,
+                            screen=scr,
+                            inbox_row_fn=durable_inbox.get,
+                            runtime=agent_runtime.runtime_name(bot),
+                        )
+                    notified_rows = await asyncio.to_thread(_check_a2a_open)
+                    for item in notified_rows:
+                        if item.get("sent"):
+                            blog(bname, f"⚠️ A2A 防漏收告警已回源 @{item.get('peer')}（原单 {item.get('mid')[-6:]} · {item.get('trigger')}）")
+                except Exception as exc:  # noqa: BLE001
+                    blog(bname, f"A2A 防漏收巡检暂未完成：{type(exc).__name__}")
             st, p = bridge_outbox.pending_status(ad, bname, timeout=PENDING_TIMEOUT_SEC)
             if st in ("none", "waiting"):
                 return

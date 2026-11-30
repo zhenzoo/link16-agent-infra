@@ -477,6 +477,8 @@ def main():
     ap.add_argument("--round-json", type=Path, help="按本人原消息逐段核对本批派单")
     ap.add_argument("--coordination", choices=["handoff","receipt","publish","compute","control"],
                     help="只做停笔交接、收回执、发布已验版本、运行既定计算或平台控制")
+    ap.add_argument("--allow-unmentioned", dest="allow_unmentioned", action="store_true",
+                    help="明确允许在已登记协作群发无 @ 广播（默认拦截，防漏收）")
     a = ap.parse_args()
 
     if a.list_agents:
@@ -571,6 +573,14 @@ def main():
     ats = list(dict.fromkeys(ats))  # 去重保序
 
     try:
+        import a2a_delivery_guard
+        a2a_delivery_guard.validate_group_send_mentions(
+            bot=a.bot,
+            target=target,
+            text=a.text,
+            ats=ats,
+            allow_unmentioned=a.allow_unmentioned,
+        )
         guard = turn_delivery_guard.guard_outbound(
             STATE_DIR, a.bot, target,
             bridge_session=os.environ.get("FEISHU_BRIDGE_SESSION"),
