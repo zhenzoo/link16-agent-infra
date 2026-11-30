@@ -22,7 +22,83 @@ def ordered_assignments(plan):
     return new_ids+[r["id"] for r in previous if r["id"] not in new_ids],owners
 
 
+def batch_fingerprint(plan):
+    if "publication_batch" not in plan:
+        return ""
+    source = [plan["dispatch_bot"], plan["publication_batch"]]
+    return hashlib.sha256(json.dumps(source, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def check_publication_batch(plan):
+    if plan is None or "publication_batch" not in plan:
+        return
+    from proactive_contacts import receipt_path
+    from proactive_followup import Followup
+    batch = plan["publication_batch"]
+    if not isinstance(batch, dict) or not isinstance(batch.get("register"), str) or not batch["register"]:
+        raise ValueError("本批须指向发出时保存的派单清单")
+    bot = plan["dispatch_bot"]
+    assignments = json.loads(receipt_path(bot, batch["register"]).read_text("utf-8-sig"))
+    delayed = batch.get("deferred", {})
+    if not isinstance(assignments, list) or not assignments or not isinstance(delayed, dict):
+        raise ValueError("本批须有原派单，慢项单列须注明原因")
+    tasks = Followup(bot).read()["tasks"]
+    seen = set()
+    ready = {}
+    for assignment in assignments:
+        if not isinstance(assignment, dict) or not isinstance(assignment.get("id"), str):
+            raise ValueError("本批派单缺少任务编号")
+        key = assignment["id"]
+        task = tasks.get(key, {})
+        if (key in seen or not assignment.get("peer") or task.get("peer") != assignment["peer"]
+                or not assignment.get("request_mid") or task.get("request_mid") != assignment["request_mid"]):
+            raise ValueError("本批派单与原作者或原消息不符：" + key)
+        seen.add(key)
+        if task.get("closed") and task.get("acceptance_receipt") and task.get("preview") and not task.get("retired_to"):
+            if key in delayed:
+                raise ValueError("已齐件的成果须纳入本批：" + key)
+            ready[key] = task
+        elif key not in delayed or not isinstance(delayed[key], str) or not delayed[key].strip():
+            raise ValueError("本批仍缺原作者验收与同版预览：" + key)
+    if set(delayed) - seen or not ready:
+        raise ValueError("慢项须属于本批，且至少已有一份可发布成果")
+    targets = batch.get("rows", {})
+    if not isinstance(targets, dict) or set(targets) - seen:
+        raise ValueError("批次成果行须对应原派单")
+    return ready
+
+
+def check_batch_rows(dom, plan, ready):
+    from bot_names import normalize
+    targets = plan["publication_batch"].get("rows", {})
+    visible = {row["data-business-id"]:row for row in dom.select("#business tr[data-business-id]")}
+    closed_by_id = {c["id"]: c for c in (plan.get("closed_outcomes") or []) if isinstance(c, dict) and c.get("id")}
+    dropped_ids = {d["id"] for d in (plan.get("dropped_outcomes") or []) if isinstance(d, dict) and d.get("id")}
+    for key, task in ready.items():
+        ids = targets.get(key, [key])
+        if not isinstance(ids, list) or not ids or any(not isinstance(r, str) for r in ids):
+            raise ValueError("原单缺少对应的工作台成果行：" + key)
+        for row_id in ids:
+            if row_id in closed_by_id:
+                if row_id in visible:
+                    raise ValueError("已闭环业务必须从业务栏彻底移除：" + row_id)
+                if normalize(closed_by_id[row_id].get("author")) != normalize(task["peer"]):
+                    raise ValueError("已闭环批次成果行作者与原派单不符：" + row_id)
+                continue
+            if row_id in dropped_ids:
+                if row_id in visible:
+                    raise ValueError("作废剔除项不得留在业务栏：" + row_id)
+                continue
+            row = visible.get(row_id)
+            author = row.select_one(".identity small") if row else None
+            results = row.select("td.outcomes > :not(.owner-review)") if row else []
+            if (not author or author.get_text(strip=True) != task["peer"]
+                    or not any(part.get_text(strip=True) for part in results)):
+                raise ValueError("成品缺少本批原作者的实际成果行：" + row_id)
+
+
 def apply_round(rows,plan):
+    check_publication_batch(plan)
     order,owners=ordered_assignments(plan)
     registered={}
     if plan.get("mode") == "arrange_business":
@@ -60,7 +136,8 @@ def apply_round(rows,plan):
                 if entry["type"] == "draft_message":
                     if entry["recipient"] not in policies:
                         raise ValueError("采购草稿收件人未登记")
-                    check_message(entry["text"], policies[entry["recipient"]])
+                    check_message(entry["text"], policies[entry["recipient"]], entry["recipient"],
+                                  business=key, receipt=plan.get("receipts", {}).get(key))
         pair = plan.get("artifact_pairs", {}).get(key)
         if pair:
             row["artifact_pair"] = pair
@@ -107,6 +184,15 @@ def validate_html(page,plan=None):
     from user_text import require_text
     require_text(str(page), "html")
     dom=page if isinstance(page,BeautifulSoup) else BeautifulSoup(page,"html.parser")
+    batch_marker = dom.select_one("#business[data-publication-batch]")
+    if batch_marker is not None:
+        if not plan or batch_marker["data-publication-batch"] != batch_fingerprint(plan):
+            raise ValueError("本批发布须带入生成该页的批次登记")
+    if plan and "publication_batch" in plan and batch_marker is None:
+        raise ValueError("成品缺少本批齐件登记")
+    ready = check_publication_batch(plan)
+    if ready:
+        check_batch_rows(dom, plan, ready)
     if (plan is not None and "outcomes" in plan) or dom.select_one("#workbench-outcomes"):
         from proactive_outcomes import validate
         return validate(dom, plan)
@@ -242,7 +328,8 @@ def validate_html(page,plan=None):
                 recipient = draft.summary.get_text().removeprefix("拟发给 ")
                 if policies and recipient not in policies:
                     raise ValueError("采购草稿收件人未登记")
-                check_message(draft.blockquote.get_text(), policies.get(recipient))
+                check_message(draft.blockquote.get_text(), policies.get(recipient), recipient, business=spec["id"],
+                              receipt=plan.get("receipts", {}).get(spec["id"]))
         media=[m.get("data-sha256") for m in attachments.select("figure img,figure video")]
         if media!=spec["media"] or (not media and attachments.get_text(strip=True)):
             raise ValueError("无原附件须留白，有原附件须与署名指纹相符")

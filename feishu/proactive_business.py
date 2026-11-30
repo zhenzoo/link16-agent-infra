@@ -37,6 +37,64 @@ def link(label, url, receipt=False):
     return f'<a href="{address(url)}"{mark}>{text(label, 160)}</a>'
 
 
+def draft_markup(source, visuals=()):
+    from bs4 import BeautifulSoup
+    from markdown_it import MarkdownIt
+
+    parser = MarkdownIt("commonmark", {"html": False}).enable("table").disable("image")
+    body = BeautifulSoup(parser.render(source), "html.parser")
+    for anchor in body.select("a[href]"):
+        target = urlsplit(anchor["href"])
+        if target.scheme != "https" or not target.hostname or target.username or target.password:
+            raise ValueError("采购原稿中的资料链接须为 HTTPS 在线原件")
+        anchor["rel"] = ["noopener", "noreferrer"]
+        anchor["target"] = "_blank"
+    for visual in visuals:
+        anchors=body.find_all("a",href=visual["href"])
+        if len(anchors)!=1 or not re.fullmatch(r"[0-9a-f]{64}",visual["sha256"]):
+            raise ValueError("动图须对应拟发原稿中唯一的线上材料")
+        image=body.new_tag("img",src=visual["url"],alt=visual["label"],loading="lazy")
+        image["data-draft-gif"]=visual["sha256"]
+        anchors[0].append(image)
+    return str(body)
+
+
+def checked_draft_source(quote, visuals=(), hosted=False):
+    """Check the displayed content and destinations against the author's original Markdown."""
+    from bs4 import BeautifulSoup
+    source = quote.get("data-draft-source")
+    if source is None:
+        if quote.find():
+            raise ValueError("纯文字拟发稿夹带了未登记的内容")
+        return quote.get_text()
+    view=BeautifulSoup(str(quote),"html.parser").blockquote
+    images=view.select("img[data-draft-gif]")
+    if len(images)!=len(visuals):
+        raise ValueError("拟发稿中的动图与原作者材料数量不符")
+    by_href={m["href"]:m for m in visuals}
+    if len(by_href)!=len(visuals):
+        raise ValueError("每张配图须绑定独立的原文链接")
+    for image in images:
+        visual=by_href.pop(image.parent.get("href"), None) if image.parent else None
+        if visual is None:
+            raise ValueError("静图或动图位置与原文图块不符")
+        sha=visual["sha256"]
+        suffix=visual.get("suffix", ".gif")
+        if suffix not in {".gif", ".png", ".jpg", ".jpeg", ".webp"}:
+            raise ValueError("采购配图格式不符")
+        hosted_suffix=".jpg" if suffix==".jpeg" else suffix
+        if (not image.parent or image.parent.name!="a" or image.parent.get("href")!=visual["href"]
+                or image.get("data-draft-gif")!=sha or image.get("alt")!=visual["label"]
+                or (hosted and image.get("src")!="assets/img-"+sha+hosted_suffix)
+                or (not hosted and Path(image.get("src","")).name!=sha+suffix)):
+            raise ValueError("拟发稿的动图位置、文件或资料入口不符")
+        image.decompose()
+    expected = BeautifulSoup(draft_markup(source), "html.parser")
+    if view.contents != expected.contents:
+        raise ValueError("拟发稿可见正文、表格或链接与作者原文不符")
+    return source
+
+
 def result(item, evidence=""):
     kind = item["type"]
     if kind == "status":
@@ -63,6 +121,10 @@ def result(item, evidence=""):
     if kind=="draft_message":
         if not evidence:
             raise ValueError("待审消息须有原作者回执")
+        if item.get("format") == "markdown":
+            source = item["text"]
+            return ('<details class="draft-message"><summary>拟发给 '+text(item["recipient"],50)+'</summary>'
+                    '<blockquote data-draft-source="'+text(source,12000)+'">'+draft_markup(source,item.get("inline_media",[]))+'</blockquote></details>')
         return ('<details class="draft-message"><summary>拟发给 '+text(item["recipient"],50)+'</summary>'
                 '<blockquote>'+text(item["text"],12000)+'</blockquote></details>')
     if kind == "message":
@@ -80,7 +142,12 @@ def result(item, evidence=""):
             if entry.get("review_bundle"):
                 anchor = anchor.replace("<a ", '<a data-result-review="chapters" ', 1)
             links.append(anchor)
-        return '<div class="result-links">' + ''.join(links) + '</div>'
+        content = '<div class="result-links">' + ''.join(links) + '</div>'
+        if item.get("drafts"):
+            from proactive_draft_navigation import caption
+            items = ''.join('<li>' + escape(caption(draft)) + '</li>' for draft in item["drafts"])
+            content += '<ul class="draft-locators">' + items + '</ul>'
+        return content
     if kind == "documents":
         docs = []
         for doc in item["items"]:
@@ -300,7 +367,7 @@ def day_timeline(months, tracks, entries, schedule, render_node):
 
 
 def render(owner, timestamp, rows, approvals, timeline, online_url, round_plan=None):
-    from proactive_business_contract import apply_round, row_signatures, validate_html
+    from proactive_business_contract import apply_round, batch_fingerprint, row_signatures, validate_html
     marker=round_attr=""
     unified = round_plan is not None and "outcomes" in round_plan
     if round_plan:
@@ -311,9 +378,20 @@ def render(owner, timestamp, rows, approvals, timeline, online_url, round_plan=N
         metadata=json.dumps(row_signatures(rows),ensure_ascii=False,separators=(",",":")).replace("<","\\u003c")
         marker=f'<script type="application/json" id="workbench-round-checks">{metadata}</script>'
         if unified:
-            registry = json.dumps({"url": round_plan["workbench_url"], "rows": round_plan["outcomes"]}, ensure_ascii=False).replace("<", "\\u003c")
+            registered = {"url": round_plan["workbench_url"], "rows": round_plan["outcomes"]}
+            if round_plan.get("closed_outcomes"):
+                registered["closed_outcomes"] = round_plan["closed_outcomes"]
+            if round_plan.get("dropped_outcomes"):
+                registered["dropped_outcomes"] = round_plan["dropped_outcomes"]
+            if round_plan.get("workbench_local_file"):
+                registered["local_file"] = round_plan["workbench_local_file"]
+                if round_plan.get("show_both_entries"):
+                    registered["show_both_entries"] = True
+            registry = json.dumps(registered, ensure_ascii=False).replace("<", "\\u003c")
             marker += f'<script type="application/json" id="workbench-outcomes">{registry}</script>'
         round_attr=f' data-round="{text(round_plan["date"])}"'
+        if "publication_batch" in round_plan:
+            round_attr += f' data-publication-batch="{batch_fingerprint(round_plan)}"'
     css = Path(__file__).with_name("proactive_business.css").read_text(encoding="utf8")
     cloud = f'<a class="board-cloud" href="{address(online_url)}" aria-label="线上工作台">云</a>' if online_url else ""
     approval_section = "" if unified else f'<section class="major" id="approvals"><h2>审批</h2>{approvals}</section>'

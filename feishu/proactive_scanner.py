@@ -1010,18 +1010,22 @@ def _task_messages(tasks, *, delivered=False):
             f'<h3>{heading}</h3>' + "".join(rows) + '</section>') if rows else ""
 
 
-def _project_timeline(config, closed, tasks, output_dir, *, daily=False):
-    if not config:
+def _project_timeline(config, closed, tasks, output_dir, *, daily=False, closed_outcomes=None):
+    from proactive_outcomes import timeline_entries_from_closed
+    archived_nodes = timeline_entries_from_closed({"closed_outcomes": closed_outcomes or []}) if closed_outcomes else []
+    if not config and not archived_nodes:
         return ""
+    config = config or {"months": [], "tracks": [], "nodes": []}
     esc = html.escape
     # Only explicit decisions and delivered files are eligible for project history.
     entries = []
     for entry in config.get("nodes", []):
         previous = closed.get(entry.get("closed_id"), {})
         entries.append({**previous, **entry})
+    entries.extend(archived_nodes)
     entries.extend(task for task in tasks if task.get("closed") is True)
-    months = list(config["months"])
-    lanes = list(config["tracks"])
+    months = list(config.get("months") or [])
+    lanes = list(config.get("tracks") or [])
     schedule = list(config.get("schedule") or [])
     def month_of(entry):
         return str(entry.get("month") or entry.get("date") or entry.get("at") or entry.get("start_date") or "")[:7]
@@ -1032,7 +1036,9 @@ def _project_timeline(config, closed, tasks, output_dir, *, daily=False):
     for entry in entries:
         kind = entry.get("kind")
         title = entry.get("title") or entry.get("topic")
-        if not (title and month_of(entry) and track_of(entry) and (entry.get("source") or entry.get("source_id") or entry.get("links"))):
+        if not (title and month_of(entry) and track_of(entry) and (
+                entry.get("source") or entry.get("source_id") or entry.get("links")
+                or entry.get("url") or entry.get("preview_url"))):
             continue
         if kind == "file" and entry.get("edition") or kind == "meeting" and all(
                 entry.get(f) for f in ("background", "question", "result")) and (entry.get("person") or entry.get("respondent")):
@@ -1054,9 +1060,16 @@ def _project_timeline(config, closed, tasks, output_dir, *, daily=False):
     months.sort()
     def node(entry):
         is_file = entry["kind"] == "file"
-        fields = [("版本", entry["edition"])] if is_file else [
-            ("背景", entry["background"]), ("问题", entry["question"]),
-            ("答复人", entry.get("respondent") or entry.get("person")), ("结论", entry["result"])]
+        if is_file:
+            fields = [("版本", entry["edition"])]
+            if entry.get("deliverable"):
+                fields.append(("交付", entry["deliverable"]))
+            if entry.get("counterparty"):
+                fields.append(("对齐对象", entry["counterparty"]))
+        else:
+            fields = [
+                ("背景", entry["background"]), ("问题", entry["question"]),
+                ("答复人", entry.get("respondent") or entry.get("person")), ("结论", entry["result"])]
         content = "".join(f'<div><dt>{k}</dt><dd>{esc(str(v))}</dd></div>' for k,v in fields)
         links = []
         for item in entry.get("links") or []:
@@ -1073,6 +1086,9 @@ def _project_timeline(config, closed, tasks, output_dir, *, daily=False):
             links.append(_link("原消息",receipt))
         key = str(entry.get("id") or "")
         ident = f' id="node-{key}" data-record-id="{key}"' if re.fullmatch(r"[A-Za-z0-9_-]+", key) else ""
+        closed_bid = str(entry.get("closed_business_id") or "")
+        if closed_bid and re.fullmatch(r"[A-Za-z0-9_-]+", closed_bid):
+            ident += f' data-closed-business-id="{esc(closed_bid)}"'
         if daily:
             title = str(entry.get("display_title") or entry.get("title") or entry["topic"])
             group = str(entry.get("track") or "").partition(" · ")[0]
@@ -1081,7 +1097,12 @@ def _project_timeline(config, closed, tasks, output_dir, *, daily=False):
             edition = str(entry.get("edition") or "").replace("初版","V1.0").replace("第一版","V1.0")
             caption = esc(title)+(f'<small class="node-version">{esc(edition)}</small>' if edition and edition not in title else "")
             if is_file:
-                content = f'<div><dt>版本</dt><dd>{esc(edition)}</dd></div>'
+                daily_fields = [("版本", edition)]
+                if entry.get("deliverable"):
+                    daily_fields.append(("交付", entry["deliverable"]))
+                if entry.get("counterparty"):
+                    daily_fields.append(("对齐对象", entry["counterparty"]))
+                content = "".join(f'<div><dt>{k}</dt><dd>{esc(str(v))}</dd></div>' for k, v in daily_fields)
             return (f'<article class="timeline-node review-topic" data-kind="{entry["kind"]}"{ident}>'
                     f'<button type="button" data-event-open>{caption}</button>'
                     f'<dialog class="timeline-dialog"><header><b>{esc(title)}</b><button type="button" data-event-close>关闭</button></header>'
@@ -1125,7 +1146,14 @@ def render_html(payload: dict[str, Any], actions_pack: dict[str, Any] | None = N
         return render_archived_html(payload, pack, output_dir=output_dir)
     if pack.get("outcome_policy") == "one-per-row" and not (pack.get("business_round") or {}).get("outcomes"):
         raise ValueError("此工作台须先登记每行唯一成果")
-    timeline = _project_timeline(pack.get("project_timeline"), pack.get("closed_items") or {}, pack.get("work_items") or [], output_dir, daily=True)
+    timeline = _project_timeline(
+        pack.get("project_timeline"),
+        pack.get("closed_items") or {},
+        pack.get("work_items") or [],
+        output_dir,
+        daily=True,
+        closed_outcomes=(pack.get("business_round") or {}).get("closed_outcomes"),
+    )
     owner=payload.get("owner_name") or payload.get("bot") or "本人"
     return render(owner, dt.datetime.now(TZ_SHANGHAI),
                   pack["business_rows"] if "business_rows" in pack else migrate_registered_rows(pack),
@@ -1454,12 +1482,31 @@ def main() -> int:
         payload = scan_feishu(args.bot, days=args.days, check_replies=not args.no_reply_check)
 
     out_html = Path(args.out_html).resolve()
-    if out_html.is_file() and not (actions_pack or {}).get("business_round"):
+    round_plan = (actions_pack or {}).get("business_round") or {}
+    if "publication_batch" in round_plan:
+        if (round_plan.get("dispatch_bot") != args.bot or
+                os.environ.get("FEISHU_BRIDGE_SESSION", args.bot) != args.bot):
+            raise ValueError("同批工作台须由登记主号写入")
+    if out_html.is_file() and "publication_batch" not in round_plan:
         from bs4 import BeautifulSoup
         existing = BeautifulSoup(out_html.read_text("utf-8-sig"), "html.parser")
-        if existing.select_one("#business[data-round], #workbench-round-checks"):
+        marked = existing.select_one("#business[data-publication-batch]")
+        if marked and marked.get("data-round") == round_plan.get("date"):
+            raise ValueError("更新这轮工作台须带入全批派单登记")
+        if not round_plan and existing.select_one("#business[data-round], #workbench-round-checks"):
             raise ValueError("当前工作台已登记晨间业务，须带入原工作包后再生成")
-    _write_output(out_html, render_html(payload, actions_pack=actions_pack, output_dir=out_html.parent))
+    rendered = render_html(payload, actions_pack=actions_pack, output_dir=out_html.parent)
+    from proactive_row_signoff import PRIVATE, Board
+    if (PRIVATE / args.bot / "online-target.json").is_file() and out_html.is_file():
+        from bs4 import BeautifulSoup
+        existing = BeautifulSoup(out_html.read_bytes(), "html.parser")
+        if existing.select_one("#workbench-outcomes"):
+            if round_plan.get("dispatch_bot") != args.bot or "outcomes" not in round_plan:
+                raise ValueError("更新原工作台须保留登记主号和业务行")
+            board = Board(round_plan)
+            if board.desktop == out_html:
+                board.receipts(board.changes(BeautifulSoup(rendered, "html.parser")), "原稿")
+    _write_output(out_html, rendered)
     mobile = {}
     if args.mobile_out_dir:
         from proactive_mobile import pack

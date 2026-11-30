@@ -11,3 +11,7 @@
 #business[data-round] .identity small{overflow-wrap:anywhere;white-space:normal;text-overflow:clip}
  .local-artifact-path {display:none;overflow-wrap:anywhere;user-select:all}
  .local-artifact-path:target, .local-artifact-path.is-visible {display:block}
+.board-local{position:absolute;right:0;top:0;z-index:2;text-align:right;color:var(--green)}.board-local summary{cursor:pointer;font-weight:650}.board-local>div{width:min(350px,calc(100vw - 30px));padding:12px;background:white;border:1px solid #c2d0c7;border-radius:6px;text-align:left}.board-local code{display:block;overflow-wrap:anywhere;user-select:all}.board-local button{margin:8px 8px 0 0;cursor:pointer}
+.draft-message blockquote[data-draft-source]{white-space:normal;overflow-wrap:anywhere}.draft-message blockquote p{margin:.65em 0}.draft-message blockquote ol,.draft-message blockquote ul{padding-inline-start:1.5em}.draft-message blockquote table{border-collapse:collapse;width:100%;font-size:.92em}.draft-message blockquote th,.draft-message blockquote td{padding:.3em;border:1px solid #c2d0c7;vertical-align:top}
+.board-local:has(+.board-cloud){right:2.2em}.board-cloud[aria-current=page]{text-decoration:none}
+.draft-message img[data-draft-gif]{display:block;max-width:100%;width:320px;height:auto;margin:.4em 0 .8em;border-radius:4px}

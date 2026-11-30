@@ -144,7 +144,7 @@ class Bundle:
             self.audio[path] = entry
         return self.audio[path]
 
-    def build(self):
+    def build(self, round_plan=None):
         source = self.board.read_bytes()
         board = BeautifulSoup(source.decode("utf-8-sig"), "html.parser")
         sections = [n.get("id") for n in board.select("main > section.major")]
@@ -157,7 +157,7 @@ class Bundle:
         if business:
             from proactive_business import result
             from proactive_business_contract import validate_html
-            validate_html(board)
+            validate_html(board, round_plan)
             for status in board.select("#business .result-status"):
                 result({"type":"status","text":status.get_text()})
             for metric in board.select("#business .facts span"):
@@ -169,6 +169,10 @@ class Bundle:
                 original = relative_target(self.board,medium["src"])
                 if not can_read(original,self.roots,VIDEO if medium.name=="video" else IMAGES) or digest(original.read_bytes()) != medium.get("data-sha256"):
                     raise ValueError("业务配图和登记的源指纹不符")
+            for image in board.select("#business .draft-message img[data-draft-gif]"):
+                original = relative_target(self.board,image["src"])
+                if not can_read(original,self.roots,IMAGES) or digest(original.read_bytes())!=image["data-draft-gif"]:
+                    raise ValueError("采购消息内联配图与原件指纹不符")
             if any(len(row.find_all(["td","th"],recursive=False))!=4 for row in board.select("#business tr[data-business-id]")):
                 raise ValueError("业务行应为四列")
         if not legacy and not business and (not sections or len(sections) != len(set(sections)) or not set(sections) <= allowed):
@@ -200,6 +204,33 @@ class Bundle:
         # A paired local entry opens the original on desktop. On a hosted
         # board the same control reveals its checked workstation path.
         original_paths = []
+        outcome_marker = board.select_one("#workbench-outcomes")
+        navigation = json.loads(outcome_marker.string) if outcome_marker else {}
+        local_file = navigation.get("local_file")
+        if local_file:
+            selected = relative_target(self.board, local_file)
+            if (not self.archive_paths or not selected or selected.parent != self.board.parent or
+                    local_file != selected.name or not can_read(selected, [self.board.parent], HTML)):
+                raise ValueError("工作台本地入口须为已选择展示的同目录原 HTML")
+            cloud = board.select_one("main > a.board-cloud")
+            local = BeautifulSoup('<details class="board-local"><summary>本地</summary>'
+                                  '<div><code data-workbench-path></code><button type="button" data-copy-board>'
+                                  '复制路径</button><span role="status"></span></div></details>', "html.parser").details
+            if navigation.get("show_both_entries"):
+                cloud["aria-current"] = "page"
+                cloud.insert_before(local)
+            else:
+                cloud.replace_with(local)
+            original_paths.append((local.code, selected))
+            script = board.new_tag("script")
+            script.string = """document.querySelector('[data-copy-board]').addEventListener('click', async e => {
+                const box=e.currentTarget.parentElement, code=box.querySelector('code'), status=box.querySelector('[role=status]');
+                try { await navigator.clipboard.writeText(code.textContent); status.textContent='已复制'; }
+                catch { const range=document.createRange(); range.selectNodeContents(code);
+                  const selection=window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+                  status.textContent=document.execCommand('copy')?'已复制':'已选中，可手动复制'; }
+            });"""
+            board.body.append(script)
         marker = board.select_one("#workbench-round-checks")
         for spec in json.loads(marker.string) if marker else []:
             pair = spec.get("artifact_pair")
@@ -210,6 +241,12 @@ class Bundle:
                 raise ValueError("双入口成品须有已授权展示路径的本地原 HTML")
             row = board.find(id="business-" + spec["id"])
             anchor = row.select_one(".result-links a")
+            if pair.get("hosted_local"):
+                from proactive_taste import artifact_links
+                artifact_links(pair)
+                anchor["href"] = pair["hosted_local"]
+                anchor["title"] = "打开本地原稿在网页端的同版章节"
+                continue
             pointer = board.new_tag("code", id="local-" + spec["id"])
             pointer["class"] = ["local-artifact-path"]
             anchor["href"] = "#" + pointer["id"]
@@ -596,9 +633,17 @@ def pack(board, output, extra_roots=(), *, archive_paths=False, round_plan=None)
         stage = Path(tmp) / "site"
         stage.mkdir()
         bundle = Bundle(board, stage, roots, archive_paths=archive_paths)
-        bundle.build()
+        bundle.build(round_plan)
         from proactive_business_contract import validate_html
-        validate_html((stage/"index.html").read_text("utf8"),round_plan)
+        candidate = BeautifulSoup((stage/"index.html").read_bytes(), "html.parser")
+        validate_html(candidate,round_plan)
+        registered_board = (output.parent/"online-target.json").is_file() and output.name == "mobile"
+        if registered_board:
+            from proactive_row_signoff import binding_path, check_candidate
+            if (not round_plan or "outcomes" not in round_plan
+                    or binding_path(round_plan).resolve() != (output.parent/"online-target.json").resolve()):
+                raise ValueError("正式手机包需要原工作台的逐行发布登记")
+            check_candidate(candidate, round_plan)
         files = sorted(p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file())
         inventory_path = Path(tmp) / "allowlist.json"
         inventory_path.write_text(json.dumps(files), encoding="utf-8")
@@ -621,6 +666,9 @@ def pack(board, output, extra_roots=(), *, archive_paths=False, round_plan=None)
                        *bundle.archived.values()]}.values()),
                    "local_references_marked": bundle.unavailable}
         bridge_injection.atomic_write_json(output / (version + ".receipt.json"), receipt)
+        if registered_board:
+            from proactive_row_signoff import freeze_registration
+            freeze_registration(output, version, round_plan)
         return receipt
 
 

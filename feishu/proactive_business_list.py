@@ -387,7 +387,11 @@ def main(argv=None):
         if "outcomes" in plan:
             authors = {key: agent for key, _, agent, _ in rows}
             specs = plan["outcomes"]
-            if ({s["parent"] for s in specs} != set(authors)
+            retired_parents = ({c["parent"] for c in (plan.get("closed_outcomes") or []) if isinstance(c, dict) and c.get("parent")}
+                               | {d["parent"] for d in (plan.get("dropped_outcomes") or []) if isinstance(d, dict) and d.get("parent")})
+            active_parents = {s["parent"] for s in specs}
+            if (not active_parents.issubset(authors) or not retired_parents.issubset(authors)
+                    or (active_parents | retired_parents) != set(authors)
                     or len({s["id"] for s in specs}) != len(specs)):
                 raise ValueError("清单中有未覆盖的业务或重复结果行")
             rows = [(s["id"], field(s["name"], "业务项"), authors[s["parent"]],
