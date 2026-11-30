@@ -27,8 +27,6 @@ def _read_stdin_json():
 
 def main():
     bot = os.environ.get("FEISHU_BRIDGE_SESSION")
-    if not bot:
-        return
     try:
         inp = _read_stdin_json()
     except Exception:  # noqa: BLE001
@@ -36,6 +34,17 @@ def main():
     from bridge_env import nested_agent
     if nested_agent(inp):
         return  # bot 里再起的智能体不是 bot 本身
+
+    answer = inp.get("last_assistant_message")
+    if isinstance(answer, str) and answer.strip():
+        from user_text import stop_feedback
+        feedback = stop_feedback(answer)
+        if feedback:
+            print(json.dumps(feedback, ensure_ascii=False))
+            if feedback.get("decision") == "block":
+                return
+    if not bot:
+        return
 
     if os.environ.get("FEISHU_CODEX_EVENT_STREAM") == "1":
         # The app-server observer receives the authoritative typed final item.

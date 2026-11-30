@@ -37,13 +37,6 @@ def _label(tool_name, tool_input):
 
 def main():
     bot = os.environ.get("FEISHU_BRIDGE_SESSION")
-    if not bot:
-        return
-    # app-server-canary has a typed item observer that emits grouped tool
-    # milestones.  Keeping this raw PostToolUse producer enabled would double
-    # every tool and reintroduce command text into the card.
-    if os.environ.get("FEISHU_CODEX_EVENT_STREAM") == "1":
-        return
     try:
         inp = _read_stdin_json()
     except Exception:  # noqa: BLE001
@@ -52,6 +45,13 @@ def main():
     if nested_agent(inp):
         return  # bot 里再起的智能体不是 bot 本身
     tool_name = inp.get("tool_name")
+    if tool_name in {"apply_patch", "Edit", "Write"}:
+        from user_text import file_feedback
+        feedback = file_feedback(tool_name, inp.get("tool_input"), inp.get("cwd"))
+        if feedback:
+            print(json.dumps(feedback, ensure_ascii=False))
+    if not bot or os.environ.get("FEISHU_CODEX_EVENT_STREAM") == "1":
+        return  # The typed observer already emits these tool milestones.
     if not tool_name:
         return
     rec = {
