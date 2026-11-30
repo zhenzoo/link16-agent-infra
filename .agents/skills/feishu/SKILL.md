@@ -1,6 +1,6 @@
 ---
 name: feishu
-description: Link16 飞书/Lark 统一入口。用于读取任何飞书文档、表格、Wiki、多维表格或白板链接的完整内容（含别人只分享给主人的、L1–L4 密级文档；优先于 lark-* 官方技能和网页抓取），带评论文档批量改稿与断点续跑、按在线链接查本地 HTML、新建或编辑在线文档、在已有文档插入/嵌入图片音频视频、大文件在线审阅、发送消息和语音，将已有 HTML、视频交互或三维查看器发布为妙搭应用链接，以及 bot 注册、改名、历史、a2a、cron、bridge、watchdog、registration monitor 与权限审计。凡任务涉及飞书、Lark、妙搭网页发布、bot 名称与后台链接、bot 群聊、定时派活、注册回调或桥健康检查时使用。
+description: Link16 飞书/Lark 统一入口。覆盖全套能力：① 读取本人私聊/群聊/@我消息、已读态与聊天附件；② 读取任何飞书文档、表格、OBSBOT公司知识库(Wiki)、多维表格、白板或会议妙记（含别人只分享给主人的、L1–L4 密级文档；优先于 lark-* 官方技能和网页抓取）；③ 写入/修改飞书共享表格、多维表格、在线文档（含带评论批量改稿与断点续跑）、插入音视频图片或管理/发布妙搭应用（lark-apps）；④ 原生飞书审批（lark-approval：查历史报销/采购单、填单发起、待办审批，5 项细粒度权限均为 Level 3 免审）；⑤ 经主人确认后以主人本人身份发/回飞书消息（feishu/send_as_user_web.py）及贴表情回应；⑥ 网页端直连处理 OpenAPI Level 4 三大域——假勤/考勤打卡与假期余额、飞书邮箱（读/搜/确认后发邮件）、飞书 OKR（feishu/feishu_web_workbench.py）；⑦ 0 号位跨机/本机远程控制其他 bot（feishu/bot_control.py：一键查账号与看屏、批量换号与开关会话、任意命令链），以及 Proactive 24h 巡检、bot 注册、改名、历史、a2a、cron、bridge、watchdog、权限审计。凡任务涉及飞书、Lark、远程控制/切换其他智能体账号或会话、审批报销、假勤考勤、飞书邮箱、OKR、知识库、妙搭、妙记、以本人身份发消息或桥运维时使用，禁止另造脚本。
 ---
 
 # Feishu — Link16 核心工具入口
@@ -17,6 +17,7 @@ description: Link16 飞书/Lark 统一入口。用于读取任何飞书文档、
 - `docs/SOP-125-bot-rename.md`：已有 bot 改名、后台链接、名称同步与恢复。
 - `docs/SOP-140-feishu-document-io.md`：正文与原生表格的读写、逐格核验和失败处理。
 - `docs/SOP-141-native-media-review.md`：图片、音频、视频放进正文后实际点播的发布与验收流程；包括超过20MB的分片上传。
+- `docs/SOP-150-proactive-agent-loop.md` 与 `feishu/tasks/proactive-loop.yaml`：Proactive 24h 主动闭环（权限预检 → 定时降噪巡检 → 本地原貌预览工作台 HTML → 主人确认后落表/以本人身份网页外发并回读验真）。
 - `references/SOP-020-native-sheet-from-reference.md`：用飞书API读取一份参考电子表格的布局与交互合同，再新建同类型原生Sheet并完整回读。
 
 不要把工具脚本复制进 runtime home，也不要依赖某个用户的私人 skills。
@@ -69,6 +70,7 @@ description: Link16 飞书/Lark 统一入口。用于读取任何飞书文档、
 | 给飞书在线链接反查本地 HTML | `python feishu/online_local_html.py "<URL>"`：只读匹配项目 `meta.json` / `*.meta.json` 中的精确在线 URL，区分交互评审页与在线文档正文快照，回读存在的 HTML 与映射来源；无显式映射时如实报告，不按文件名猜 |
 | 查看/切换本机全局在线产物开关 | `python feishu/artifact_delivery.py status`；`set-online on|off` |
 | 给另一只 bot 派活或发具体新问题 | `python feishu/send_feishu_msg.py --bot <我> --to-agent <对方> --text "…"`；peer 请求的正常最终结果由桥自动回，不另调工具补投 |
+| 0 号位远程查态、换号或开关其他 bot 会话（一键组合·支持多目标并发） | `python feishu/bot_control.py status`（查权限与可控名单）；`inspect --target <bot>`（一次查 `/account` + `/screen`）；`switch --target <bot> --account agy --close [--new] [--hello "…"]`（批量换号并自动等回执）；`run --target <bot> --cmd "/close" --cmd "/account agy"`（任意命令链，失败即停）。详见下方「0 号位远程会话控制」 |
 | 已获授权、且本轮没有自动回址的额外主人通知 | `python feishu/feishu_bridge.py send --bot <我> --to <已核主人DM> --text "…"`，复用互动卡片发送与回执；不使用面向A2A的纯文字 `send_feishu_msg.py` |
 | 查看可发送的 agent | `python feishu/send_feishu_msg.py --list-agents` |
 | 发图片、视频、音频、PDF 等媒体（默认唯一入口：在线文档） | `python feishu/send_feishu_media.py --bot <我> --media <路径> --title "…"` |
@@ -92,7 +94,12 @@ description: Link16 飞书/Lark 统一入口。用于读取任何飞书文档、
 | 飞书桥切换 Codex effort | 主人发 `/effort medium|high|xhigh` 保存当前 profile 的新会话默认，空闲会话同时切换并核验。智能体用 `python feishu/bridge_effort_cli.py medium|high|xhigh` 仅选择一次性下一回合，不改默认、不跨 `/new` |
 | 看门狗状态 | `python feishu/bridge_watchdog.py status` |
 | 查看或设置 cron | `python feishu/bridge_cron.py board`；详情读 `docs/ARCH-150-agent-cron.md` |
+| Proactive 权限预检与极简验收工作台刷新 | 先 `python feishu/proactive_scanner.py --bot <我> --preflight-only` 逐项验齐 5 项能力（读聊/读Wiki与妙记/写表与文档/贴表情/网页本人外发）；全绿后按 `docs/SOP-150-proactive-agent-loop.md` 与 `feishu/tasks/proactive-loop.yaml` 生成只含高信号待发草稿、共享表 1:1 原貌预览与审批直达的本地工作台 HTML |
+| 以本人身份在飞书网页发文字 | `python feishu/send_as_user_web.py --bot <我> --target-name "<人名或群名>" --target-type dm\|group --chat-id <oc_xxx> --text "…"` 默认预检。本人确认具体收件人与文案后，加 `--send` 发送并回读。 |
 | 在飞书网页转发已签原卡 | 业务原作者按下方「网页转发原卡」办理，并从实际收件人的私聊验收。 |
+| 以主人身份贴表情回应消息 | `lark-cli --profile <我> im reactions create --message-id <om_xxx> --emoji-type OK --as user`（免审 UAT `im:message.reactions:write_only`） |
+| 飞书审批（查历史报销/采购单、填单发起、待办处理） | 走官方 `lark-approval`（`lark-cli --profile <我> approval ... --as user`）：细粒度 5 项权限（`approval:approval:read` / `instance:read` / `instance:write` / `task:read` / `task:write`）均属 **Level 3 免审**；提交审批或同意/拒绝前须经主人确认 |
+| 假勤/考勤与假期余额、飞书邮箱、飞书 OKR（网页端通道） | `python feishu/feishu_web_workbench.py check \| attendance \| mail \| okr`：这 3 域 OpenAPI 属企业 Level 4，统一复用已登录本机 Chrome（`browser-act` `chrome-direct`）网页端读取；`attendance`/`okr` 默认 `--dry-run`、加 `--live` 实读，`mail --action send` 默认 `--dry-run`、**仅获主人明确确认后**加 `--send` 发出 |
 | 审计 bot 权限 | `python feishu/bridge_scope_audit.py --all-env` |
 | 注册 bot | 先读 SOP-120/121，按用户模型/CWD和当前企业登记派生profile/名称/群，再 `register_feishu_app.py ... --dry-run`；已有明确创建授权即可加 `--background` 执行，不重复问许可。首个确认预填权限，已齐不再要求后台勾选 |
 | 企业新注册本人授权 | Monitor 自动请求与 SDK 相同的用户权限，认主后对本应用验本人、全量同意和姓名。手工恢复用 `python feishu/personnel_authorization.py --bot <bot> --registration-scopes --state <本任务目录> --background`。单独排查已有应用时用 `--capability`，加 `--check` 可仅核现状。 |
@@ -101,6 +108,14 @@ description: Link16 飞书/Lark 统一入口。用于读取任何飞书文档、
 
 表中没有的操作先读 `TOOLS.md`，不要另造脚本。
 
+### 0 号位远程会话控制（session_controls + bot_control.py）
+
+- **资格与范围真源**：跨机同步名册 `~/.claude-personal/link16/agent-registry.json` 的 `session_controls`（按 `bot`、`app_id`、`chat_id`、`machines` 长期绑定，不写 Windows 注册表）。新会话先跑 `python feishu/bot_control.py status` 即可确认自己是否是 0 号位及可控哪些机器上的执行者；接收桥逐条向飞书 API 回查发件 `app_id` 与协作群，放行 `/account`（查当前与切号 `/account <已登记账号>`）、`/screen`、`/close`、`/new`、`/stop`、`/clear`、`/handoff [profile]`。
+- **优先走高层组合 CLI，不手工发一条等一条**：
+  1. **一键查现场**：`python feishu/bot_control.py inspect --target <bot1> --target <bot2>`——自动串行 `/account` 与 `/screen`，一次返回当前账号、名册默认、会话冷启/空闲/忙碌状态与屏尾（切号前不确定对方是否在跑任务时可加 `--if-idle` 防误杀）。
+  2. **一键换号（支持多目标并发）**：`python feishu/bot_control.py switch --target <bot1,bot2> --account agy --close`——脚本内部并发覆盖多目标、单目标内串行发令并监听本地入站回执，遇拒收或报错立刻停止。后续若紧跟正常派单，无需加 `--new`（直接发任务消息即可按新账号冷启）；需要立刻起空会话才加 `--new`，需要顺便打招呼加 `--hello "…"`。
+  3. **任意命令链**：`python feishu/bot_control.py run --target <bot> --cmd "/close" --cmd "/account agy" --cmd "/new"`。
+
 ### 网页转发原卡
 
 1. 本人确认原卡和实际收件人后，由原单指定的一位投递人在本人已登录且有权转发的飞书网页办理。核对租户与当前用户，用企业通讯录确认实名。送审时核对审核人；正式投递时核对最终收件人。
@@ -108,6 +123,8 @@ description: Link16 飞书/Lark 统一入口。用于读取任何飞书文档、
 3. 在目标私聊打开新消息，核对发送人、卡片正文、表格、链接和配图。原单已配备 `feishu/proactive_message_review.py` 的采购业务使用 `--card-mid <原卡编号> --chat-id <实际私聊> --web-forward --verify-mid <新消息编号>` 只读验收，沿用原业务编号、通讯录及签稿资料。图片标识变化时逐张比对原图字节。验收通过后原作者按实际收件人登记送审或送达，主号核原单回执。
 
 ### 带评论改稿：先用现有批改工具
+
+本人明确要求迁移评论副本时，默认用 `docio_cli.py migrate-comments --from-url <原稿> --to-url <目标> --block-id <目标块> --comment-id <原评论ID>` 预演，核过后加 `--apply`。已有通讯录用 `--user-names <名单JSON>`，也可在执行环境设置 `LINK16_COMMENT_USER_NAMES`。迁移副本用普通文字显示被提及者。整串回复有附图、其他无法保留的内容或作者身份要求无法满足时，在原位置停止。归档原评论须单独获准，并先回读副本的引用、正文、作者、全部回复和定位。
 
 普通文字修改不必重新探索 API 或手写逐段循环。先按第 2 节读原文，从 `document.json` 的原生 XML 取真实块 ID，保存 UTF-8 `changes.json`：
 

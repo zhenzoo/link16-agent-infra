@@ -74,6 +74,7 @@ last_reviewed: 2026-10-24
 | 原语 | 谁用 | 职责 | 工具 |
 |---|---|---|---|
 | **send（共用 peer 发送实现）** | agent / 桥 | 新请求/主动通知走 CLI；请求最终结果由桥复用 `send_agent_message`。两者都解析名册、盖戳、@peer，并按租户选择应用发送或 webhook | `send_feishu_msg.py --to-agent B --text "…"`；显式回信加 `--reply-to <mid>` |
+| **control（0 号位组合控制）** | `session_controls` 登记的 0 号位 | 跨机/本机查账号与看屏、批量换号与开关会话、任意命令链（复用 `send_feishu_msg --coordination control`，本机等回执、失败即停） | `bot_control.py status \| inspect \| switch \| run` |
 | **read（兜底手动读群）** | 任何人 | 一步读群 recent | `bridge_feishu_probe.py --bot A --group --recent N` |
 
 > **a2a 行为规范（agent 必读）**：
