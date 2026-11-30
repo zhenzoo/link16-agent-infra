@@ -86,6 +86,7 @@ ALLOWED_COORD_SCRIPTS = frozenset({
     "proactive_lint.py",
     "proactive_business_contract.py",
     "refresh-board.py",
+    "refresh_content_workbench.py",
     "release-workbench-increment.py",
     "accept-timeline.py",
     "text_lint.py",
@@ -198,6 +199,27 @@ def _norm_path_str(raw: str | None) -> str:
     return text.replace("\\", "/")
 
 
+def _proactive_state_dirs(bot: str) -> tuple[str, ...]:
+    bot_low = _norm_bot(bot)
+    dirs = [bot_low]
+    if "-" in bot_low:
+        machine = bot_low.split("-", 1)[0]
+        if machine:
+            dirs.append(f"{machine}-content")
+    return tuple(dirs)
+
+
+def _in_own_proactive_state(bot: str, low_path: str) -> bool:
+    for d in _proactive_state_dirs(bot):
+        if (
+            f"/feishu/_state/proactive/{d}/" in low_path
+            or low_path.startswith(f"feishu/_state/proactive/{d}/")
+            or f"/_state/proactive/{d}/" in low_path
+        ):
+            return True
+    return False
+
+
 def _path_allowed_for_write(bot: str, path_str: str) -> bool:
     norm = _norm_path_str(path_str)
     if not norm:
@@ -207,17 +229,14 @@ def _path_allowed_for_write(bot: str, path_str: str) -> bool:
     suffix = Path(norm).suffix.casefold()
     if suffix and suffix not in ALLOWED_WRITE_SUFFIXES:
         return False
-    bot_low = _norm_bot(bot)
     # 1. Orchestration PLAN-890 (and dated variants)
     if re.fullmatch(r"plan-890[a-z0-9._-]*\.md", base, re.IGNORECASE):
         return True
     # 2. Temporary scratch briefs / lint drafts / report drafts
     if "/scratch/" in low or low.startswith("scratch/"):
         return True
-    # 3. Own private proactive state directory
-    if f"/feishu/_state/proactive/{bot_low}/" in low or low.startswith(f"feishu/_state/proactive/{bot_low}/"):
-        return True
-    if f"/_state/proactive/{bot_low}/" in low:
+    # 3. Own private proactive state directory (including <machine>-content desk)
+    if _in_own_proactive_state(bot, low):
         return True
     return False
 
@@ -236,7 +255,7 @@ def _path_allowed_for_read(bot: str, path_str: str) -> bool:
     if base_low.startswith(f"bridge-inbox-{bot_low}-") and base_low.endswith(".txt"):
         return True
     # 2. Own proactive state & receipts
-    if f"/feishu/_state/proactive/{bot_low}/" in low or low.startswith(f"feishu/_state/proactive/{bot_low}/"):
+    if _in_own_proactive_state(bot, low):
         return True
     # 3. Temporary scratch briefs sent by/to orchestrator
     if "/scratch/" in low or low.startswith("scratch/"):

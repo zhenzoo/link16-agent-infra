@@ -167,3 +167,28 @@ def test_unified_pretool_hook_allows_non_zero_seat_on_agy(tmp_path):
     assert proc.returncode == 0
     assert json.loads(proc.stdout) == {"decision": "allow"}
     assert not (tmp_path / "zero-seat-audit-tb26-link16.jsonl").exists()
+
+
+def test_tb25_zero_seat_allows_content_workbench_and_blocks_self_execution():
+    seats = {"tb25-lab-0"}
+    assert zsg.evaluate_tool_call(
+        "tb25-lab-0",
+        "run_command",
+        {"CommandLine": 'python "D:/410_VibeCoding/Post/tools/refresh_content_workbench.py"'},
+        zero_seats=seats,
+        mode="enforce",
+    )["allow"] is True
+    assert zsg.evaluate_tool_call(
+        "tb25-lab-0",
+        "write_file",
+        {"Path": "D:/410_VibeCoding/Post/tools/link16-agent-infra/feishu/_state/proactive/tb25-content/workbench.json"},
+        zero_seats=seats,
+        mode="enforce",
+    )["allow"] is True
+    assert zsg.evaluate_tool_call(
+        "tb25-lab-0",
+        "run_command",
+        {"CommandLine": "git log -n 5"},
+        zero_seats=seats,
+        mode="enforce",
+    )["allow"] is False
