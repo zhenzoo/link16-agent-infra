@@ -14,7 +14,7 @@ import agent_update
 class OfficialUpdateCommandTests(unittest.TestCase):
     def test_every_runtime_calls_its_official_updater(self):
         cases = [("ccp", "claude", ("update",)), ("cxp", "codex", ("update",)),
-                 ("kp", "kimi", ("update", "--yes"))]
+                 ("kp", "kimi", ("update", "--yes")), ("agy", "agy", ("update",))]
         for name, runtime, update_args in cases:
             with self.subTest(runtime=runtime), tempfile.TemporaryDirectory() as temp:
                 home = Path(temp)
@@ -29,6 +29,8 @@ class OfficialUpdateCommandTests(unittest.TestCase):
                     result = agent_update.ensure(name, state_dir=home / "state")
                 self.assertEqual(result["status"], "unverified" if runtime == "codex" else "current")
                 self.assertEqual(run.call_args.args[:2], (f"{runtime}.exe", update_args))
+                if runtime == "agy":
+                    self.assertIn("http2client=0", run.call_args.kwargs["env"].get("GODEBUG", ""))
                 self.assertEqual(run.call_args.kwargs["response_timeout"],
                                  agent_update.CODEX_INSTALL_IDLE_TIMEOUT_SEC if runtime == "codex" else 5)
                 self.assertEqual(result["mode"], "official-foreground")

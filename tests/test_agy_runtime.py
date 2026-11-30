@@ -358,17 +358,19 @@ class AgyHookAndProfileTests(unittest.TestCase):
                  patch.object(runtime, "_require_profile_available"):
                 cmd = runtime.standalone_worker_cmd("agy")
                 self.assertIn('LINK16_AGENT_PROFILE="agy"', cmd)
+                self.assertIn('GODEBUG="http2client=0"', cmd)
                 self.assertIn("command agy --dangerously-skip-permissions", cmd)
                 self.assertNotIn("CODEX_HOME=", cmd)
                 self.assertNotIn("CLAUDE_CONFIG_DIR=", cmd)
 
                 sub_cmd = runtime.standalone_worker_cmd("agy", provider_args=["models"])
+                self.assertIn('GODEBUG="http2client=0"', sub_cmd)
                 self.assertIn("command agy models", sub_cmd)
                 self.assertNotIn("--dangerously-skip-permissions", sub_cmd)
 
                 bridge_cmd = runtime.worker_cmd({"name": "b1", "profile": "agy"}, root, root, auto_update=False)
                 self.assertIn("FEISHU_BRIDGE_SESSION=b1", bridge_cmd)
-                self.assertIn("command agy --dangerously-skip-permissions", bridge_cmd)
+                self.assertIn("GODEBUG=http2client=0 command agy --dangerously-skip-permissions", bridge_cmd)
 
                 # Trust writer preserves unrelated settings and deduplicates.
                 fake_profile = runtime.ProfileSpec("agy", "agy", str(home), "direct")

@@ -1148,6 +1148,16 @@ def standalone_worker_cmd(
     elif profile.runtime == "agy":
         # Always use ``command agy`` so a shell wrapper named ``agy`` never
         # recurses into itself when launched via ``bash -lc``.
+        # Force Go HTTP/1.1 client when http2client is unset so official
+        # `agy update` and Cloud Run requests do not EOF over HTTP proxies.
+        godebug_parts = [
+            p.strip()
+            for p in str(env.get("GODEBUG") or os.environ.get("GODEBUG") or "").split(",")
+            if p.strip()
+        ]
+        if not any(p.startswith("http2client=") for p in godebug_parts):
+            godebug_parts.append("http2client=0")
+            env_text += f"GODEBUG={_q(','.join(godebug_parts))} "
         command = (
             _unset_shell_env(("ANTIGRAVITY_CONVERSATION_ID",))
             + prefix
@@ -1253,7 +1263,7 @@ def worker_cmd(bot, project: Path, autopilot: Path, cwd=None, *, auto_update=Tru
             + f"--state-dir {_q(autopilot.as_posix())}"
         )
     if spec.name == "agy":
-        return update + env + "command agy --dangerously-skip-permissions"
+        return update + env + "GODEBUG=http2client=0 command agy --dangerously-skip-permissions"
     if spec.name == "custom" and isinstance(bot, dict) and bot.get("agent_cmd"):
         return env + str(bot["agent_cmd"]).format(
             cwd=cwd,

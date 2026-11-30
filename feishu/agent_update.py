@@ -301,6 +301,14 @@ def _update_official(profile, state_dir: Path, timeout: float, on_response=None,
                 update_home = official_install.codex_standalone_home(executable) or profile.home_path
                 env["CODEX_HOME"] = str(update_home)
                 env["CODEX_NON_INTERACTIVE"] = "1"
+            elif runtime == "agy":
+                # Go's HTTP/2 client hits TLS EOF against Google Cloud Run manifests
+                # over local HTTP CONNECT proxies; forcing HTTP/1.1 keeps official
+                # `agy update` working smoothly without replacing binaries.
+                godebug = [p.strip() for p in env.get("GODEBUG", "").split(",") if p.strip()]
+                if not any(p.startswith("http2client=") for p in godebug):
+                    godebug.append("http2client=0")
+                env["GODEBUG"] = ",".join(godebug)
             _emit(on_progress, {"status": "checking"})
             latest = None
             if runtime == "codex":
