@@ -1,12 +1,16 @@
 """Validate two private observations of an approval draft. No Feishu write operations."""
 import argparse
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
+import re
 import sys
 from urllib.parse import urlsplit
+
+
+ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 class CheckError(ValueError):
@@ -16,6 +20,31 @@ class CheckError(ValueError):
 def require(ok, message):
     if not ok:
         raise CheckError(message)
+
+
+def parse_iso_date(value, label="日期"):
+    require(isinstance(value, str) and bool(ISO_DATE_RE.fullmatch(value.strip())),
+            f"{label}须为 YYYY-MM-DD 格式")
+    raw = value.strip()
+    try:
+        date.fromisoformat(raw)
+    except ValueError:
+        raise CheckError(f"{label}不是有效日历日期：{raw}") from None
+    return raw
+
+
+def check_date_value(actual, expected_date, draft_day, label):
+    exp_iso = parse_iso_date(expected_date, f"{label}预期发票日期")
+    act_iso = parse_iso_date(actual, f"{label}实填日期")
+    if act_iso != exp_iso:
+        if draft_day and act_iso == draft_day:
+            raise CheckError(
+                f"{label}误填为填单当天默认日期（{act_iso}），须按实际发票日期填写（{exp_iso}）"
+            )
+        raise CheckError(
+            f"{label}与实际发票日期不符（实填 {act_iso}，应按发票写 {exp_iso}）"
+        )
+    return act_iso
 
 
 def strings(values):
@@ -112,6 +141,35 @@ def check_snapshot(expected, ui, schema):
         require(isinstance(expected[k], str) and expected[k].strip() and ui[k] == expected[k],
                 "草稿、申请人或表单定义不一致")
     selected, required = check_fields(schema, ui)
+    draft_day = None
+    if isinstance(ui.get("at"), str) and ui["at"].strip():
+        try:
+            draft_day = datetime.fromisoformat(ui["at"]).date().isoformat()
+        except ValueError:
+            draft_day = None
+    required_choices = expected.get("required_choices") or {}
+    if required_choices:
+        require(isinstance(required_choices, dict), "预期必填选项映射格式无效")
+        for field_id, wanted in required_choices.items():
+            require(field_id in schema, f"预期必填选项引用了未知控件：{field_id}")
+            require(isinstance(wanted, str) and bool(wanted.strip()), f"预期必填选项 {field_id} 缺少有效取值")
+            require(ui["fields"].get(field_id) is True, f"必填控件 {field_id} 实读为空，不得留空保存草稿")
+            require(ui["choices"].get(field_id) == wanted,
+                    f"必填控件 {field_id} 选项不符（实选 {ui['choices'].get(field_id)!r}，应选 {wanted!r}）")
+    expected_dates = expected.get("dates") or {}
+    if expected_dates:
+        require(isinstance(expected_dates, dict), "预期发票日期映射格式无效")
+        actual_dates = ui.get("dates")
+        require(isinstance(actual_dates, dict), "缺少表单日期控件（dates）的实际读数")
+        for field_id, wanted_date in expected_dates.items():
+            require(field_id in schema, f"预期日期引用了未知控件：{field_id}")
+            require(ui["fields"].get(field_id) is True, f"日期控件 {field_id} 实读为空")
+            require(field_id in actual_dates, f"日期控件 {field_id} 未读回具体日期值")
+            check_date_value(actual_dates[field_id], wanted_date, draft_day, f"日期控件 {field_id}")
+    elif "dates" in ui and ui["dates"] is not None:
+        require(isinstance(ui["dates"], dict), "表单日期读数（dates）须为字典")
+        for field_id, actual_date in ui["dates"].items():
+            parse_iso_date(actual_date, f"日期控件 {field_id}")
     historical = set(strings(expected["historical"]))
     matches = ui["historical"]
     filled_historical = {k for k in historical if ui["fields"].get(k)}
@@ -145,13 +203,19 @@ def check_snapshot(expected, ui, schema):
             for attr in ("purpose", "category"):
                 if attr in src:
                     require(attr in row and row[attr] == src[attr], "明细用途或分类未读或不符")
+            if "date" in src:
+                require("date" in row, f"明细第 {row_number} 行缺少费用日期实读")
+                check_date_value(row["date"], src["date"], draft_day, f"明细第 {row_number} 行费用日期")
             if "amount" in src:
                 n = amount(row["amount"])
                 require(n == amount(src["amount"]), "明细金额与凭证不符")
                 line_amounts.append(n)
     if "total" in expected:
         n = amount(expected["total"])
-        require(amount(ui["total"]) == n and sum(line_amounts, Decimal(0)) == n,
+        actual_total = amount(ui["total"])
+        require(not (n > Decimal(0) and actual_total == Decimal(0)),
+                "表头总额为 0，严禁以零元表头冒充可审草稿")
+        require(actual_total == n and sum(line_amounts, Decimal(0)) == n,
                 "表单总额、凭证明细加总不一致")
     return required_count, line_count
 
@@ -186,13 +250,15 @@ def check(report):
     for k in ("choices", "fields", "stars", "stable"):
         a, b = before[k], after[k]
         require((set(a) == set(b) if k == "stars" else a == b), "保存前后字段、条件或比较结果变化")
+    require(before.get("dates", {}) == after.get("dates", {}), "保存前后日期控件值发生变化（疑似被重置为默认当天日期）")
     for k in before["tables"]:
         pre_rows = indexed(before["tables"][k], "key")
         post_rows = indexed(after["tables"][k], "key")
         for row_id, original in pre_rows.items():
             fresh = post_rows[row_id]
             require(original["fields"] == fresh["fields"] and original["choices"] == fresh["choices"] and
-                    set(original["stars"]) == set(fresh["stars"]), "重开后明细字段或条件变化")
+                    set(original["stars"]) == set(fresh["stars"]) and original.get("date") == fresh.get("date"),
+                    "重开后明细字段、条件或日期变化")
     require(pre == post, "保存前后验收范围不同")
     return {"ok": True, "required_controls": post[0], "rows": post[1],
             "attachments": len(exp["attachments"])}

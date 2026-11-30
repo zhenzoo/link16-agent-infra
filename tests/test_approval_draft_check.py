@@ -183,6 +183,142 @@ class DraftCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(checker.CheckError, "身份"):
                 checker.verify_profile("example", exp)
 
+    def _expense_report(self):
+        """Build a realistic expense draft saved on 2026-11-29 for a 2026-09-04 non-R&D invoice."""
+        non_rd_cond = {
+            "conditional": "AND",
+            "expressions": [
+                {"source_widget": {"id": "cost_owner"}, "compare_type": "is", "standard_value": "non_rd"}
+            ],
+        }
+        schema = [
+            {"id": "cost_owner", "required": True, "visible": True},
+            {"id": "payment_date", "required": True, "visible": True},
+            {
+                "id": "non_rd_lines",
+                "required": True,
+                "visible": True,
+                "display_condition": non_rd_cond,
+                "children": [
+                    {"id": "expense_type", "required": True, "visible": True},
+                    {"id": "line_amount", "required": True, "visible": True},
+                ],
+            },
+        ]
+        line_exp = {
+            "key": "invoice-0904",
+            "amount": "280.00",
+            "date": "2026-09-04",
+            "links": [],
+            "category": "非研发-业务调研",
+            "purpose": "大麦棒球调研门票",
+        }
+        line_ui = {
+            **line_exp,
+            "fields": {"expense_type": True, "line_amount": True},
+            "stars": ["expense_type", "line_amount"],
+            "choices": {"expense_type": "survey"},
+        }
+        base_ui = {
+            "draft": "draft-exp-1",
+            "owner": "owner-a",
+            "definition": "expense-def",
+            "fields": {"cost_owner": True, "payment_date": True, "non_rd_lines": True},
+            "choices": {"cost_owner": "non_rd"},
+            "stars": ["cost_owner", "payment_date", "non_rd_lines"],
+            "dates": {"payment_date": "2026-09-04"},
+            "historical": {},
+            "tables": {"non_rd_lines": [line_ui]},
+            "total": "280.00",
+            "attachments": ["invoice-0904.pdf"],
+            "stable": {},
+        }
+        return {
+            "expected": {
+                "draft": "draft-exp-1",
+                "owner": "owner-a",
+                "definition": "expense-def",
+                "schema": schema,
+                "historical": [],
+                "required_choices": {"cost_owner": "non_rd"},
+                "dates": {"payment_date": "2026-09-04"},
+                "tables": {"non_rd_lines": [line_exp]},
+                "total": "280.00",
+                "attachments": ["invoice-0904.pdf"],
+            },
+            "before": {**copy.deepcopy(base_ui), "at": "2026-11-29T18:10:00+08:00"},
+            "reopened": {**copy.deepcopy(base_ui), "at": "2026-11-29T18:12:00+08:00"},
+            "events": [
+                {"action": "save_draft", "draft": "draft-exp-1", "persisted": True},
+                {"action": "leave", "draft": None},
+                {"action": "reopen", "draft": "draft-exp-1"},
+            ],
+            "new_submissions": 0,
+        }
+
+    def test_expense_invoice_date_and_starred_cost_owner_positive(self):
+        report = self._expense_report()
+        res = checker.check(report)
+        self.assertTrue(res["ok"])
+        self.assertEqual((res["required_controls"], res["rows"], res["attachments"]), (5, 1, 1))
+
+    def test_payment_date_using_filing_day_instead_of_invoice_date_is_rejected(self):
+        # Owner 2026-11-30 bug repro: invoice is 2026-09-04, form defaulted to filing day 2026-11-29.
+        report = self._expense_report()
+        for stage in ("before", "reopened"):
+            report[stage]["dates"]["payment_date"] = "2026-11-29"
+        with self.assertRaisesRegex(checker.CheckError, "误填为填单当天默认日期.*2026-11-29.*2026-09-04"):
+            checker.check(report)
+
+    def test_payment_date_wrong_non_filing_day_or_reset_after_reopen_is_rejected(self):
+        wrong = self._expense_report()
+        for stage in ("before", "reopened"):
+            wrong[stage]["dates"]["payment_date"] = "2026-10-01"
+        with self.assertRaisesRegex(checker.CheckError, "与实际发票日期不符.*2026-10-01.*2026-09-04"):
+            checker.check(wrong)
+
+        reset = self._expense_report()
+        reset["reopened"]["dates"]["payment_date"] = "2026-11-29"
+        with self.assertRaisesRegex(checker.CheckError, "重开后.*误填为填单当天默认日期"):
+            checker.check(reset)
+
+    def test_row_expense_date_using_filing_day_is_rejected(self):
+        report = self._expense_report()
+        for stage in ("before", "reopened"):
+            report[stage]["tables"]["non_rd_lines"][0]["date"] = "2026-11-29"
+        with self.assertRaisesRegex(checker.CheckError, "明细第 1 行费用日期误填为填单当天默认日期.*2026-11-29.*2026-09-04"):
+            checker.check(report)
+
+    def test_empty_starred_cost_owner_wrong_choice_and_zero_header_total_are_rejected(self):
+        # 1. Starred cost_owner left empty when saving draft -> hard fail
+        blank_owner = self._expense_report()
+        for stage in ("before", "reopened"):
+            blank_owner[stage]["fields"]["cost_owner"] = False
+            blank_owner[stage]["choices"]["cost_owner"] = ""
+        with self.assertRaisesRegex(checker.CheckError, "有红星、必填，实读为空"):
+            checker.check(blank_owner)
+
+        # 2. cost_owner filled with wrong option (rd instead of confirmed non_rd) -> hard fail
+        wrong_owner = self._expense_report()
+        for stage in ("before", "reopened"):
+            wrong_owner[stage]["choices"]["cost_owner"] = "rd"
+        with self.assertRaisesRegex(checker.CheckError, "必填控件 cost_owner 选项不符"):
+            checker.check(wrong_owner)
+
+        # 3. Header total left at 0 despite non-zero voucher -> hard fail
+        zero_total = self._expense_report()
+        for stage in ("before", "reopened"):
+            zero_total[stage]["total"] = "0.00"
+        with self.assertRaisesRegex(checker.CheckError, "表头总额为 0"):
+            checker.check(zero_total)
+
+        # 4. Dynamically revealed starred child column left empty -> hard fail
+        blank_child = self._expense_report()
+        blank_child["reopened"]["tables"]["non_rd_lines"][0]["fields"]["expense_type"] = False
+        blank_child["reopened"]["tables"]["non_rd_lines"][0]["choices"]["expense_type"] = ""
+        with self.assertRaisesRegex(checker.CheckError, "明细第 1 行.*红星.*必填"):
+            checker.check(blank_child)
+
 
 if __name__ == "__main__":
     unittest.main()
