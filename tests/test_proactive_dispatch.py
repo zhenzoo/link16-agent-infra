@@ -386,3 +386,238 @@ def test_handoff_rechecks_identity_before_sending(local, monkeypatch):
     monkeypatch.setattr(d.subprocess, "run", lambda *_a, **_k: pytest.fail("changed identity cannot receive"))
     report = d.send("manager", "worker", "new", "short", prompt, [])
     assert report["ready"] is False and not d.task_path("manager", "new").exists()
+
+
+def test_agy_preflight_requires_local_assets_bridge_and_idle_without_faking_quota(monkeypatch, tmp_path):
+    home = tmp_path / ".gemini"
+    (home / "config").mkdir(parents=True)
+    hooks_file = home / "config" / "hooks.json"
+    hooks_file.write_text(json.dumps({"link16-bridge": {"enabled": True}}), encoding="utf-8")
+
+    state = dict(session="cold", bridge=True, doctor_ok=True, doctor_errors=[], login_status="ok")
+    target = dict(peer="agy-worker", machine="tb26", hostname="THIS", observed_on="THIS",
+                  profile="agy", runtime="agy", cwd=str(tmp_path))
+
+    monkeypatch.setattr(d, "target_identity", lambda _: (dict(target), {"name": "agy-worker"}, None))
+    monkeypatch.setattr(d, "session_view", lambda *_: dict(state=state["session"], binding="actual", reason=state["session"]))
+    monkeypatch.setattr(d, "bridge_view", lambda _: dict(online=state["bridge"], reason="offline" if not state["bridge"] else None))
+    monkeypatch.setattr(q, "collect", lambda names: [dict(
+        profile=names[0], runtime="agy", status="unknown", verdict="问不到",
+        session_percent=None, weekly_percent=None, note="Antigravity CLI 暂无已验收的实时额度 API；不参与自动选号")])
+    monkeypatch.setattr(d.agent_runtime, "profile_spec",
+                        lambda name: SimpleNamespace(name=name, runtime="agy", home="~/.gemini", home_path=home))
+    monkeypatch.setattr(d.agent_runtime, "profile_doctor",
+                        lambda name, check_execution_env=True: dict(
+                            ok=state["doctor_ok"], errors=list(state["doctor_errors"]),
+                            login=dict(status=state["login_status"], evidence="test")))
+
+    for session_state, size in (("cold", "short"), ("idle", "long")):
+        state["session"] = session_state
+        res = d.check("agy-worker", size)
+        assert res["ready"] is True
+        assert res["quota"]["status"] == "unknown"
+        assert res["quota"]["verdict"] == "问不到"
+        assert res["quota"]["windows"]["session"]["remaining_percent"] is None
+        assert res["quota"]["note"] == d.AGY_NO_QUOTA_NOTE
+        assert res["reason"] == d.AGY_NO_QUOTA_NOTE
+
+    state["session"] = "active"
+    assert d.check("agy-worker", "short")["ready"] is False
+    state["session"] = "cold"
+
+    state["bridge"] = False
+    assert d.check("agy-worker", "short")["ready"] is False
+    state["bridge"] = True
+
+    state["doctor_ok"] = False
+    state["doctor_errors"] = ["CLI 不可用：agy"]
+    bad_cli = d.check("agy-worker", "short")
+    assert bad_cli["ready"] is False and "CLI 不可用" in bad_cli["reason"]
+    state["doctor_ok"] = True
+    state["doctor_errors"] = []
+
+    state["login_status"] = "missing"
+    bad_login = d.check("agy-worker", "short")
+    assert bad_login["ready"] is False and "尚未登录" in bad_login["reason"]
+    state["login_status"] = "ok"
+
+    hooks_file.write_text("{broken json", encoding="utf-8")
+    assert d.check("agy-worker", "short")["ready"] is False
+
+    hooks_file.unlink()
+    missing_cfg = d.check("agy-worker", "short")
+    assert missing_cfg["ready"] is False and "本地配置缺失" in missing_cfg["reason"]
+
+    (home / "antigravity-cli").mkdir()
+    (home / "antigravity-cli" / "settings.json").write_text(json.dumps({"model": "test"}), encoding="utf-8")
+    assert d.check("agy-worker", "short")["ready"] is True
+
+    monkeypatch.setattr(d.agent_runtime, "profile_spec",
+                        lambda name: SimpleNamespace(name=name, runtime="agy", home="~/.gemini-missing",
+                                                     home_path=tmp_path / "absent"))
+    missing_home = d.check("agy-worker", "short")
+    assert missing_home["ready"] is False and "home 不存在" in missing_home["reason"]
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex", "kimi"])
+def test_non_agy_platforms_keep_strict_quota_gate_when_quota_unknown(monkeypatch, tmp_path, runtime):
+    target = dict(peer="worker", machine="tb26", hostname="THIS", observed_on="THIS",
+                  profile=f"{runtime}-p", runtime=runtime, cwd=str(tmp_path))
+    monkeypatch.setattr(d, "target_identity", lambda _: (dict(target), {"name": "worker"}, None))
+    monkeypatch.setattr(d, "session_view", lambda *_: dict(state="idle", binding="actual", reason="idle"))
+    monkeypatch.setattr(d, "bridge_view", lambda _: dict(online=True))
+    monkeypatch.setattr(q, "collect", lambda names: [dict(
+        profile=names[0], runtime=runtime, status="unknown", verdict="问不到",
+        session_percent=None, weekly_percent=None)])
+    for size in ("short", "long"):
+        res = d.check("worker", size)
+        assert res["ready"] is False
+
+
+def test_bridge_view_cross_integrity_fallback_and_negatives(tmp_path, monkeypatch):
+    import bridge_control
+    import codex_startup
+
+    monkeypatch.setattr(d, "STATE", tmp_path)
+    monkeypatch.setattr(d, "HERE", tmp_path)
+    pids_box = {"value": None}
+    alive_pids = {9496}
+    monkeypatch.setattr(bridge_process, "service_pids", lambda *args, **kw: pids_box["value"])
+    monkeypatch.setattr(codex_startup, "process_alive", lambda pid: int(pid) in alive_pids)
+
+    # Older stale record and stale recycled-PID stop file with mismatched nonce must not poison the live bridge.
+    older = dict(contract=bridge_control.CONTRACT, pid=1111, bot="worker", nonce="old", state="stopped", at=10.0)
+    bridge_control.control_path(tmp_path, 1111).write_text(json.dumps(older), encoding="utf-8")
+    live = dict(contract=bridge_control.CONTRACT, pid=9496, bot="worker", nonce="live-nonce", state="ready", at=100.0)
+    ctrl_path = bridge_control.control_path(tmp_path, 9496)
+    ctrl_path.write_text(json.dumps(live), encoding="utf-8")
+    stop_path = bridge_control.control_path(tmp_path, 9496, request=True)
+    stop_path.write_text(json.dumps({"nonce": "stale-other-nonce"}), encoding="utf-8")
+
+    (tmp_path / "_logs").mkdir()
+    log = tmp_path / "_logs" / "bridge-worker.log"
+    log.write_text("[Lark] [2026-11-30 11:05:40,100] [INFO] connected to wss://example\n", encoding="utf-8")
+
+    ok_ready = d.bridge_view("worker")
+    assert ok_ready["online"] is True and ok_ready["pid"] == 9496 and ok_ready["probe"] == "control-state"
+
+    ctrl_path.write_text(json.dumps({**live, "state": "handling"}), encoding="utf-8")
+    assert d.bridge_view("worker")["online"] is True
+    ctrl_path.write_text(json.dumps(live), encoding="utf-8")
+
+    # Counterexample 1: dead PID must be rejected even with ready control record and connected log.
+    alive_pids.clear()
+    dead = d.bridge_view("worker")
+    assert dead["online"] is False and "退出" in dead["reason"]
+    alive_pids.add(9496)
+
+    # Counterexample 2a: stopped state in latest control record must be rejected.
+    ctrl_path.write_text(json.dumps({**live, "state": "stopped"}), encoding="utf-8")
+    assert d.bridge_view("worker")["online"] is False
+    ctrl_path.write_text(json.dumps(live), encoding="utf-8")
+
+    # Counterexample 2b: matching -stop.json nonce must be rejected.
+    stop_path.write_text(json.dumps({"nonce": "live-nonce"}), encoding="utf-8")
+    assert d.bridge_view("worker")["online"] is False
+    stop_path.unlink()
+
+    # Counterexample 3: disconnected WebSocket log tail must be rejected.
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write("[Lark] [2026-11-30 11:20:00,000] [INFO] disconnected to wss://example\n")
+    disc = d.bridge_view("worker")
+    assert disc["online"] is False and "断开" in disc["reason"]
+
+    # Counterexample 4: when service_pids() succeeds with empty list or duplicates, never use fallback.
+    log.write_text("[Lark] [2026-11-30 11:25:00,000] [INFO] connected to wss://example\n", encoding="utf-8")
+    pids_box["value"] = []
+    assert d.bridge_view("worker")["online"] is False
+    pids_box["value"] = ["9496", "9497"]
+    assert d.bridge_view("worker")["online"] is None
+
+    # Counterexample 5: missing control record for another bot fails closed.
+    pids_box["value"] = None
+    assert d.bridge_view("unknown-worker")["online"] is None
+
+
+def test_remote_managed_target_check_via_session_controls(monkeypatch):
+    import bot_control
+
+    reg_data = {
+        "machines": {
+            "tb26": {"hostname": "THIS"},
+            "tx26": {"hostname": "REMOTE-TX26"},
+            "tb25": {"hostname": "OTHER-TB25"},
+        },
+        "agents": [
+            {"name": "tx26-3D-model-2", "machine": "tx26", "verified": True},
+            {"name": "tb25-worker", "machine": "tb25", "verified": True},
+            {"name": "tx26-unverified", "machine": "tx26", "verified": False},
+        ],
+        "session_controls": [
+            {
+                "bot": "tb26-baseball",
+                "app_id": "cli_primary",
+                "chat_id": "oc_group",
+                "machines": ["tb26", "tx26"],
+            }
+        ],
+    }
+    monkeypatch.setattr(d.registry, "load_registry", lambda: reg_data)
+    monkeypatch.setattr(d.socket, "gethostname", lambda: "THIS")
+    monkeypatch.setattr(d, "quota_view", lambda *_: pytest.fail("must not run local quota for remote target"))
+    monkeypatch.setattr(d, "session_view", lambda *_: pytest.fail("must not run local session for remote target"))
+
+    inspect_calls = []
+    inspect_result = {
+        "value": {
+            "ok": True,
+            "target": "tx26-3D-model-2",
+            "current_account": "agy",
+            "default_account": "agy",
+            "session_state": "cold",
+            "elapsed_sec": 1.4,
+        }
+    }
+
+    def fake_inspect(sender, target):
+        inspect_calls.append((sender, target))
+        return dict(inspect_result["value"])
+
+    monkeypatch.setattr(bot_control, "inspect_target", fake_inspect)
+
+    # Positive: cold and idle both pass when sender covers target machine in session_controls.
+    for state, size in (("cold", "short"), ("idle", "long")):
+        inspect_result["value"]["session_state"] = state
+        res = d.check("tx26-3D-model-2", size, sender="tb26-baseball")
+        assert res["ready"] is True
+        assert res["target"]["peer"] == "tx26-3D-model-2"
+        assert res["target"]["profile"] == "agy"
+        assert res["bridge"]["online"] is True and res["bridge"]["probe"] == "remote-control"
+        assert res["session"]["state"] == state
+        assert res["quota"]["status"] == "unknown"
+    assert inspect_calls == [("tb26-baseball", "tx26-3D-model-2"), ("tb26-baseball", "tx26-3D-model-2")]
+
+    # Negative 1: remote session busy -> blocked.
+    inspect_result["value"]["session_state"] = "busy"
+    busy = d.check("tx26-3D-model-2", "short", sender="tb26-baseball")
+    assert busy["ready"] is False and busy["session"]["state"] == "busy"
+
+    # Negative 2: timeout -> blocked.
+    inspect_result["value"] = {"ok": False, "target": "tx26-3D-model-2",
+                               "failed_step": "/screen", "reason": "等待回执超时（35s）", "elapsed_sec": 35.1}
+    timeout = d.check("tx26-3D-model-2", "short", sender="tb26-baseball")
+    assert timeout["ready"] is False and timeout["bridge"]["online"] is False and "超时" in timeout["reason"]
+
+    # Negative 3: refused -> blocked.
+    inspect_result["value"] = {"ok": False, "target": "tx26-3D-model-2",
+                               "failed_step": "/account", "reason": "已拒绝 `/account`。权限不符", "elapsed_sec": 0.8}
+    refused = d.check("tx26-3D-model-2", "short", sender="tb26-baseball")
+    assert refused["ready"] is False and "已拒绝" in refused["reason"]
+
+    # Negative 4/5/6/7: sender missing, not in session_controls, machine uncovered, or target unverified -> never calls inspect_target.
+    count_before = len(inspect_calls)
+    assert d.check("tx26-3D-model-2", "short")["ready"] is False
+    assert d.check("tx26-3D-model-2", "short", sender="tb26-link16")["ready"] is False
+    assert d.check("tb25-worker", "short", sender="tb26-baseball")["ready"] is False
+    assert d.check("tx26-unverified", "short", sender="tb26-baseball")["ready"] is False
+    assert len(inspect_calls) == count_before

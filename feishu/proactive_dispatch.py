@@ -1,6 +1,6 @@
 """Check a business worker before assigning work, and trace that exact A2A request.
 
-check --peer BOT --size long|short
+check --peer BOT --size long|short [--sender SENDER]
 send --bot SENDER --peer BOT --item PRODUCT --task-id KEY --size long --prompt-file FILE --artifact docs/report.html
 status --bot SENDER --peer BOT --request-mid MID [--peer-open-id ORIGINAL_AT] [--artifact docs/report.html]
 
@@ -38,6 +38,8 @@ from proactive_ownership import ItemOwners, product_brief
 
 HERE = Path(__file__).resolve().parent
 STATE = bridge_history.STATE_DIR
+REMOTE_VERIFY_REASON = "待目标机核验；本机没有该机器的实时额度与会话证据"
+AGY_NO_QUOTA_NOTE = "Antigravity CLI 暂无实时额度 API，已核本地配置、桥在线与会话空闲"
 
 
 def read_object(path):
@@ -76,7 +78,7 @@ def target_identity(peer):
     if not row.get("verified") or not hostname:
         return target, None, "目标 bot 或机器的登记身份尚未核实"
     if hostname.casefold() != local_host.casefold():
-        return target, None, "待目标机核验；本机没有该机器的实时额度与会话证据"
+        return target, None, REMOTE_VERIFY_REASON
     from feishu_bridge import _apply_roster_defaults, _expand_cd_path
     config = read_object(bridge_env.bots_config_path(HERE.parent))
     try:
@@ -183,22 +185,172 @@ def quota_view(target):
                 has_long=has_long, provider_allows=row.get("provider_allows"))
 
 
+def agy_local_check(target):
+    """Verify Antigravity CLI local assets when live quota API is unavailable."""
+    profile = target["profile"]
+    spec = agent_runtime.profile_spec(profile)
+    home = spec.home_path
+    if not home.is_dir():
+        return False, f"Antigravity profile home 不存在：{spec.home}"
+    doctor = agent_runtime.profile_doctor(profile, check_execution_env=True)
+    if not doctor.get("ok") or doctor.get("errors"):
+        detail = "；".join(doctor.get("errors") or ["doctor 未通过"])
+        return False, f"Antigravity 本地安装或配置未就绪：{detail}"
+    login = doctor.get("login") or {}
+    if login.get("status") == "missing":
+        return False, f"Antigravity 本地尚未登录：{login.get('evidence') or '缺少登录态'}"
+    config_candidates = (home / "config" / "hooks.json", home / "antigravity-cli" / "settings.json")
+    present = [path for path in config_candidates if path.is_file()]
+    if not present:
+        return False, f"Antigravity 本地配置缺失：未找到 {spec.home}/config/hooks.json 或 {spec.home}/antigravity-cli/settings.json"
+    for path in present:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("not an object")
+        except (OSError, ValueError):
+            return False, f"Antigravity 本地配置文件不可读或格式损坏：{path.name}"
+    return True, AGY_NO_QUOTA_NOTE
+
+
+def _sender_controls_machine(sender, machine):
+    """Whether sender's session_controls entry covers target machine."""
+    if not isinstance(sender, str) or not sender.strip() or not isinstance(machine, str) or not machine.strip():
+        return False
+    data = registry.load_registry()
+    rows = data.get("session_controls") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return False
+    target_machine = machine.strip().casefold()
+    for row in rows:
+        if not isinstance(row, dict) or not same_bot_name(row.get("bot"), sender.strip()):
+            continue
+        if ("app_id" in row and not (isinstance(row["app_id"], str) and row["app_id"].strip())) or (
+                "chat_id" in row and not (isinstance(row["chat_id"], str) and row["chat_id"].strip())):
+            return False
+        machines = row.get("machines")
+        if machines is None or machines == "*":
+            return True
+        if not isinstance(machines, list) or not all(isinstance(m, str) and m.strip() for m in machines):
+            return False
+        allowed = {m.strip().casefold() for m in machines}
+        return "*" in allowed or target_machine in allowed
+    return False
+
+
+def _remote_check(out, target, sender):
+    """Inspect a managed peer on another machine via 0-seat bot_control."""
+    machine = target.get("machine")
+    if not _sender_controls_machine(sender, machine):
+        return dict(out, reason=f"待目标机核验；发送方 {sender} 未在 session_controls 覆盖目标机 {machine or '未知'}")
+    import bot_control
+    try:
+        inspected = bot_control.inspect_target(sender, target["peer"])
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
+        return dict(
+            out,
+            bridge={"online": False, "probe": "remote-control", "sender": sender, "reason": type(exc).__name__},
+            session={"state": "unknown", "binding": "远端控制实测", "reason": type(exc).__name__},
+            reason=f"跨机实测失败（{type(exc).__name__}）",
+        )
+    if not isinstance(inspected, dict) or inspected.get("ok") is not True:
+        reason = (inspected.get("reason") if isinstance(inspected, dict) else None) or "远端桥未返回有效回执"
+        failed_step = inspected.get("failed_step") if isinstance(inspected, dict) else None
+        out.update(
+            bridge={"online": False, "probe": "remote-control", "sender": sender, "reason": reason},
+            session={
+                "state": (inspected.get("session_state") if isinstance(inspected, dict) else None) or "unknown",
+                "binding": "远端控制实测",
+                "reason": reason,
+            },
+            remote_inspect={
+                "sender": sender,
+                "ok": False,
+                "failed_step": failed_step,
+                "reason": reason,
+                "elapsed_sec": inspected.get("elapsed_sec") if isinstance(inspected, dict) else None,
+            },
+        )
+        step_label = f"（{failed_step}）" if failed_step else ""
+        return dict(out, reason=f"远端实测未通过{step_label}：{reason}")
+    account = inspected.get("current_account")
+    if account:
+        target["profile"] = account
+    state = inspected.get("session_state") or "unknown"
+    windows = {key: {"remaining_percent": None, "reset": None} for key in ("session", "weekly", "monthly")}
+    quota = dict(
+        verdict="问不到",
+        windows=windows,
+        observed_at=time.time(),
+        status="unknown",
+        has_long=False,
+        provider_allows=None,
+        note="跨机受管目标由 0 号位实测桥在线、当前账号与会话状态，本机不读取远端实时额度",
+    )
+    out.update(
+        bridge={"online": True, "probe": "remote-control", "sender": sender},
+        session={
+            "state": state,
+            "binding": "远端控制实测",
+            "current_account": account,
+            "default_account": inspected.get("default_account"),
+            "reason": None if state in {"cold", "idle"} else f"远端会话当前状态为 {state}",
+        },
+        quota=quota,
+        remote_inspect={
+            "sender": sender,
+            "ok": True,
+            "current_account": account,
+            "default_account": inspected.get("default_account"),
+            "session_state": state,
+            "elapsed_sec": inspected.get("elapsed_sec"),
+        },
+    )
+    if state not in {"cold", "idle"}:
+        return dict(out, reason=f"远端目标当前会话为 {state}，尚未证实空闲")
+    return dict(
+        out,
+        ready=True,
+        reason=f"已由 {sender} 跨机实测远端桥在线，当前账号 {account or '未知'}，会话 {state}",
+    )
+
+
 def bridge_view(peer):
     import bridge_control
+    import codex_startup
     from bridge_process import service_pids
     pids = service_pids(HERE / "feishu_bridge.py", bot=peer)
     view = dict(online=None, process_count=None if pids is None else len(pids))
-    if not pids or len(pids) != 1:
+    if pids is None:
+        # Cross-integrity processes yield empty CommandLine in Win32_Process,
+        # making service_pids() return None. Fall back strictly to control
+        # state + live PID + matching stop-nonce absence + WebSocket log.
+        record = bridge_control.latest_state(STATE, peer)
+        pid = record.get("pid")
+        if (record.get("contract") != bridge_control.CONTRACT or record.get("bot") != peer
+                or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
+                or not record.get("nonce")):
+            return dict(view, online=None, reason="目标桥进程未唯一验活")
+        view["pid"] = pid
+        view["probe"] = "control-state"
+        view["state"] = record.get("state")
+        if (view["state"] not in {"ready", "handling"}
+                or read_object(bridge_control.control_path(STATE, pid, request=True)).get("nonce") == record["nonce"]):
+            return dict(view, online=False, reason="目标桥尚未就绪或正在退出")
+        if not codex_startup.process_alive(pid):
+            return dict(view, online=False, reason="目标桥进程已退出")
+    elif len(pids) != 1:
         return dict(view, online=False if pids == [] else None, reason="目标桥进程未唯一验活")
-    pid = int(pids[0])
-    record = read_object(bridge_control.control_path(STATE, pid))
-    if (record.get("contract") != bridge_control.CONTRACT or record.get("pid") != pid
-            or record.get("bot") != peer or not record.get("nonce")):
-        return dict(view, reason="当前桥进程缺少对应的运行记录")
-    view["state"] = record.get("state")
-    if view["state"] not in {"ready", "handling"} or read_object(
-            bridge_control.control_path(STATE, pid, request=True)).get("nonce") == record["nonce"]:
-        return dict(view, online=False, reason="目标桥尚未就绪或正在退出")
+    else:
+        pid = int(pids[0])
+        record = read_object(bridge_control.control_path(STATE, pid))
+        if (record.get("contract") != bridge_control.CONTRACT or record.get("pid") != pid
+                or record.get("bot") != peer or not record.get("nonce")):
+            return dict(view, reason="当前桥进程缺少对应的运行记录")
+        view["state"] = record.get("state")
+        if (view["state"] not in {"ready", "handling"}
+                or read_object(bridge_control.control_path(STATE, pid, request=True)).get("nonce") == record["nonce"]):
+            return dict(view, online=False, reason="目标桥尚未就绪或正在退出")
     # The SDK reconnects inside the same PID. A ready inbox alone does not
     # establish that the Feishu WebSocket is still connected.
     event = re.compile(rb"^\[Lark\] \[[0-9-]+ [0-9:,]+\] \[INFO\] (connected|disconnected) to wss://")
@@ -216,10 +368,12 @@ def bridge_view(peer):
     return dict(view, online=True)
 
 
-def check(peer, size):
+def check(peer, size, sender=None):
     target, bot, reason = target_identity(peer)
     out = dict(target=target, size=size, checked_at=time.time(), ready=False)
     if reason:
+        if reason == REMOTE_VERIFY_REASON and sender:
+            return _remote_check(out, target, sender)
         return dict(out, reason=reason)
     session = session_view(bot, target)
     quota = quota_view(target)
@@ -229,6 +383,15 @@ def check(peer, size):
         return dict(out, reason=bridge["reason"])
     if session["state"] not in {"cold", "idle"}:
         return dict(out, reason=session.get("reason") or "目标尚未证实空闲")
+    if target["runtime"] == "agy":
+        agy_ok, agy_reason = agy_local_check(target)
+        if not agy_ok:
+            quota["note"] = agy_reason
+            return dict(out, reason=agy_reason)
+        quota["status"] = "unknown"
+        quota["verdict"] = "问不到"
+        quota["note"] = AGY_NO_QUOTA_NOTE
+        return dict(out, ready=True, reason=AGY_NO_QUOTA_NOTE)
     if quota["provider_allows"] is False:
         return dict(out, reason="目标账号当前未获服务端准入")
     if size == "long" and not quota["has_long"]:
@@ -582,6 +745,9 @@ def main():
         cmd.add_argument("--peer", required=True, type=identifier)
         if command != "status":
             cmd.add_argument("--size", choices=["short", "long"], default="long")
+        if command == "check":
+            cmd.add_argument("--sender", default=None, type=identifier,
+                             help="可选发送方 bot；跨机受管目标将经 0 号位实测远端桥与会话状态")
         if command != "check":
             cmd.add_argument("--bot", default=os.environ.get("FEISHU_BRIDGE_SESSION"), type=identifier)
             cmd.add_argument("--task-id", required=command == "send", type=identifier)
@@ -612,7 +778,7 @@ def main():
         elif args.command == "overview":
             result = active_overview()
         elif args.command == "check":
-            result = check(args.peer, args.size)
+            result = check(args.peer, args.size, sender=args.sender)
         elif args.command == "send":
             from proactive_followup import Followup, timestamp
             sender = identifier(args.bot)

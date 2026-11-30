@@ -534,7 +534,7 @@ def main():
     if a.item or a.coordination in {"compute", "publish"}:
         from proactive_dispatch import check
         try:
-            checked = check(a.to_agent, a.size)
+            checked = check(a.to_agent, a.size, a.bot)
         except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
             checked = {"ready": False, "reason": f"执行者状态核验失败（{type(exc).__name__}）"}
         identity = checked.get("target", {})

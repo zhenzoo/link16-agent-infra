@@ -118,8 +118,8 @@ def test_direct_work_refuses_before_ownership_or_feishu(tmp_path, monkeypatch, c
     from proactive_ownership import ItemOwners
     monkeypatch.setattr(sender, "STATE_DIR", tmp_path)
     monkeypatch.setattr(sender, "assert_sender_identity", lambda _: None)
-    def check(peer, size):
-        assert (peer, size) == ("worker", "long")
+    def check(peer, size, sender_bot=None):
+        assert (peer, size, sender_bot) == ("worker", "long", "desk")
         return dict(ready=False, reason="周额度已满", target=dict(profile="cxp"), bridge=dict(online=True))
     monkeypatch.setattr(dispatch, "check", check)
     monkeypatch.setattr(sender, "peer_address", lambda *_: pytest.fail("contacted Feishu"))
@@ -131,6 +131,71 @@ def test_direct_work_refuses_before_ownership_or_feishu(tmp_path, monkeypatch, c
     assert stopped.value.code == 2 and result["sent"] is False
     assert result["dispatch_check"]["profile"] == "cxp" and result["dispatch_check"]["bridge"]["online"]
     assert not ItemOwners(tmp_path).read()["items"]
+
+
+def test_send_feishu_msg_forwards_bot_as_sender_for_cross_machine_preflight(tmp_path, monkeypatch, capsys):
+    seen = []
+
+    def fake_check(peer, size, sender_bot=None):
+        seen.append((peer, size, sender_bot))
+        return {
+            "ready": True,
+            "reason": f"已由 {sender_bot} 跨机实测远端桥在线",
+            "checked_at": 1.0,
+            "target": {"peer": peer, "machine": "tx26", "profile": "agy"},
+            "bridge": {"online": True, "probe": "remote-control", "sender": sender_bot},
+            "session": {"state": "cold"},
+            "quota": {"status": "unknown", "verdict": "问不到", "windows": {}},
+        }
+
+    monkeypatch.setattr(sender, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(sender, "local_name", lambda name: name)
+    monkeypatch.setattr(sender, "assert_sender_identity", lambda _: None)
+    monkeypatch.setattr(dispatch, "check", fake_check)
+    monkeypatch.setattr(sender, "cross_tenant_route", lambda *_: None)
+    monkeypatch.setattr(sender, "peer_address", lambda *_: ("oc_group", "ou_remote"))
+    monkeypatch.setattr(sender.bridge_outbound, "append_delivery", lambda *a, **kw: True)
+    monkeypatch.setattr(sender, "send_agent_message", lambda *a, **kw: {"ok": True, "message_id": "om_remote", "mirror": None})
+    monkeypatch.setattr(sys, "argv", [
+        "send", "--bot", "tb26-baseball", "--to-agent", "tx26-3D-model-2",
+        "--item", "fixture-item", "--task-id", "task-1", "--size", "short",
+        "--text", "请核对模型原件。", "--json",
+    ])
+    with pytest.raises(SystemExit) as exited:
+        sender.main()
+    assert exited.value.code == 0
+    assert seen == [("tx26-3D-model-2", "short", "tb26-baseball")]
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and payload["dispatch_check"]["ready"] is True
+    assert payload["dispatch_check"]["bridge"]["probe"] == "remote-control"
+
+
+def test_send_feishu_msg_blocks_remote_when_sender_not_in_session_controls(tmp_path, monkeypatch, capsys):
+    import bot_control
+    reg_data = {
+        "machines": {"tb26": {"hostname": "THIS"}, "tx26": {"hostname": "REMOTE"}},
+        "agents": [{"name": "tx26-3D-model-2", "machine": "tx26", "verified": True}],
+        "session_controls": [{"bot": "tb26-baseball", "app_id": "cli_primary", "chat_id": "oc_group", "machines": ["tb26", "tx26"]}],
+    }
+    monkeypatch.setattr(sender, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(sender, "local_name", lambda name: name)
+    monkeypatch.setattr(sender, "assert_sender_identity", lambda _: None)
+    monkeypatch.setattr(dispatch.registry, "load_registry", lambda: reg_data)
+    monkeypatch.setattr(dispatch.socket, "gethostname", lambda: "THIS")
+    monkeypatch.setattr(bot_control, "inspect_target", lambda *a, **kw: pytest.fail("unauthorized sender must not inspect remote"))
+    monkeypatch.setattr(sender, "peer_address", lambda *_: pytest.fail("blocked before Feishu"))
+    monkeypatch.setattr(sys, "argv", [
+        "send", "--bot", "tb26-link16", "--to-agent", "tx26-3D-model-2",
+        "--item", "fixture-item", "--task-id", "task-1", "--size", "short",
+        "--text", "请核对模型原件。", "--json",
+    ])
+    with pytest.raises(SystemExit) as exited:
+        sender.main()
+    assert exited.value.code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["sent"] is False
+    assert payload["dispatch_check"]["ready"] is False
+    assert "session_controls" in payload["dispatch_check"]["reason"]
 
 
 def test_primary_seat_must_classify_first_dispatch(tmp_path, monkeypatch):
