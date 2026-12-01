@@ -40,7 +40,6 @@ class BotControlTests(unittest.TestCase):
         self.assertEqual(bot_control.parse_screen_reply("> ready prompt")["session_state"], "idle")
 
     def test_parse_screen_reply_treats_agy_feedback_bar_and_network_error_as_idle(self):
-        # Historical Thought/Running lines above Antigravity network error + rating bar must be idle!
         err_screen = (
             "```\n"
             "Thought for 12s\n"
@@ -57,7 +56,6 @@ class BotControlTests(unittest.TestCase):
         self.assertTrue(parsed["transient_network_error"])
         self.assertTrue(parsed["feedback_prompt"])
 
-        # Normal completed turn with historical Thought for + rating bar must also be idle.
         done_screen = (
             "Thought for 6s\n"
             "已完成检查。\n"
@@ -69,7 +67,6 @@ class BotControlTests(unittest.TestCase):
         self.assertFalse(parsed_done["transient_network_error"])
         self.assertTrue(parsed_done["feedback_prompt"])
 
-        # Live spinner AFTER an earlier network error must report busy.
         resumed_screen = (
             "⚠ There was a network issue connecting to the server, please try again.\n"
             "> 继续\n"
@@ -79,7 +76,6 @@ class BotControlTests(unittest.TestCase):
         self.assertEqual(parsed_busy["session_state"], "busy")
         self.assertFalse(parsed_busy["transient_network_error"])
 
-        # Codex active spinner with prompt below remains busy.
         codex_busy = "Working (14s • esc to interrupt)\n› "
         self.assertEqual(bot_control.parse_screen_reply(codex_busy)["session_state"], "busy")
 
@@ -178,6 +174,72 @@ class BotControlTests(unittest.TestCase):
         self.assertIsNotNone(hit)
         self.assertEqual(hit["reply_mid"], "om_api_rep")
         self.assertIn("已关闭会话", hit["body"])
+
+    def test_inspect_and_send_one_always_pass_proactive_in_group_p2a_ext_turn(self):
+        import turn_delivery_guard
+
+        chat_id = "oc_60ea7301c01bb4427bd924a83b2cfb73"
+        turn_delivery_guard.activate(
+            bot_control.STATE_DIR,
+            "tb26-baseball",
+            {"kind": "p2a-ext", "dest": chat_id, "at": "ou_someone", "bot": True},
+            session="cid-group",
+        )
+        with self.assertRaises(RuntimeError):
+            turn_delivery_guard.guard_outbound(
+                bot_control.STATE_DIR,
+                "tb26-baseball",
+                chat_id,
+                bridge_session="tb26-baseball",
+                proactive=False,
+                to_agent="tx26-3d-model-2",
+            )
+        override = turn_delivery_guard.guard_outbound(
+            bot_control.STATE_DIR,
+            "tb26-baseball",
+            chat_id,
+            bridge_session="tb26-baseball",
+            proactive=True,
+            to_agent="tx26-3d-model-2",
+        )
+        self.assertEqual(override["reason"], "proactive-override")
+        self.assertTrue(bot_control._needs_proactive("tb26-baseball", "tx26-3d-model-2", False))
+
+        captured_cmds = []
+
+        def fake_subprocess_run(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            idx = len(captured_cmds)
+            req_mid = f"om_probe_{idx}"
+            text = cmd[cmd.index("--text") + 1]
+            reply_body = (
+                "🔑 **当前账号** `agy`（Antigravity CLI）· **名册默认** `agy`\n**可切**：`agy`"
+                if text == "/account"
+                else "> ready prompt"
+            )
+            self._append_inbound(
+                "tb26-baseball",
+                f"om_reply_{idx}",
+                f"@tb26 tx26-3d-model-2 → tb26-baseball\n\n{reply_body} "
+                f"[飞书_from_tx26-3d-model-2_to_tb26-baseball reply_to={req_mid}]",
+            )
+            proc = mock.Mock()
+            proc.returncode = 0
+            proc.stdout = json.dumps({"ok": True, "message_id": req_mid, "to": chat_id, "at": "ou_tx26"})
+            proc.stderr = ""
+            return proc
+
+        with mock.patch.object(bot_control.subprocess, "run", side_effect=fake_subprocess_run):
+            res = bot_control.inspect_target("tb26-baseball", "tx26-3d-model-2", proactive=False)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["current_account"], "agy")
+        self.assertEqual(res["session_state"], "idle")
+        self.assertEqual(len(captured_cmds), 2)
+        for cmd in captured_cmds:
+            self.assertIn("--proactive", cmd)
+            self.assertIn("--coordination", cmd)
+            self.assertEqual(cmd[cmd.index("--coordination") + 1], "control")
 
 
 if __name__ == "__main__":

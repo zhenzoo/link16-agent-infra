@@ -223,11 +223,15 @@ def _needs_proactive(sender: str, target: str, explicit: bool) -> bool:
     if explicit:
         return True
     try:
-        route = turn_delivery_guard.read_route(STATE_DIR, sender) or {}
+        route = turn_delivery_guard.read_route(STATE_DIR, sender)
     except Exception:  # noqa: BLE001
-        return False
+        return True
+    if not isinstance(route, dict):
+        return True
     if not route.get("active"):
         return False
+    if (route.get("kind") or "p2a") in {"p2a-ext", "a2a"}:
+        return True
     peer = str(route.get("peer") or "")
     return bool(peer and peer.casefold() == target.casefold())
 
@@ -281,7 +285,7 @@ def _wait_reply(sender: str, request_mid: str, timeout: float, *,
         time.sleep(poll_interval)
 
 
-def _send_one(sender: str, target: str, text: str, *, proactive: bool = False) -> dict:
+def _send_one(sender: str, target: str, text: str, *, proactive: bool = True) -> dict:
     cmd = [
         sys.executable, str(SEND_SCRIPT),
         "--bot", sender,
@@ -289,9 +293,8 @@ def _send_one(sender: str, target: str, text: str, *, proactive: bool = False) -
         "--coordination", "control",
         "--text", text,
         "--json",
+        "--proactive",
     ]
-    if _needs_proactive(sender, target, proactive):
-        cmd.append("--proactive")
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     payload = {}
     if proc.stdout.strip():
