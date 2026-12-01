@@ -49,10 +49,11 @@ related:
    - 新增行使用 `<tr class="diff-row-add">`（柔绿底 `#e6f7ec` + 首格左侧 `#1f8a4c` 竖条），格内加 `<span class="diff-badge-add">新增</span>` 及完整新增正文。
 4. **删减类（整行柔红高亮 + 删除线 + 原因）**：
    - 删减/去重/延后行使用 `<tr class="diff-row-del">`（柔红底 `#ffecec` + 首格左侧 `#d93025` 竖条），格内必须保留 `<span class="diff-badge-del">删减</span>`、带删除线的被删原文 `<span class="diff-del-text">...</span>` 以及说明去向或理由的 `<span class="diff-del-note">...</span>`（合并去重时附去向 `#anchor`）。
-5. **规格单元格禁写注释与解释性废话（2026-12-01 主人拍板）**：
-   - PRD 与规格表格的非备注列单元格（含 `SOP-153` 的 `.diff-new` / `<mark>` 新文与新增行）**只写规格、数值、动作与触发条件**，严禁塞入前缀型解释（如 `曲面说明：`、`注：`、`备注：`、`附注：`、`名词解释：`）或括号型图纸出处／几何推算／科普旁白（如 `（图纸真值仅含对角线视场角）`、`（2D 图纸未列，取供应商三维图）`、`（按 16:9 几何公式推算…）`）。
-   - 需要解释背景、记录出处或待确认的内容，一律移至飞书评论或对话，不污染规格正文格；合法工程容差、尺寸、码率与短限定词（如 `（±5%）`、`（3840×2160）`、`（默认）`、`（推算）`、`（水平/垂直）`）以及明确表头为备注／依据／说明／变更摘要的独立列正常放行。
-   - 评审标注格中 `.diff-old` 与 `<del>` 旧文免检（允许把旧注释清理掉），`.diff-new` 与 `<mark>` 新文触发必拦截（`TABLE.CELL_ANNOTATION`）。
+5. **全文件禁写注释与解释性废话，对话允许解释（2026-12-01 15:33 主人定稿）**：
+   - **文件红线（覆盖代码、HTML、Markdown、Mockup、PRD 等所有文件的正文与表格）**：文件里任何地方都不写人工注释和解释性废话，只保留规格、数值、动作、触发条件与机器必需头（如 shebang、`# -*- coding`、front matter、治理标记 `<!-- link16-entry-document -->`、`noqa`/`@ts-` 指令）。主人在对话中讲的背景解释和原因说明是讲给智能体听的，绝不能记录进文件。
+   - 严禁在文件表格非备注格或正文中塞入前缀型解释（如 `曲面说明：`、`注：`、`备注：`、`附注：`、`名词解释：`）、括号型图纸出处／公式推算／科普旁白（如 `（图纸真值仅含对角线视场角）`、`（2D 图纸未列，取供应商三维图）`、`（按 16:9 几何公式推算…）`）或非机器必需的源码注释（HTML `<!-- ... -->`、代码 `#` / `//` / `/* */`）。
+   - **合法放行边界**：合法工程容差、尺寸、码率与短限定词（如 `（±5%）`、`（3840×2160）`、`（默认）`、`（推算）`、`（水平/垂直）`、`（见5.1.4）`）、明确表头为备注／依据／说明／变更摘要的独立列，以及评审标注格里的 `.diff-old` 与 `<del>` 旧文均正常放行；`.diff-new` 与 `<mark>` 新文触发必拦截。
+   - **对话框允许正常解释**：主人有时会要求智能体在对话里解释，对话框回复（`text_lint.py` 对话模式、`Stop` 钩子、`bridge_outbox`）不触发文件禁注释规则，不误拦正常解释；需要解释或待确认的内容一律留在对话或飞书评论。
 
 ### 最小可复用 CSS 片段
 
@@ -112,17 +113,20 @@ tr.diff-row-del>td:first-child{box-shadow:inset 3px 0 #d93025}
 修改完评审标注 HTML 与对话对照草稿后、发给主人前，必须依次运行轻量级形式化检查（由 `feishu/table_review_lint.py` 提供，全四平台经共享技能 `link16-table-review` 调用）：
 
 ```powershell
-# 1. 校验 HTML 评审标注样式与规格单元格禁注释（--require 强制要求存在 SOP-153 标注，防静默裸改）
+# 1. 校验 HTML 评审标注样式与全文件禁注释（TABLE.CELL_ANNOTATION / FILE.ANNOTATION / FILE.HTML_COMMENT）
 python feishu/table_review_lint.py html <path/to/review.html> --require
 
-# 2. 单独扫描任意 HTML 或 Markdown 规格表格单元格是否混入注释/解释语（TABLE.CELL_ANNOTATION）
+# 2. 统一扫描任意交付文件（代码 / HTML / Mockup / PRD / Markdown）禁注释与解释语
+python feishu/file_annotation_lint.py <path/to/file>
+
+# 3. 单独扫描 HTML 或 Markdown 规格表格单元格（TABLE.CELL_ANNOTATION）
 python feishu/table_review_lint.py cells <path/to/spec.html|spec.md>
 
-# 3. 校验对话逐条对照单（默认联动 LIST.INLINE，加 --with-text-lint 跑齐全部文字硬规则）
+# 4. 校验对话逐条对照单（仅查对照结构与 LIST.INLINE，绝不误拦对话里的正常解释）
 python feishu/table_review_lint.py chat <path/to/reply_draft.md> --with-text-lint
 
-# 4. 常规文档/章节合同核验（自动联动 TABLE.CELL_ANNOTATION，对含 SOP-153 标注的 HTML 同步联动评审样式检查）
-python .agents/skills/link16-file-check/check.py <path/to/review.html> --local-only
+# 5. 常规文件验收（自动联动全文件禁注释：代码/HTML/Markdown/Mockup/PRD；含评审标注时同步联动 SOP-153）
+python .agents/skills/link16-file-check/check.py <path/to/file>
 ```
 
 - 退出码 `0` 表示机械样式检查通过；退出码 `1` 表示存在硬违规（`issues` 逐条列出位置与原因），必须修完重验再交付。

@@ -38,7 +38,7 @@ def file_feedback(tool, args, cwd):
             continue
         notes = []
         try:
-            issues = inspect(path.read_text(encoding="utf-8-sig"), fmt, review=notes)
+            issues = inspect(path.read_text(encoding="utf-8-sig"), fmt, review=notes, file_mode=True)
         except (OSError, UnicodeError):
             issues = ["无法读取刚写入的文本，请检查编码和路径。"]
         errors.extend(f"{path.name} · {issue}" for issue in issues)

@@ -265,7 +265,8 @@ def prose_findings(markdown):
             yield ("review", first + 1, suggestion)
 
 
-def inspect(source, fmt="markdown", *, review=None):
+def inspect(source, fmt="markdown", *, review=None, file_mode=False):
+    raw_source = source
     if fmt != "html":
         # Metadata, verbatim quotations and code are not editorial output.
         source = re.sub(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)", "", source, count=1, flags=re.S)
@@ -367,6 +368,13 @@ def inspect(source, fmt="markdown", *, review=None):
             previous = block.find_previous_sibling()
             if value and previous and previous.name == "p" and value == text_of(previous) and str(block) == str(previous):
                 add("PROSE.REPEAT", f"段落{index}", "相邻两段完全相同。")
+    if file_mode and fmt in {"html", "markdown"}:
+        from file_annotation_lint import check_document_annotations
+
+        doc_ann = check_document_annotations(raw_source, fmt=fmt, include_tables=True)
+        for item in doc_ann["issues"]:
+            if item not in findings:
+                findings.append(item)
     return findings
 
 
@@ -388,6 +396,7 @@ def main(argv=None):
     parser.add_argument("file", nargs="?", type=Path, help="UTF-8 原稿；省略时从标准输入读取")
     parser.add_argument("--format", choices=("text", "markdown", "html"))
     parser.add_argument("--review", action="store_true", help="同时列出供作者判断的措辞建议")
+    parser.add_argument("--file-mode", action="store_true", help="启用文件级禁注释与禁解释性旁白拦截（对话回复勿开）")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--emit", action="store_true", help="通过后原字节输出")
     action.add_argument("--write", type=Path, help="通过后以原字节替换指定正式文本文件")
@@ -400,7 +409,7 @@ def main(argv=None):
         parser.error("请选择文字格式；代码不参与此项检查")
     data = args.file.read_bytes() if args.file else sys.stdin.buffer.read()
     review = [] if args.review else None
-    findings = inspect(data.decode("utf-8-sig"), fmt, review=review)
+    findings = inspect(data.decode("utf-8-sig"), fmt, review=review, file_mode=bool(args.file_mode or args.write))
     for suggestion in review or []:
         print(suggestion, file=sys.stderr)
     if findings:

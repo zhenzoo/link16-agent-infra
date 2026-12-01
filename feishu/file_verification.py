@@ -183,9 +183,24 @@ def online_checks(spec, folder, local, issues):
 
 
 def verify_file(path, contract=None, baseline=None, online=None, local_only=False):
-    fmt = {".md":"markdown", ".markdown":"markdown", ".txt":"text", ".html":"html", ".htm":"html"}.get(path.suffix.lower())
+    suffix = path.suffix.lower()
+    from file_annotation_lint import CODE_EXTENSIONS, check_code_comments, check_document_annotations
+
+    if suffix in CODE_EXTENSIONS:
+        if contract or online or local_only:
+            raise ValueError("章节表合同仅适用于有编号的正式 HTML")
+        source = path.read_text("utf-8-sig")
+        code_res = check_code_comments(source, ext=suffix, source_label=str(path))
+        return {
+            "file": str(path),
+            "issues": list(dict.fromkeys(code_res["issues"])),
+            "existing": [],
+            "code_comment_lint": {"ok": code_res["ok"], "stats": code_res["stats"]},
+            "scope": "代码文件禁注释校验",
+        }
+    fmt = {".md":"markdown", ".markdown":"markdown", ".txt":"text", ".html":"html", ".htm":"html"}.get(suffix)
     if not fmt:
-        raise ValueError("请选择 Markdown、HTML 或 TXT 原文，其他格式使用所属项目检查器")
+        raise ValueError("请选择 Markdown、HTML、TXT 或受支持的代码文件，其他格式使用所属项目检查器")
     source = path.read_text("utf-8-sig")
     issues = problems(source, fmt)
     inherited = []
@@ -194,27 +209,19 @@ def verify_file(path, contract=None, baseline=None, online=None, local_only=Fals
                          if (p:=parent/"scripts"/"verification"/(path.stem+".json")).is_file()), None)
     result = dict(file=str(path), issues=issues, existing=inherited)
     if fmt == "html":
-        from table_review_lint import (
-            check_html as check_review_html,
-            check_table_cell_annotations,
-            has_review_diff_markers,
-        )
+        from table_review_lint import check_html as check_review_html, has_review_diff_markers
         if has_review_diff_markers(source):
             review_res = check_review_html(source, require=False, source_label=str(path))
             issues.extend(review_res["issues"])
             result["table_review_lint"] = {"ok": review_res["ok"], "stats": review_res["stats"]}
         else:
-            cell_res = check_table_cell_annotations(source, fmt="html", source_label=str(path))
-            issues.extend(cell_res["issues"])
-            if cell_res["stats"]["tables_checked"] > 0:
-                result["cell_annotation_lint"] = {"ok": cell_res["ok"], "stats": cell_res["stats"]}
+            doc_res = check_document_annotations(source, fmt="html", source_label=str(path), include_tables=True)
+            issues.extend(doc_res["issues"])
+            result["file_annotation_lint"] = {"ok": doc_res["ok"], "stats": doc_res["stats"]}
     elif fmt == "markdown":
-        from table_review_lint import check_table_cell_annotations
-
-        cell_res = check_table_cell_annotations(source, fmt="markdown", source_label=str(path))
-        issues.extend(cell_res["issues"])
-        if cell_res["stats"]["tables_checked"] > 0:
-            result["cell_annotation_lint"] = {"ok": cell_res["ok"], "stats": cell_res["stats"]}
+        doc_res = check_document_annotations(source, fmt="markdown", source_label=str(path), include_tables=True)
+        issues.extend(doc_res["issues"])
+        result["file_annotation_lint"] = {"ok": doc_res["ok"], "stats": doc_res["stats"]}
     if not contract:
         if online or local_only:
             raise ValueError("此文件缺少登记的章节验收合同")

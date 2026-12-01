@@ -388,8 +388,17 @@ def check_html(html_text: str, *, require: bool = False, source_label: str = "<h
     issues: list[str] = []
     warnings: list[str] = []
 
-    cell_ann = check_table_cell_annotations(html_text, fmt="html", source_label=source_label)
-    issues.extend(cell_ann["issues"])
+    from file_annotation_lint import check_document_annotations
+
+    doc_ann = check_document_annotations(
+        html_text, fmt="html", source_label=source_label, include_tables=True,
+    )
+    issues.extend(doc_ann["issues"])
+    ann_stats = {
+        "cell_annotations": doc_ann["stats"]["cell_annotations"],
+        "body_annotations": doc_ann["stats"]["body_annotations"],
+        "html_comments": doc_ann["stats"]["html_comments"],
+    }
 
     if not active:
         if require:
@@ -408,7 +417,7 @@ def check_html(html_text: str, *, require: bool = False, source_label: str = "<h
                 "row_adds": 0,
                 "row_dels": 0,
                 "banner_anchors": 0,
-                "cell_annotations": cell_ann["stats"]["cell_annotations"],
+                **ann_stats,
             },
         )
 
@@ -517,7 +526,7 @@ def check_html(html_text: str, *, require: bool = False, source_label: str = "<h
             "row_adds": len(row_adds),
             "row_dels": len(row_dels),
             "banner_anchors": banner_anchor_count,
-            "cell_annotations": cell_ann["stats"]["cell_annotations"],
+            **ann_stats,
         },
     )
 
@@ -544,15 +553,15 @@ def _html_report(
             "SOP-153 HTML 评审标注样式（顶部 .review-banner 变动索引与唯一正文锚点、"
             "暖黄/绿/红 CSS 高亮声明、修改格同格上旧下新 .diff-old + .diff-new、"
             "新增行 tr.diff-row-add 与删减行 tr.diff-row-del + 删除线原文）"
-            "及全表规格单元格禁写注释/解释语校验（TABLE.CELL_ANNOTATION）"
+            "及全文件禁写注释/解释语校验（TABLE.CELL_ANNOTATION + FILE.ANNOTATION + FILE.HTML_COMMENT）"
         ),
         "caught": (
             "静默裸改只留新文、漏写原文 .diff-old、漏拷暖黄高亮 CSS、顶部索引死锚点、"
             "顶部列出改动但正文未标黄、新旧文本相同、增删行缺徽章或被删原文，"
-            "以及规格单元格（含 .diff-new/<mark> 新文）内塞入「XX说明：」「注：」「（图纸真值仅含…）」等注释/解释废话"
+            "以及文件表格/正文/源码注释内塞入「XX说明：」「注：」「（图纸真值仅含…）」或 <!-- ... --> 解释废话"
         ),
         "judge": (
-            "轻量级机械样式与单元格纯度验证：保证页面呈现 SOP-153 评审标注样式且规格格不含注释旁白；"
+            "轻量级机械样式与文件无注释验证（仅作用于文件，绝不拦截对话回复里的正常解释）；"
             "业务规格是否正确、依据是否真实仍需由作者对照原件与会议记录核实。"
         ),
     }

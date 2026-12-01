@@ -99,6 +99,8 @@ def test_valid_review_html_passes_with_self_report_trio():
         "row_dels": 1,
         "banner_anchors": 2,
         "cell_annotations": 0,
+        "body_annotations": 0,
+        "html_comments": 0,
     }
     for key in ("covers", "caught", "judge"):
         assert res[key].strip()
