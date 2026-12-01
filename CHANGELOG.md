@@ -12,7 +12,7 @@ does_not_own:
   - 运行时协议字段
 read_when:
   - 升级或回滚 Link16
-last_reviewed: 2026-11-25
+last_reviewed: 2026-12-01
 ---
 
 # CHANGELOG · link16-agent-infra
@@ -21,6 +21,14 @@ last_reviewed: 2026-11-25
 
 > 版本历史 · 每条「why + what」。语义化：大=架构重构 / 中=新能力或显著重构 / 小=修复。
 > **git tag 与本表一一对应**（2026-07-02 补建·此前只有 CHANGELOG 无 tag）——回退点看 `git tag`。
+
+## v0.48.0 — 2026-12-01 · 零手动无头自动授权、四平台 0 号位门禁与 A2A/DocIO/AGY 全链路加固
+
+- **无头浏览器自动授权与全舰队 Level 3 权限推齐**：新增独立持久化无头浏览器入口 `feishu/feishu_oauth_auto.py`（`setup` / `check` / `approve-url` / `sync-scopes`）、`SOP-155` 与 `.agents/skills/link16-browser-auth`，配合 `feishu/send_as_user_web.py`（默认通用 `https://www.feishu.cn/next/messenger/` 兼容个人与企业租户）与 `SOP-152`，替代易弹窗冲突的 `chrome-direct`；`windows_bootstrap.py`、`SOP-100`、`SOP-120` 与 `link16-init` 纳入 `lark-cli` / `browser-act` / `jina` 装机插件勾选与 `link16-feishu-auto` 一次初始化。
+- **跨平台文件核验与受管技能分发**：新增 `feishu/file_verification.py` 与 `.agents/skills/link16-file-check`，统一校验文档文字、同级编号、规格表锚点及在线原章回读；`profile_bootstrap.py` 自动分发 `link16-browser-auth` 与 `link16-file-check`。
+- **0 号位会话控制、防自做硬门禁与 A2A 防漏收**：落地跨机 0 号位高层会话控制 CLI（`bot_control.py`、`session_controls`），新增覆盖 Claude / Codex / Kimi / Antigravity 四平台的 `PreToolUse` 0 号位防自做门禁（`zero_seat_guard.py` / `bridge_zero_seat_pretool.py`，含 TB25 内容工作台白名单）与三类 A2A 静默漏收守卫（`a2a_delivery_guard.py`：注入失败/崩溃兜底失败回执、续步路由回绑、协作群强 `@` 校验）。
+- **DocIO 与 Antigravity（agy）加固**：DocIO 支持显式跨机个人 OAuth 核验、评论无打扰迁移副本（`migrate-comments` 强制降级 mention 并回读验零泄漏），并修复已解决行内评论（`is_solved: true`）导致的 `block_replace` / `str_replace` / `block_move_after` 锁写与写后锚点解绑回读；AGY 补齐 `GODEBUG=http2client=0` 代理 TLS EOF 规避、输入框卡稿与合批路由修复、同用户步骤后台任务唤醒增量回传，以及四平台 `proactive_dispatch` 门禁与工作台闭环离栏校验、`SOP-151` 红星必填/发票付款日期校验。
+- **验证与生效边界**：合并后 13 组核心回归测试 224 passed、70 subtests passed 全部通过，9 份新增/修订文档与技能通过 `link16-file-check`（0 issues）。CLI、技能与 Hook 在拉取并运行 `profile_bootstrap.py --apply` 后加载；常驻飞书桥改动（`feishu_bridge.py` / `a2a_delivery_guard.py`）须重启对应机器的桥进程后生效。
 
 ## v0.47.0 — 2026-11-25 · 跨仓工作台、按原单派工与本人完工卡
 
