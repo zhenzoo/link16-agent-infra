@@ -603,11 +603,17 @@ def activity_from_transcript(
         elif kind == "PLANNER_RESPONSE":
             tool_calls = rec.get("tool_calls")
             if isinstance(tool_calls, list) and tool_calls:
-                for call in tool_calls:
-                    if isinstance(call, dict) and call.get("name"):
-                        pending.append(str(call["name"]))
-            elif rec.get("status") == "DONE" and not pending:
+                pending = [
+                    str(call["name"])
+                    for call in tool_calls
+                    if isinstance(call, dict) and call.get("name")
+                ]
+                ended = False
+            elif rec.get("status") == "DONE":
+                pending = []
                 ended = True
+            else:
+                ended = False
         elif kind == "GENERIC" and pending:
             pending.pop(0)
     if not ended and isinstance(stop_cursor, dict) and cur_user_step is not None:

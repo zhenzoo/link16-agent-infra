@@ -493,6 +493,32 @@ class BridgeAutoContinueExecutorTests(unittest.TestCase):
                 self.assertEqual(delivered[0][1], route)
                 self.assertIn("自动原位续跑未成功", delivered[0][0])
 
+    def test_activity_from_transcript_resets_pending_drift_on_subsequent_planner_and_done(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp) / "transcript_full.jsonl"
+            lines = [
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check"}),
+                json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                            "tool_calls": [{"name": "run_command"}]}),
+                '{"step_index":2,"type":"GENERIC","status":"DONE","content":"unterminated',
+                'raw wrapped html line"}',
+                json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE",
+                            "tool_calls": [{"name": "read_file"}]}),
+            ]
+            tp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            running = agy_events.activity_from_transcript(tp)
+            self.assertEqual(running["state"], "active")
+            self.assertTrue(running["tool_running"])
+            self.assertEqual(running["reason"], "工具尚未结束")
+
+            lines.append(json.dumps({"step_index": 4, "type": "GENERIC", "status": "DONE", "content": "ok"}))
+            lines.append(json.dumps({"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE",
+                                     "content": "all done"}))
+            tp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            done = agy_events.activity_from_transcript(tp)
+            self.assertEqual(done["state"], "idle")
+            self.assertEqual(done["reason"], "回合已结束，等待下一步指令")
+
 
 if __name__ == "__main__":
     unittest.main()
