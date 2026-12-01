@@ -194,11 +194,27 @@ def verify_file(path, contract=None, baseline=None, online=None, local_only=Fals
                          if (p:=parent/"scripts"/"verification"/(path.stem+".json")).is_file()), None)
     result = dict(file=str(path), issues=issues, existing=inherited)
     if fmt == "html":
-        from table_review_lint import check_html as check_review_html, has_review_diff_markers
+        from table_review_lint import (
+            check_html as check_review_html,
+            check_table_cell_annotations,
+            has_review_diff_markers,
+        )
         if has_review_diff_markers(source):
             review_res = check_review_html(source, require=False, source_label=str(path))
             issues.extend(review_res["issues"])
             result["table_review_lint"] = {"ok": review_res["ok"], "stats": review_res["stats"]}
+        else:
+            cell_res = check_table_cell_annotations(source, fmt="html", source_label=str(path))
+            issues.extend(cell_res["issues"])
+            if cell_res["stats"]["tables_checked"] > 0:
+                result["cell_annotation_lint"] = {"ok": cell_res["ok"], "stats": cell_res["stats"]}
+    elif fmt == "markdown":
+        from table_review_lint import check_table_cell_annotations
+
+        cell_res = check_table_cell_annotations(source, fmt="markdown", source_label=str(path))
+        issues.extend(cell_res["issues"])
+        if cell_res["stats"]["tables_checked"] > 0:
+            result["cell_annotation_lint"] = {"ok": cell_res["ok"], "stats": cell_res["stats"]}
     if not contract:
         if online or local_only:
             raise ValueError("此文件缺少登记的章节验收合同")

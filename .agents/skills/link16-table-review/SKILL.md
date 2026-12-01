@@ -14,16 +14,20 @@ description: Link16 表格与 PRD 评审改动标注规范（SOP-153）及轻量
    - **修改格**：`td.cell-diff`（或格内局部 `.diff-inline-box`）内同时放 `.diff-old`（`<span class="diff-tag">原</span>` + 原文）与 `.diff-new`（`<span class="diff-tag">新</span>` + 新文，暖黄高亮 `background:#fff3c4` + 左侧 `#c97a00` 竖条）。
    - **新增行**：`tr.diff-row-add`（绿底 `#e6f7ec` + `.diff-badge-add`）。
    - **删减行**：`tr.diff-row-del`（红底 `#ffecec` + `.diff-badge-del` + `.diff-del-text` 删除线原文 + `.diff-del-note` 原因/去向）。
+   - **规格格禁写注释与解释语**：非备注列规格格（含 `.diff-new` / `<mark>` 新文）只写规格、数值、动作与触发条件，严禁塞入「XX说明：」「注：」「备注：」或括号型图纸出处／公式推算／科普旁白；背景解释与待确认事项一律放飞书评论或对话（由 `TABLE.CELL_ANNOTATION` 机械拦截）。
    - 标准 CSS 片段直接复用 `docs/SOP-153-table-review-diff.md` §2。
 2. **对话分模块逐条点对点对照**：
    - 按模块/章节分组、全局连续编号（`1. **【修改｜章节/行号 名称】**`），每条写清「旧→新（或新增正文 / 删减原文）」与「依据：会议逐字稿/纪要/文档/拍板原话」，待拍板项显式标出。
    - **序号逐条换行**：凡有序号或并列要点，每个序号项必须单独换行（二级列表或独立段落），禁止在同一段落或单个 bullet 内用 `①②③`、`(1)(2)`、`1) 2)`、`1. 2.` 连写堆成大段（`check.py chat` 默认联动 `LIST.INLINE` 拦截）。
 3. **运行 Formal Verification Lint（未过禁交）**：
    ```powershell
-   # 校验本地评审标注 HTML（强制确认非静默裸改）
+   # 校验本地评审标注 HTML（同步执行 TABLE.CELL_ANNOTATION 单元格禁注释校验）
    python <skill-dir>/check.py html <path/to/review.html> --require
 
-   # 校验对话逐条对照单（联动 text_lint.py）
+   # 单独扫描任意 HTML 或 Markdown 规格表格单元格是否混入注释/解释语
+   python <skill-dir>/check.py cells <path/to/spec.html|spec.md>
+
+   # 校验对话逐条对照单（默认联动 LIST.INLINE，加 --with-text-lint 跑齐全部文字规则）
    python <skill-dir>/check.py chat <path/to/reply_draft.md> --with-text-lint
    ```
    （在 Link16 仓库内也可直接运行 `python feishu/table_review_lint.py ...`；退出码 `0` 才可交付。）

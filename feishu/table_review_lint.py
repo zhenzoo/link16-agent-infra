@@ -90,6 +90,207 @@ _BASIS_RE = re.compile(
 )
 _BLANK_BEFORE_RE = re.compile(r"(?:原为空|原空白|原未写|首次补写|新补|新增验收|【主人验收】)")
 
+# TABLE.CELL_ANNOTATION rules: ban commentary, background explanations, and provenance asides
+# inside PRD/specification table cells (while exempting explicit notes/basis/changelog columns).
+_EXEMPT_ANNOTATION_COL_RE = re.compile(
+    r"^(?:备注|说明|附注|注释|依据|改动依据|来源|参考来源|原因|删减原因|"
+    r"变更摘要|变更说明|改动说明|场景说明|背景说明|评审结论|待办|待确认|"
+    r"建议[／/]待问|主要看什么|已解决部分[／/]仍待处理|"
+    r"Notes?|Remarks?|Rationale|Basis|Explanation|Changelog)$",
+    re.IGNORECASE,
+)
+_CHANGELOG_TABLE_HDR_RE = re.compile(r"(?:变更摘要|变更记录|修改记录|修订记录)")
+_CELL_PREFIX_ANNOTATION_RE = re.compile(
+    r"(?:^|[\n。；;])\s*("
+    r"(?:附注|备注|注释|名词解释|科普说明|背景说明|补充说明|口径说明|定义说明|参数说明|来源说明|说明|解释|科普|注|※|\*注|PS)"
+    r"|[^\s，,。；;：:()（）]{1,6}(?:说明|解释|备注|附注|注释)"
+    r")\s*[：:]",
+    re.IGNORECASE,
+)
+_CELL_PAREN_RE = re.compile(r"[（(]([^（）()]{5,})[）)]")
+_CELL_PAREN_ANNOTATION_RE = re.compile(
+    r"(?:^(?:注|附注|备注|注释|说明|解释|补充|科普)\s*[：:]"
+    r"|(?:详见|参见|见第\s*\d|出自|引自|来源于|来源\s*[：:]|依据\s*[：:]|^依据\s*\S|"
+    r"(?:依据|根据).{1,16}(?:纪要|逐字稿|会议|拍板|原表|文档|图纸|邮件|群聊|口述|实测|测算|报告))"
+    r"|(?:(?:2D|3D|三维|二维|原始|厂家|供应商)?图纸(?:真值|未列|未写|未标|仅含|标注|提供|说明|口径)|"
+    r"取(?:自)?(?:供应商|厂家)?(?:2D|3D|三维|二维)图|"
+    r"(?:2D|3D)?(?:机械)?模型中?(?:已计入|提取|导出|测得|读取))"
+    r"|(?:按.{1,16}(?:几何)?公式(?:推算|计算|换算|折算)|"
+    r"(?:通过|基于|由).{1,16}(?:公式|几何关系|三角函数)(?:推算|计算|换算)|"
+    r"为.{1,12}中?(?:已计入|包含|换算后)的?(?:实际|等效|理论))"
+    r"|(?:(?:此处|这里|本栏|本格|该项|该值|以上|以下).{0,6}(?:暂|先|仅作|待确认|待核|待补|待补充|待定|说明|解释|标注)|"
+    r"(?:具体|细节|口径|分工).{0,6}(?:待确认|待核实|待进一步确认|另议)|"
+    r"(?:暂按|先按|原为|旧版为|此前为).{1,16}(?:口径|版本|方案|数值)))"
+)
+
+
+def _expand_header_cells(row) -> list[str]:
+    headers: list[str] = []
+    for cell in row.find_all(["th", "td"], recursive=False):
+        label = re.sub(r"\s+", " ", cell.get_text(" ", strip=True)).strip()
+        try:
+            span = max(1, int(cell.get("colspan") or 1))
+        except (TypeError, ValueError):
+            span = 1
+        headers.extend([label] * span)
+    return headers
+
+
+def _active_cell_text_for_annotation(td) -> tuple[str, bool]:
+    """Return active (non-deleted/non-old) visible text of a cell and whether it came from new diff markup."""
+    frag = BeautifulSoup(str(td), "html.parser")
+    has_new_diff = bool(frag.select_one(".diff-new, mark"))
+    for removed in frag.select(
+        ".diff-old, .diff-del-text, .diff-del-note, del, .diff-tag, "
+        ".diff-badge-add, .diff-badge-del, code, pre, script, style"
+    ):
+        removed.decompose()
+    return frag.get_text("\n", strip=True), has_new_diff
+
+
+def check_table_cell_annotations(
+    source: str,
+    *,
+    fmt: str = "html",
+    source_label: str = "<table-input>",
+) -> dict[str, Any]:
+    """Detect banned commentary,科普/定义解释, and source/meta asides in spec table cells.
+
+    Applies to both HTML (``<td>``) and Markdown tables. In SOP-153 review-diff cells,
+    deleted/old text (``.diff-old``, ``<del>``, ``tr.diff-row-del``) is excluded so
+    cleaning up legacy annotations never blocks; new/active text (``.diff-new``, ``<mark>``,
+    added rows, and normal spec cells) is strictly enforced.
+    """
+    rendered = source
+    if fmt != "html":
+        from markdown_it import MarkdownIt
+
+        rendered = re.sub(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)", "", source, count=1, flags=re.S)
+        rendered = MarkdownIt("commonmark", {"html": True}).enable("table").render(rendered)
+
+    soup = BeautifulSoup(rendered, "html.parser")
+    for ignored in soup.select("script,style,template,head,pre,blockquote,[hidden],.review-banner"):
+        ignored.decompose()
+
+    issues: list[str] = []
+    hits: list[dict[str, Any]] = []
+    tables_checked = 0
+    cells_checked = 0
+
+    for ti, table in enumerate(soup.find_all("table"), 1):
+        if table.find_parent("table") is not None:
+            continue
+        sec = table.find_parent("section")
+        if sec and str(sec.get("id") or "").startswith("changes-"):
+            continue
+        rows = [tr for tr in table.find_all("tr") if tr.find_parent("table") is table]
+        if len(rows) < 2:
+            continue
+        headers = _expand_header_cells(rows[0])
+        if any(_CHANGELOG_TABLE_HDR_RE.search(h) for h in headers):
+            continue
+
+        tables_checked += 1
+        span_rem: dict[int, int] = {}
+        row_anchor = ""
+        row_anchor_id = ""
+        for ri, tr in enumerate(rows[1:], 2):
+            if "diff-row-del" in (tr.get("class") or []):
+                continue
+            cells = tr.find_all(["td", "th"], recursive=False)
+            col = 0
+            for td in cells:
+                while span_rem.get(col, 0) > 0:
+                    span_rem[col] -= 1
+                    col += 1
+                try:
+                    cs = max(1, int(td.get("colspan") or 1))
+                except (TypeError, ValueError):
+                    cs = 1
+                try:
+                    rs = max(1, int(td.get("rowspan") or 1))
+                except (TypeError, ValueError):
+                    rs = 1
+                if col == 0:
+                    row_anchor = re.sub(r"\s+", " ", td.get_text(" ", strip=True))[:40]
+                    row_anchor_id = str(td.get("id") or tr.get("id") or "")
+                col_hdr = headers[col] if col < len(headers) else ""
+                for k in range(col, col + cs):
+                    if rs > 1:
+                        span_rem[k] = rs - 1
+                col_start = col + 1
+                col += cs
+
+                if _EXEMPT_ANNOTATION_COL_RE.match(col_hdr):
+                    continue
+
+                cells_checked += 1
+                active_text, in_new_diff = _active_cell_text_for_annotation(td)
+                if not active_text:
+                    continue
+
+                found_local: list[tuple[str, str]] = []
+                for m in _CELL_PREFIX_ANNOTATION_RE.finditer(active_text):
+                    line_tail = active_text[m.start(1):].splitlines()[0].strip()
+                    found_local.append(("prefix", line_tail[:80]))
+                for m in _CELL_PAREN_RE.finditer(active_text):
+                    if _CELL_PAREN_ANNOTATION_RE.search(m.group(1)):
+                        found_local.append(("paren", m.group(0)[:80]))
+
+                if found_local:
+                    loc = f"表{ti} 行{ri} 列{col_start}"
+                    if col_hdr:
+                        loc += f"（{col_hdr}）"
+                    if row_anchor:
+                        loc += f"「{row_anchor}」"
+                    if row_anchor_id:
+                        loc += f" #{row_anchor_id}"
+                    diff_tag = "（新文）" if in_new_diff else ""
+                    for kind, snippet in found_local:
+                        rule_desc = "前缀型注释/解释语" if kind == "prefix" else "括号型出处/推算/元说明"
+                        issues.append(
+                            f"TABLE.CELL_ANNOTATION {loc}{diff_tag} · 发现{rule_desc}「{snippet}」；"
+                            "规格表单元格只写规格、数值、动作与触发条件，解释/出处/待确认内容请移至飞书评论或对话。"
+                        )
+                        hits.append({
+                            "table": ti,
+                            "row": ri,
+                            "col": col_start,
+                            "column_header": col_hdr,
+                            "row_label": row_anchor,
+                            "anchor_id": row_anchor_id,
+                            "in_new_diff": in_new_diff,
+                            "kind": kind,
+                            "snippet": snippet,
+                        })
+
+    return {
+        "ok": len(issues) == 0,
+        "mode": "cells",
+        "format": fmt,
+        "file": source_label,
+        "stats": {
+            "tables_checked": tables_checked,
+            "cells_checked": cells_checked,
+            "cell_annotations": len(issues),
+        },
+        "hits": hits,
+        "issues": issues,
+        "warnings": [],
+        "covers": (
+            "HTML 与 Markdown 规格/PRD 表格非备注列单元格（含 SOP-153 新文 .diff-new/<mark> 与新增行，"
+            "跳过变更记录表、评审横幅、已删旧文 .diff-old/<del> 与显式备注/说明/依据列）"
+        ),
+        "caught": (
+            "单元格内前缀型注释/科普解释（如「曲面说明：…」「注：…」「备注：…」「附注：…」「名词解释：…」）"
+            "与括号型图纸出处/几何推算/待确认元旁白（如「（图纸真值仅含对角线视场角）」「（2D 图纸未列，取供应商三维图）」「（按 16:9 几何公式推算…）」）"
+        ),
+        "judge": (
+            "确定性单元格禁注释机械拦截：放行合法工程容差、尺寸、码率、音频轨与短限定词（如（±5%）（3840×2160）（推算）（默认））；"
+            "业务规格数值本身是否准确仍由作者对照原件与图纸核实。"
+        ),
+    }
+
 
 def _norm(text: str) -> str:
     return re.sub(r"\s+", "", text or "")
@@ -187,6 +388,9 @@ def check_html(html_text: str, *, require: bool = False, source_label: str = "<h
     issues: list[str] = []
     warnings: list[str] = []
 
+    cell_ann = check_table_cell_annotations(html_text, fmt="html", source_label=source_label)
+    issues.extend(cell_ann["issues"])
+
     if not active:
         if require:
             issues.append(
@@ -198,7 +402,14 @@ def check_html(html_text: str, *, require: bool = False, source_label: str = "<h
             require=require,
             issues=issues,
             warnings=warnings,
-            stats={"banners": 0, "cell_diffs": 0, "row_adds": 0, "row_dels": 0, "banner_anchors": 0},
+            stats={
+                "banners": 0,
+                "cell_diffs": 0,
+                "row_adds": 0,
+                "row_dels": 0,
+                "banner_anchors": 0,
+                "cell_annotations": cell_ann["stats"]["cell_annotations"],
+            },
         )
 
     # H1. Top review banner + legend + valid internal anchor links.
@@ -306,6 +517,7 @@ def check_html(html_text: str, *, require: bool = False, source_label: str = "<h
             "row_adds": len(row_adds),
             "row_dels": len(row_dels),
             "banner_anchors": banner_anchor_count,
+            "cell_annotations": cell_ann["stats"]["cell_annotations"],
         },
     )
 
@@ -329,16 +541,18 @@ def _html_report(
         "issues": issues,
         "warnings": warnings,
         "covers": (
-            "SOP-153 HTML 评审标注样式：顶部 .review-banner 变动索引与唯一正文锚点、"
-            "暖黄/绿/红 CSS 高亮声明、修改格同格上旧下新（.diff-old + .diff-new）、"
-            "新增行（tr.diff-row-add）与删减行（tr.diff-row-del + 删除线原文）"
+            "SOP-153 HTML 评审标注样式（顶部 .review-banner 变动索引与唯一正文锚点、"
+            "暖黄/绿/红 CSS 高亮声明、修改格同格上旧下新 .diff-old + .diff-new、"
+            "新增行 tr.diff-row-add 与删减行 tr.diff-row-del + 删除线原文）"
+            "及全表规格单元格禁写注释/解释语校验（TABLE.CELL_ANNOTATION）"
         ),
         "caught": (
             "静默裸改只留新文、漏写原文 .diff-old、漏拷暖黄高亮 CSS、顶部索引死锚点、"
-            "顶部列出改动但正文未标黄、新旧文本相同、增删行缺徽章或被删原文"
+            "顶部列出改动但正文未标黄、新旧文本相同、增删行缺徽章或被删原文，"
+            "以及规格单元格（含 .diff-new/<mark> 新文）内塞入「XX说明：」「注：」「（图纸真值仅含…）」等注释/解释废话"
         ),
         "judge": (
-            "轻量级机械样式验证：保证页面呈现 SOP-153 评审标注样式；"
+            "轻量级机械样式与单元格纯度验证：保证页面呈现 SOP-153 评审标注样式且规格格不含注释旁白；"
             "业务规格是否正确、依据是否真实仍需由作者对照原件与会议记录核实。"
         ),
     }
@@ -492,6 +706,11 @@ def main(argv: list[str] | None = None) -> int:
     p_chat.add_argument("--with-text-lint", action="store_true", help="同时联动 Link16 text_lint 检查")
     p_chat.add_argument("--json", action="store_true", help="输出结构化 JSON（含 covers/caught/judge）")
 
+    p_cells = sub.add_parser("cells", help="扫描 HTML/Markdown 规格表格单元格是否混入注释或解释性旁白")
+    p_cells.add_argument("file", type=Path, help="HTML 或 Markdown 文件路径")
+    p_cells.add_argument("--format", choices=("html", "markdown"), default=None, help="显式指定格式（默认按扩展名判断）")
+    p_cells.add_argument("--json", action="store_true", help="输出结构化 JSON（含 hits/covers/caught/judge）")
+
     args = ap.parse_args(argv)
     if not args.file.is_file():
         print(f"文件不存在：{args.file}", file=sys.stderr)
@@ -500,6 +719,9 @@ def main(argv: list[str] | None = None) -> int:
     raw = args.file.read_text(encoding="utf-8-sig")
     if args.cmd == "html":
         report = check_html(raw, require=args.require, source_label=str(args.file))
+    elif args.cmd == "cells":
+        fmt = args.format or ("html" if args.file.suffix.lower() in {".html", ".htm"} else "markdown")
+        report = check_table_cell_annotations(raw, fmt=fmt, source_label=str(args.file))
     else:
         report = check_chat(
             raw,
@@ -517,7 +739,14 @@ def main(argv: list[str] | None = None) -> int:
             st = report["stats"]
             print(
                 f"  统计：review-banner={st['banners']}，索引锚点={st['banner_anchors']}，"
-                f"修改格={st['cell_diffs']}，新增行={st['row_adds']}，删减行={st['row_dels']}"
+                f"修改格={st['cell_diffs']}，新增行={st['row_adds']}，删减行={st['row_dels']}，"
+                f"单元格注释拦截={st.get('cell_annotations', 0)}"
+            )
+        elif report["mode"] == "cells":
+            st = report["stats"]
+            print(
+                f"  统计：核验表格 {st['tables_checked']} 张、单元格 {st['cells_checked']} 格，"
+                f"拦截注释/解释语 {st['cell_annotations']} 处"
             )
         else:
             print(f"  统计：核验有序变动项 {report['items_checked']} 条")

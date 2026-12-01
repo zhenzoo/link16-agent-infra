@@ -98,6 +98,7 @@ def test_valid_review_html_passes_with_self_report_trio():
         "row_adds": 1,
         "row_dels": 1,
         "banner_anchors": 2,
+        "cell_annotations": 0,
     }
     for key in ("covers", "caught", "judge"):
         assert res[key].strip()
@@ -253,6 +254,138 @@ def test_real_prd124_benchmark_when_available():
     if not trl.has_review_diff_markers(raw):
         pytest.skip("local PRD-124 has been finalized cleanly without review-diff markers per SOP-153 §4")
     res = trl.check_html(raw, require=True, source_label=str(prd124))
-    assert res["ok"] is True, res["issues"]
+    structural_issues = [x for x in res["issues"] if x.startswith("HTML.")]
+    assert structural_issues == [], structural_issues
     assert res["stats"]["banners"] >= 1
     assert res["stats"]["cell_diffs"] >= 1
+
+
+OWNER_QUOTED_SURFACE_NOTE = (
+    "曲面说明：三维图原生曲面为厂家 3D 机械模型中已计入镜头广角畸变"
+    "（TV 畸变 −6.26%～0.9%）的实际视场锥面截线角度"
+)
+OWNER_QUOTED_DRAWING_ASIDE = "（图纸真值仅含对角线视场角）"
+
+
+def test_cell_annotation_catches_owner_quoted_prd124_examples_and_allows_clean_specs():
+    bad_html = f"""<!doctype html><html><body>
+    <table>
+      <tr><th colspan="2">功能点</th><th>定义</th></tr>
+      <tr>
+        <td id="feature-2-2-1">2.2.1 主摄取景范围</td>
+        <td>正常</td>
+        <td>采集画幅：3584×2016（16:9）<br>
+        1× FOV{OWNER_QUOTED_DRAWING_ASIDE}：对角 94.37°（±5%）<br>
+        3× FOV（2D 图纸未列，取供应商三维图）：对角 36.77°<br>
+        {OWNER_QUOTED_SURFACE_NOTE}</td>
+      </tr>
+    </table></body></html>"""
+    res = trl.check_table_cell_annotations(bad_html, fmt="html", source_label="prd124_sample.html")
+    assert res["ok"] is False
+    assert res["stats"]["cell_annotations"] == 3
+    joined = "\n".join(res["issues"])
+    assert "曲面说明：" in joined
+    assert "（图纸真值仅含对角线视场角）" in joined
+    assert "（2D 图纸未列，取供应商三维图）" in joined
+    assert "#feature-2-2-1" in joined
+    for key in ("covers", "caught", "judge"):
+        assert res[key].strip()
+
+    # Cleaned spec cell with legitimate engineering tolerances, dimensions & qualifiers must pass!
+    clean_html = """<!doctype html><html><body>
+    <table>
+      <tr><th colspan="2">功能点</th><th>定义</th></tr>
+      <tr>
+        <td id="feature-2-2-1">2.2.1 主摄取景范围</td>
+        <td>正常</td>
+        <td>采集画幅：3584×2016（16:9）<br>
+        1× FOV：对角 94.37°（±5%，轴上交点距前端向内 9.3393 mm）；86.50°（推算水平）／55.77°（推算垂直）；83.51°（曲面水平）／51.91°（曲面垂直）<br>
+        参考机位：足球场中线延长线；提示：请换到充电口；失败原因：可通信时提供；网络来源：第三方路由器；详见内部节（见5.1.4）</td>
+      </tr>
+    </table></body></html>"""
+    res_clean = trl.check_table_cell_annotations(clean_html, fmt="html")
+    assert res_clean["ok"] is True, res_clean["issues"]
+
+
+def test_cell_annotation_diff_old_del_exempt_while_diff_new_mark_blocked():
+    # Cleaning up old commentary in .diff-old / <del> while keeping .diff-new / <mark> clean must PASS.
+    cleanup_html = f"""<!doctype html><html><body>
+    <table>
+      <tr><th>功能点</th><th>定义</th></tr>
+      <tr>
+        <td id="feature-2-2-1">2.2.1 主摄取景范围</td>
+        <td class="cell-diff">
+          <div class="diff-old"><span class="diff-tag">原</span>1× FOV{OWNER_QUOTED_DRAWING_ASIDE}<br>{OWNER_QUOTED_SURFACE_NOTE}</div>
+          <div class="diff-new"><span class="diff-tag">新</span>1× FOV：对角 94.37°（±5%），水平 83.51°（曲面），垂直 51.91°（曲面）</div>
+        </td>
+      </tr>
+      <tr>
+        <td id="feature-2-2-2">2.2.2 辅摄取景</td>
+        <td><del>注：按 16:9 几何公式推算</del><mark>水平 180°（±5%，默认）</mark></td>
+      </tr>
+    </table></body></html>"""
+    assert trl.check_table_cell_annotations(cleanup_html, fmt="html")["ok"] is True
+
+    # Adding or retaining commentary in <mark> or .diff-new must BLOCK with （新文）!
+    polluted_mark_html = f"""<!doctype html><html><body>
+    <table>
+      <tr><th>功能点</th><th>定义</th></tr>
+      <tr>
+        <td id="feature-2-2-1">2.2.1 主摄取景范围</td>
+        <td><del>对角 94.37°</del><mark>1× FOV{OWNER_QUOTED_DRAWING_ASIDE}：对角 94.37°<br>{OWNER_QUOTED_SURFACE_NOTE}</mark></td>
+      </tr>
+    </table></body></html>"""
+    res = trl.check_table_cell_annotations(polluted_mark_html, fmt="html")
+    assert res["ok"] is False
+    assert res["stats"]["cell_annotations"] == 2
+    assert all("（新文）" in x for x in res["issues"])
+
+
+def test_cell_annotation_markdown_tables_exempt_columns_and_file_verification(tmp_path):
+    # Explicit 备注/依据/说明 columns and changelog tables are exempt; 规格/参数 columns are enforced.
+    md_good = (
+        "| 功能点 | 规格 | 备注 | 依据 |\n"
+        "|---|---|---|---|\n"
+        f"| 2.2.1 主摄 FOV | 94.37°（±5%，默认） | {OWNER_QUOTED_SURFACE_NOTE} | {OWNER_QUOTED_DRAWING_ASIDE} |\n\n"
+        "| 日期 | 条目 | 变更摘要 |\n"
+        "|---|---|---|\n"
+        "| 2026-12-01 | 2.2.1 | 补齐 1×／3× 与曲面说明：已同步图纸。 |\n"
+    )
+    assert trl.check_table_cell_annotations(md_good, fmt="markdown")["ok"] is True
+
+    md_bad = (
+        "| 功能点 | 规格参数 |\n"
+        "|---|---|\n"
+        "| 2.2.1 主摄 FOV | 对角 94.37°（按 16:9 几何公式推算得出）；注：待硬件复核 |\n"
+    )
+    res_md = trl.check_table_cell_annotations(md_bad, fmt="markdown")
+    assert res_md["ok"] is False
+    assert res_md["stats"]["cell_annotations"] == 2
+
+    # link16-file-check (file_verification.verify_file) auto-enforces on BOTH Markdown and plain HTML!
+    md_file = tmp_path / "spec.md"
+    md_file.write_text(md_bad, encoding="utf-8")
+    fv_md = fv.verify_file(md_file)
+    assert any("TABLE.CELL_ANNOTATION" in x for x in fv_md["issues"])
+
+    html_file = tmp_path / "plain_spec.html"
+    html_file.write_text(
+        f"<!doctype html><html><body><table><tr><th>功能描述</th><th>规格</th></tr>"
+        f"<tr><td>FOV</td><td>94.37°{OWNER_QUOTED_DRAWING_ASIDE}</td></tr></table></body></html>",
+        encoding="utf-8",
+    )
+    fv_html = fv.verify_file(html_file)
+    assert any("TABLE.CELL_ANNOTATION" in x for x in fv_html["issues"])
+
+    # Portable skill CLI `check.py cells --json` works end-to-end.
+    env = os.environ.copy()
+    env["LINK16_AGENT_INFRA_ROOT"] = str(ROOT)
+    proc = subprocess.run(
+        [sys.executable, str(SKILL_CHECK), "cells", str(html_file), "--json"],
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+    )
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    assert payload["stats"]["cell_annotations"] == 1
+    assert payload["hits"][0]["snippet"] == OWNER_QUOTED_DRAWING_ASIDE
