@@ -1967,6 +1967,11 @@ def cmd_run(auto=True):
     log(f"看门狗上岗 · 轮询 {POLL_SECONDS}s · 规则表 R1 API错 / R2 短时等待·周限额按授权换号 / R3 picker跳过 / "
         f"R8 执行静默{STALL_MIN}min后台复核 / R5 Codex回合被掐断 / R6 水位损坏 / R4 桥看护 · "
         f"覆盖【全部 workspace 的全部面板】· 一视同仁")
+    try:
+        import desktop_open_service
+        desktop_open_service.start_background_worker(STATE_DIR)
+    except Exception as exc:
+        log(f"桌面打开代理线程未启动（不影响看门狗）：{exc}")
     states = {}                      # {pty: {"hash","err_stuck","lim_stuck","last_nudge"}}
     short_waits = _short_waits_load()
     silence = bridge_activity.SilenceClock()
