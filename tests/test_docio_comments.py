@@ -18,7 +18,24 @@ from xml.etree import ElementTree as ET
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "feishu"))
 import docio_cli as d
 import docio_edit as edits
-from docio_comments import preflight, read_comments, snapshot, text_patch, text_slots, verify_comments
+from docio_comments import (
+    assert_no_mention_elements,
+    build_migrated_comment_plan,
+    downgrade_reply_elements,
+    migrated_native_reply,
+    migration_names,
+    reanchor_payloads,
+    verify_reanchored_copy,
+    migrate_comments,
+    neutralize_mention_text,
+    preflight,
+    read_comments,
+    snapshot,
+    text_patch,
+    text_slots,
+    verify_comments,
+    verify_migrated_readback,
+)
 from doc_structure import DocStructureError
 from doc_xml_structure import verify_xml
 
@@ -478,6 +495,240 @@ class WriteAndBatchTests(unittest.TestCase):
         finally:
             d._READ_AS_USER = None
         self.assertEqual(self.e.updates, 0)
+
+
+class CommentMigrationMentionDowngradeTests(unittest.TestCase):
+    """Covers mention-free comment migration copies and counterexamples."""
+
+    def test_reanchor_keeps_thread_with_image_or_other_author_before_writing(self):
+        first = {"user_id": "author", "reply_id": "1", "create_time": 1,
+                 "content": {"elements": [{"type": "text", "text": "首条"}]}}
+        for extra in ({"extra": {"image_list": ["image-key"]}}, {"user_id": "other"}):
+            last = dict(first, reply_id="2", **extra)
+            row = {"comment_id": "C", "reply_list": {"replies": [first, last]}}
+            with self.subTest(extra=extra), self.assertRaises(DocStructureError):
+                reanchor_payloads(row, "author", {})
+            if "extra" in extra:
+                with self.assertRaises(DocStructureError):
+                    migrate_comments(lambda *a, **kw: self.fail("发生写入"), target_url=URL,
+                                     bot="test", comments=[row], target_block_id="B", apply=True)
+
+    def test_reanchor_reads_directory_and_checks_actual_copy_before_archiving(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "directory.json"
+            path.write_text('[{"open_id":"ou_test","name":"测试甲"}]', encoding="utf8")
+            names = migration_names(path)
+        reply = {"user_id": "author", "reply_id": "1", "create_time": 1,
+                 "content": {"elements": [{"type": "person", "person": {"user_id": "ou_test"}}]}}
+        source = {"comment_id": "C1", "quote": "原选区", "reply_list": {"replies": [reply]}}
+        parts = reanchor_payloads(source, "author", names)
+        self.assertEqual(parts, [[{"type": "text", "text": "[迁移评论｜原文引用：「原选区」]\n@/测试甲"}]])
+        copy_row = {"comment_id": "C2", "reply_list": {"replies": [
+            dict(reply, content={"elements": migrated_native_reply(parts[0])})]}}
+        verify_reanchored_copy(source, copy_row, "author", names)
+        for bad in ([{"type":"text","text":"@/测试甲"}], reply["content"]["elements"]):
+            copy_row["reply_list"]["replies"][0]["content"]["elements"] = bad
+            with self.assertRaises(DocStructureError):
+                verify_reanchored_copy(source, copy_row, "author", names)
+
+    def test_neutralize_mention_text_and_counterexamples(self):
+        self.assertEqual(neutralize_mention_text("@测试人A 请看下"), "@/测试人A 请看下")
+        self.assertEqual(neutralize_mention_text("请@Alice_Wu、＠李四 确认"), "请@/Alice_Wu、@/李四 确认")
+        # Counterexamples that MUST stay untouched:
+        for safe in (
+            "联系 alice.wu+1@example.com 核对",
+            "参考 https://x.com/@handle/status/1 与 https://example.com?u=@bob",
+            "已降级 @/张三 和 /@李四 和 \\@王五 和 @ 赵六",
+            "帧率 @30fps 不算人名",
+        ):
+            with self.subTest(safe=safe):
+                self.assertEqual(neutralize_mention_text(safe), safe)
+
+    def test_downgrade_native_person_and_mention_user_preserves_text_and_links(self):
+        native_reply = {
+            "elements": [
+                {"type": "text_run", "text_run": {"text": "请 "}},
+                {"type": "person", "person": {"user_id": "ou_syn_001"}},
+                {"type": "text_run", "text_run": {"text": " 与 @行内测试人 看下 "}},
+                {"type": "docs_link", "docs_link": {"url": "https://example.feishu.cn/docx/doxcnSYN123"}},
+                {"type": "text_run", "text_run": {"text": " 以及外部 "}},
+                {"type": "link", "link": "https://example.com/@keep"},
+                {"type": "text_run", "text_run": {"text": " 邮箱 dev@example.com"}},
+            ]
+        }
+        elems, stats = downgrade_reply_elements(native_reply, user_names={"ou_syn_001": "测试人甲"})
+        self.assertEqual(stats["structured_mentions_downgraded"], 1)
+        self.assertEqual(stats["inline_mentions_downgraded"], 1)
+        self.assertEqual(stats["links_preserved"], 2)
+        # Zero mention elements anywhere:
+        self.assertTrue(all(e["type"] in ("text", "link") for e in elems))
+        self.assertFalse(any("mention_user" in e or "person" in e for e in elems))
+        # Feishu cloud doc link preserved as native link element; external URL preserved as text:
+        self.assertEqual(
+            elems,
+            [
+                {"type": "text", "text": "请 @/测试人甲 与 @/行内测试人 看下 "},
+                {"type": "link", "link": "https://example.feishu.cn/docx/doxcnSYN123"},
+                {"type": "text", "text": " 以及外部 https://example.com/@keep 邮箱 dev@example.com"},
+            ],
+        )
+
+    def test_write_format_mention_user_element_is_downgraded_and_unknown_type_fails_closed(self):
+        write_payload = [
+            {"type": "mention_user", "mention_user": "ou_syn_002", "text": "测试人乙"},
+            {"type": "text", "text": " 已确认"},
+        ]
+        elems, stats = downgrade_reply_elements(write_payload)
+        self.assertEqual(elems, [{"type": "text", "text": "@/测试人乙 已确认"}])
+        self.assertEqual(stats["structured_mentions_downgraded"], 1)
+        with self.assertRaises(DocStructureError):
+            downgrade_reply_elements([{"type": "unsupported_widget", "value": "x"}])
+        with self.assertRaises(DocStructureError):
+            assert_no_mention_elements([{"type": "mention_user", "mention_user": "ou_syn_002"}])
+        with self.assertRaises(DocStructureError):
+            assert_no_mention_elements([{"type": "text", "text": "未降级 @张三"}])
+
+    def test_build_plan_preserves_quote_and_folds_replies_only_for_full_comment(self):
+        src = [{
+            "comment_id": "C_ORIG",
+            "quote": "原选区含 @引用人A",
+            "reply_list": {"replies": [
+                {"reply_id": "R1", "user_id": "ou_a", "content": {"elements": [
+                    {"type": "person", "person": {"user_id": "ou_syn_1"}},
+                    {"type": "text_run", "text_run": {"text": " 首条正文"}},
+                ]}},
+                {"reply_id": "R2", "user_id": "ou_b", "content": {"elements": [
+                    {"type": "text_run", "text_run": {"text": "追评参考 "}},
+                    {"type": "docs_link", "docs_link": {"url": "https://demo.feishu.cn/docx/doxcnREF"}},
+                ]}},
+            ]},
+        }]
+        local_plan = build_migrated_comment_plan(src, target_block_id="blk_new", user_names={"ou_syn_1": "测试人1"})
+        self.assertFalse(local_plan[0]["full_comment"])
+        self.assertEqual(local_plan[0]["folded_replies_count"], 0)
+        self.assertEqual(len(local_plan[0]["followup_replies"]), 1)
+        self.assertIn("原文引用：「原选区含 @/引用人A」", local_plan[0]["root_elements"][0]["text"])
+        self.assertIn("@/测试人1 首条正文", local_plan[0]["root_elements"][0]["text"])
+
+        whole_plan = build_migrated_comment_plan(src, full_comment=True, user_names={"ou_syn_1": "测试人1"})
+        self.assertTrue(whole_plan[0]["full_comment"])
+        self.assertEqual(whole_plan[0]["folded_replies_count"], 1)
+        self.assertEqual(whole_plan[0]["followup_replies"], [])
+        self.assertEqual(whole_plan[0]["root_elements"][1], {"type": "link", "link": "https://demo.feishu.cn/docx/doxcnREF"})
+
+    def test_same_block_live_original_comment_is_refused_preserving_original_first(self):
+        src = [{
+            "comment_id": "C_LIVE",
+            "is_whole": False,
+            "relation": {"content_deleted": False, "relation": json.dumps({"doc": {"positionInfo": {"blockID": "blk_1"}}})},
+            "reply_list": {"replies": [{"reply_id": "R1", "content": {"elements": [{"type": "text_run", "text_run": {"text": "hi"}}]}}]},
+        }]
+        with self.assertRaisesRegex(DocStructureError, "优先保留原评论"):
+            migrate_comments(
+                lambda *a, **k: None,
+                target_url=URL,
+                bot="bot",
+                comments=src,
+                target_block_id="blk_1",
+                source_same_target=True,
+                apply=False,
+            )
+
+    def test_migrate_comments_apply_sends_zero_mentions_and_verifies_readback(self):
+        src = [{
+            "comment_id": "C_SRC",
+            "quote": "原句",
+            "reply_list": {"replies": [
+                {"reply_id": "R1", "user_id": "ou_a", "content": {"elements": [
+                    {"type": "person", "person": {"user_id": "ou_syn_9"}},
+                    {"type": "text_run", "text_run": {"text": " 看下 "}},
+                    {"type": "docs_link", "docs_link": {"url": "https://demo.feishu.cn/docx/doxcnDOC"}},
+                ]}},
+                {"reply_id": "R2", "user_id": "ou_b", "content": {"elements": [
+                    {"type": "text_run", "text_run": {"text": "补充 @测试人B"}},
+                ]}},
+            ]},
+        }]
+        sent_payloads = []
+
+        def fake_run(args, **kwargs):
+            if "+add-comment" in args:
+                content = json.loads(Path(args[args.index("--content") + 1][1:]).read_text(encoding="utf-8"))
+                sent_payloads.append(("add-comment", content))
+                return response({"comment_id": "C_NEW_1"})
+            if "+add-reply" in args:
+                content = json.loads(Path(args[args.index("--content") + 1][1:]).read_text(encoding="utf-8"))
+                sent_payloads.append(("add-reply", content))
+                return response({"reply_id": "R_NEW_2", "created": True})
+            if "+list-comments" in args:
+                return response({"items": [{
+                    "comment_id": "C_NEW_1",
+                    "has_more": False,
+                    "reply_list": {"replies": [
+                        {"reply_id": "R_NEW_1", "content": {"elements": [
+                            {"type": "text_run", "text_run": {"text": "[迁移评论｜原文引用：「原句」]\n@/测试人9 看下 "}},
+                            {"type": "docs_link", "docs_link": {"url": "https://demo.feishu.cn/docx/doxcnDOC"}},
+                        ]}},
+                        {"reply_id": "R_NEW_2", "content": {"elements": [
+                            {"type": "text_run", "text_run": {"text": "补充 @/测试人B"}},
+                        ]}},
+                    ]},
+                }], "has_more": False})
+            raise AssertionError(args)
+
+        res = migrate_comments(
+            fake_run,
+            target_url=URL,
+            bot="bot",
+            comments=src,
+            target_block_id="blk_target",
+            user_names={"ou_syn_9": "测试人9"},
+            apply=True,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["verification"]["leaked_mentions"], 0)
+        self.assertEqual(len(sent_payloads), 2)
+        for _, payload in sent_payloads:
+            self.assertFalse(any(e.get("type") in ("mention_user", "person") for e in payload))
+
+        # Counterexample: leaked person element in readback MUST fail verification!
+        bad_rows = [{"comment_id": "C_NEW_1", "reply_list": {"replies": [
+            {"reply_id": "R_BAD", "content": {"elements": [{"type": "person", "person": {"user_id": "ou_leak"}}]}}
+        ]}}]
+        with self.assertRaisesRegex(DocStructureError, "未降级 mention"):
+            verify_migrated_readback(bad_rows, ["C_NEW_1"])
+
+    def test_real_feishu_protobuf_null_union_fields_do_not_false_positive(self):
+        # Real Feishu drive +list-comments returns null sibling union keys on every element.
+        wire_reply = {
+            "elements": [
+                {"docs_link": None, "person": None, "text_run": {"text": "请 "}, "type": "text_run"},
+                {"docs_link": None, "person": {"user_id": "ou_syn_real"}, "text_run": None, "type": "person"},
+                {"docs_link": None, "person": None, "text_run": {"text": " 看 "}, "type": "text_run"},
+                {"docs_link": {"url": "https://example.feishu.cn/docx/doxcnSYN456"},
+                 "person": None, "text_run": None, "type": "docs_link"},
+            ]
+        }
+        elems, stats = downgrade_reply_elements(wire_reply, user_names={"ou_syn_real": "测试人甲"})
+        self.assertEqual(stats["structured_mentions_downgraded"], 1)
+        self.assertEqual(stats["links_preserved"], 1)
+        self.assertEqual(elems[0], {"type": "text", "text": "请 @/测试人甲 看 "})
+        self.assertEqual(elems[1], {"type": "link", "link": "https://example.feishu.cn/docx/doxcnSYN456"})
+
+        wire_readback = [{
+            "comment_id": "C_WIRE",
+            "reply_list": {"replies": [{
+                "reply_id": "R_WIRE",
+                "content": {"elements": [
+                    {"docs_link": None, "person": None, "text_run": {"text": "请 @/测试人甲 看 "}, "type": "text_run"},
+                    {"docs_link": {"url": "https://example.feishu.cn/docx/doxcnSYN456"},
+                     "person": None, "text_run": None, "type": "docs_link"},
+                ]},
+            }]},
+        }]
+        ver = verify_migrated_readback(wire_readback, ["C_WIRE"])
+        self.assertTrue(ver["migrated_readback_verified"])
+        self.assertEqual(ver["leaked_mentions"], 0)
 
 
 if __name__ == "__main__":

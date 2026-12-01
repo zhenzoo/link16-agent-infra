@@ -1,5 +1,9 @@
-"""Comment preservation for native Docx edits. No writes or identity selection here."""
+"""Comment preservation and mention-safe migration for native Docx edits."""
 import json
+import re
+import tempfile
+from pathlib import Path
+from urllib.parse import urlparse
 from xml.etree import ElementTree as ET
 
 from doc_structure import DocStructureError
@@ -54,6 +58,7 @@ def read_comments(run, url, bot):
             row["reply_list"] = {"replies": _pages(run, [
                 "drive", "+list-replies", "--url", url, "--comment-id", cid,
                 "--page-size", "100", "--as", "bot"], bot, ("items", "replies"))}
+            row["has_more"] = False
         if not isinstance(row.get("reply_list", {}).get("replies"), list):
             raise DocStructureError(f"评论{cid}缺完整回复")
     return rows
@@ -402,3 +407,486 @@ def text_patch(doc, change):
     return {"command": "str_replace", "format": "xml", "pattern": pattern,
             "content": "<span>" + replacement_xml + "</span>",
             "revision_id": doc["revision_id"], "expected_document": expected}
+
+
+# ---------------------------------------------------------------------------
+# Mention-safe comment migration (migrated copies ONLY; original comments stay
+# untouched and native in-place preservation remains the first priority).
+# ---------------------------------------------------------------------------
+
+MAX_COMMENT_TEXT_RUNES = 10000
+_URL_RE = re.compile(r"https?://[^\s<>\"'\]]+")
+_BARE_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-/\\])[@＠](?!\s|[/@＠\\])([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9._-]{0,63})"
+)
+_FEISHU_DOC_HOSTS = (".feishu.cn", ".larkoffice.com", ".larksuite.com", ".feishu.net")
+
+
+def _is_feishu_doc_url(url):
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return False
+    host = (urlparse(url).hostname or "").lower()
+    return any(host.endswith(suffix) or host == suffix.lstrip(".") for suffix in _FEISHU_DOC_HOSTS)
+
+
+def neutralize_mention_text(text, *, separator="/"):
+    """Neutralize bare @Name mentions inside plain text without mangling emails/URLs.
+
+    Examples (default separator='/'):
+      - '@Alice 请看'      -> '@/Alice 请看'
+      - '＠张三 确认'      -> '@/张三 确认'
+      - 'a@example.com'   -> 'a@example.com' (unchanged)
+      - 'https://x.com/@u'-> 'https://x.com/@u' (unchanged)
+      - '@/Alice' / '/@Alice' / '@ Alice' -> unchanged (already neutralized)
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+    if not separator or any(ch.isalnum() for ch in separator):
+        raise DocStructureError("mention 降级分隔符须为非字母数字字符（默认 '/'）")
+    urls = []
+
+    def _stash_url(match):
+        token = f"\x00URL{len(urls)}\x00"
+        urls.append(match.group(0))
+        return token
+
+    masked = _URL_RE.sub(_stash_url, text)
+    safe = _BARE_MENTION_RE.sub(lambda m: f"@{separator}{m.group(1)}", masked)
+    for idx, original in enumerate(urls):
+        safe = safe.replace(f"\x00URL{idx}\x00", original)
+    return safe
+
+
+def _count_bare_mentions(text):
+    if not isinstance(text, str) or not text:
+        return 0
+    masked = _URL_RE.sub(" ", text)
+    return len(_BARE_MENTION_RE.findall(masked))
+
+
+def _resolve_mention_label(uid, explicit_name, user_names):
+    uid_s = str(uid or "").strip()
+    if uid_s and isinstance(user_names, dict) and user_names.get(uid_s):
+        label = str(user_names[uid_s]).strip()
+    elif explicit_name and str(explicit_name).strip():
+        label = str(explicit_name).strip()
+    elif uid_s:
+        label = uid_s
+    else:
+        label = "原提及用户"
+    label = label.lstrip("@＠/\\ ").strip()
+    return label or "原提及用户"
+
+
+def migration_names(path):
+    """Accept the existing directory export or an explicit open_id-to-name map."""
+    if not path:
+        return {}
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if isinstance(data, dict) and all(isinstance(name, str) for name in data.values()):
+        return data
+    if not isinstance(data, list):
+        raise DocStructureError("通讯录须为 open_id 到姓名的映射或带 open_id/name 的名单")
+    names = {}
+    for person in data:
+        uid, name = person["open_id"], person["name"]
+        if not uid or not isinstance(name, str) or not name.strip() or names.setdefault(uid, name) != name:
+            raise DocStructureError("通讯录缺少实名或同一 open_id 有冲突")
+    return names
+
+
+def check_migration_source(row, *, owner=None):
+    """Check the entire thread before any document or comment write."""
+    bundle = row.get("reply_list") or {}
+    replies = bundle.get("replies")
+    if not replies or not isinstance(replies, list) or bundle.get("has_more") or row.get("has_more"):
+        raise DocStructureError("源评论回复不完整，保留原评论")
+    for record in [row, *replies]:
+        extras = record.get("extra") or {}
+        if (not isinstance(extras, dict) or any(v for k, v in extras.items() if k != "content_anchor_id")
+                or any(record.get(k) for k in ("image_list", "images", "attachments", "file_list"))):
+            raise DocStructureError("源评论含附图或无法完整保留的附件，保留原评论")
+    for reply in replies:
+        if owner is not None and reply.get("user_id") != owner:
+            raise DocStructureError("原回复含其他作者，此入口无法保留作者身份")
+        content = reply.get("content") or {}
+        if not isinstance(content, dict) or any(v for k, v in content.items() if k not in ("elements", "text")):
+            raise DocStructureError("源回复含无法完整保留的内容")
+        downgrade_reply_elements(content)
+
+
+def migrated_native_reply(elements):
+    """Encode already checked CLI elements for the native reply API."""
+    assert_no_mention_elements(elements)
+    return [{"type": "text_run", "text_run": {"text": item["text"]}} if item["type"] == "text"
+            else {"type": "docs_link", "docs_link": {"url": item["link"]}} for item in elements]
+
+
+def reanchor_payloads(row, owner, names):
+    check_migration_source(row, owner=owner)
+    ordered = sorted(row["reply_list"]["replies"], key=lambda r: (int(r["create_time"]), str(r["reply_id"])))
+    item = build_migrated_comment_plan(
+        [dict(row, reply_list={"replies": ordered})], target_block_id="local", user_names=names)[0]
+    return [item["root_elements"], *item["followup_replies"]]
+
+
+def verify_reanchored_copy(source, copied, owner, names):
+    expected = reanchor_payloads(source, owner, names)
+    check_migration_source(copied, owner=owner)
+    verify_migrated_readback([copied], [copied["comment_id"]])
+    actual = sorted(copied["reply_list"]["replies"], key=lambda r: (int(r["create_time"]), str(r["reply_id"])))
+    if [downgrade_reply_elements(r["content"])[0] for r in actual] != expected:
+        raise DocStructureError("副本的引用、正文、链接或回复与原单不一致，保留原评论")
+
+
+def _merge_text_elements(elements):
+    merged = []
+    for item in elements:
+        if item["type"] == "text":
+            txt = item.get("text", "")
+            if not txt:
+                continue
+            if merged and merged[-1]["type"] == "text":
+                merged[-1]["text"] += txt
+            else:
+                merged.append({"type": "text", "text": txt})
+        else:
+            merged.append(item)
+    return merged
+
+
+def assert_no_mention_elements(elements, *, separator="/"):
+    """Fail-closed gate: migrated comment payloads must never carry live mentions."""
+    if not isinstance(elements, list) or not elements:
+        raise DocStructureError("迁移评论内容为空，禁止发送")
+    total_runes = 0
+    for idx, el in enumerate(elements):
+        if not isinstance(el, dict):
+            raise DocStructureError(f"迁移评论元素#{idx + 1}不是对象")
+        etype = el.get("type")
+        if etype not in ("text", "link") or el.get("mention_user") is not None or el.get("person") is not None:
+            raise DocStructureError(f"迁移评论禁止包含 mention 元素（element #{idx + 1}, type={etype!r}）")
+        if etype == "text":
+            txt = el.get("text")
+            if not isinstance(txt, str) or not txt:
+                raise DocStructureError(f"迁移评论文本元素#{idx + 1}为空")
+            if _count_bare_mentions(txt) > 0:
+                raise DocStructureError(f"迁移评论文本元素#{idx + 1}仍含未降级 @提及：{txt[:80]}")
+            total_runes += len(txt)
+        elif etype == "link":
+            url = el.get("link")
+            if not isinstance(url, str) or not _is_feishu_doc_url(url):
+                raise DocStructureError(f"迁移评论 link 元素#{idx + 1}须为飞书云文档链接：{url!r}")
+    if total_runes > MAX_COMMENT_TEXT_RUNES:
+        raise DocStructureError(f"迁移评论文本总长 {total_runes} 超过飞书上限 {MAX_COMMENT_TEXT_RUNES}")
+    return True
+
+
+def downgrade_reply_elements(content, *, user_names=None, separator="/"):
+    """Convert a native Feishu comment reply into mention-free lark-cli reply_elements.
+
+    Returns ``(elements, stats)`` where ``elements`` contains ONLY ``text`` and
+    Feishu ``link`` items, with zero ``mention_user`` / ``person`` structures and
+    all bare ``@Name`` tokens neutralized to ``@/Name``.
+    """
+    if isinstance(content, list):
+        raw_elements = content
+    elif isinstance(content, dict):
+        if isinstance(content.get("elements"), list):
+            raw_elements = content["elements"]
+        elif isinstance(content.get("text"), str):
+            raw_elements = [{"type": "text", "text": content["text"]}]
+        else:
+            raise DocStructureError("评论回复缺少 elements 或 text 字段")
+    else:
+        raise DocStructureError("评论回复内容格式无效")
+
+    out = []
+    structured_mentions = 0
+    inline_mentions = 0
+    preserved_links = 0
+
+    for idx, el in enumerate(raw_elements):
+        if not isinstance(el, dict):
+            raise DocStructureError(f"评论元素#{idx + 1}不是对象")
+        etype = el.get("type")
+        if etype not in ("person", "mention_user", "text", "text_run", "docs_link", "link") or any(
+                el.get(k) for k in ("image", "image_list", "file", "attachment")):
+            raise DocStructureError(f"迁移评论遇到不支持的元素类型：{etype!r}")
+        if etype == "person" or el.get("person") is not None:
+            person = el.get("person") if isinstance(el.get("person"), dict) else {}
+            uid = person.get("user_id") or person.get("open_id") or el.get("user_id") or ""
+            explicit = person.get("name") or person.get("user_name") or el.get("name") or ""
+            label = _resolve_mention_label(uid, explicit, user_names)
+            out.append({"type": "text", "text": f"@{separator}{label}"})
+            structured_mentions += 1
+        elif etype == "mention_user" or el.get("mention_user") is not None:
+            uid = el.get("mention_user") or el.get("user_id") or ""
+            explicit = el.get("name") or el.get("user_name") or ""
+            if not explicit and el.get("text") and el.get("text") != uid:
+                explicit = el["text"]
+            label = _resolve_mention_label(uid, explicit, user_names)
+            out.append({"type": "text", "text": f"@{separator}{label}"})
+            structured_mentions += 1
+        elif etype in ("docs_link", "link"):
+            docs_link = el.get("docs_link") if isinstance(el.get("docs_link"), dict) else {}
+            url = (docs_link.get("url") or el.get("link") or el.get("url") or el.get("text") or "").strip()
+            if not url:
+                raise DocStructureError(f"评论链接元素#{idx + 1}缺少 URL")
+            if _is_feishu_doc_url(url):
+                out.append({"type": "link", "link": url})
+            else:
+                out.append({"type": "text", "text": url})
+            preserved_links += 1
+        elif etype in ("text_run", "text"):
+            text_run = el.get("text_run") if isinstance(el.get("text_run"), dict) else {}
+            raw_text = text_run.get("text") if "text" in text_run else el.get("text", "")
+            if not isinstance(raw_text, str):
+                raise DocStructureError(f"评论文本元素#{idx + 1}非字符串")
+            inline_mentions += _count_bare_mentions(raw_text)
+            safe_text = neutralize_mention_text(raw_text, separator=separator)
+            if safe_text:
+                out.append({"type": "text", "text": safe_text})
+        else:
+            raise DocStructureError(f"迁移评论遇到不支持的元素类型：{etype!r}")
+
+    merged = _merge_text_elements(out)
+    assert_no_mention_elements(merged, separator=separator)
+    stats = {
+        "structured_mentions_downgraded": structured_mentions,
+        "inline_mentions_downgraded": inline_mentions,
+        "links_preserved": preserved_links,
+    }
+    return merged, stats
+
+
+def build_migrated_comment_plan(
+    comments,
+    *,
+    target_block_id=None,
+    full_comment=False,
+    user_names=None,
+    include_quote=True,
+    separator="/",
+):
+    """Build mention-downgraded migration payloads for copied comments.
+
+    Original comments remain untouched; only the migrated copies downgrade mentions.
+    Whole-document comments in Feishu forbid ``+add-reply``, so multi-reply threads
+    targeted at ``full_comment=True`` are folded into the root element array while
+    preserving every text run and Feishu doc link.
+    """
+    if not isinstance(comments, list) or not comments:
+        raise DocStructureError("待迁移评论列表为空")
+    use_full = bool(full_comment or not target_block_id)
+    plan = []
+    for row in comments:
+        if not isinstance(row, dict):
+            raise DocStructureError("待迁移评论记录须为对象")
+        check_migration_source(row)
+        cid = str(row.get("comment_id") or "")
+        replies = (row.get("reply_list") or {}).get("replies")
+        if not isinstance(replies, list) or not replies:
+            raise DocStructureError(f"待迁移评论{cid or '?'}缺少 reply_list.replies")
+        raw_quote = str(row.get("quote") or "").strip()
+        safe_quote = neutralize_mention_text(raw_quote, separator=separator) if raw_quote else ""
+        quote_inline = _count_bare_mentions(raw_quote) if raw_quote else 0
+        if include_quote and safe_quote:
+            prefix = f"[迁移评论｜原文引用：「{safe_quote}」]\n"
+        else:
+            prefix = "[迁移评论]\n"
+
+        converted = []
+        totals = {
+            "structured_mentions_downgraded": 0,
+            "inline_mentions_downgraded": quote_inline,
+            "links_preserved": 0,
+            "quote_preserved": bool(include_quote and safe_quote),
+        }
+        for reply in replies:
+            if not isinstance(reply, dict) or "content" not in reply:
+                raise DocStructureError(f"待迁移评论{cid or '?'}存在缺少 content 的回复")
+            elems, st = downgrade_reply_elements(reply["content"], user_names=user_names, separator=separator)
+            converted.append(elems)
+            for k in ("structured_mentions_downgraded", "inline_mentions_downgraded", "links_preserved"):
+                totals[k] += st[k]
+
+        root_elements = _merge_text_elements([{"type": "text", "text": prefix}] + converted[0])
+        followup_replies = converted[1:]
+        folded = 0
+        if use_full and followup_replies:
+            combined = list(root_elements)
+            for ridx, r_elems in enumerate(followup_replies, 2):
+                combined.append({"type": "text", "text": f"\n[迁移回复 #{ridx}] "})
+                combined.extend(r_elems)
+            root_elements = _merge_text_elements(combined)
+            folded = len(followup_replies)
+            followup_replies = []
+
+        assert_no_mention_elements(root_elements, separator=separator)
+        for r_elems in followup_replies:
+            assert_no_mention_elements(r_elems, separator=separator)
+
+        plan.append({
+            "source_comment_id": cid,
+            "target_block_id": None if use_full else str(target_block_id),
+            "full_comment": use_full,
+            "quote": safe_quote,
+            "root_elements": root_elements,
+            "followup_replies": followup_replies,
+            "folded_replies_count": folded,
+            "stats": totals,
+        })
+    return plan
+
+
+def verify_migrated_readback(rows, created_ids, *, expected=None):
+    """Verify live readback of newly created migrated comments has zero mention elements."""
+    by_id = {str(r.get("comment_id")): r for r in rows if isinstance(r, dict)}
+    missing = [cid for cid in created_ids if str(cid) not in by_id]
+    if missing:
+        raise DocStructureError("迁移评论回读缺失新建评论 ID：" + ", ".join(missing))
+    leaked = []
+    checked_replies = 0
+    for cid in created_ids:
+        row = by_id[str(cid)]
+        replies = (row.get("reply_list") or {}).get("replies") or []
+        if not replies:
+            raise DocStructureError("迁移副本回读缺少回复")
+        for reply in replies:
+            checked_replies += 1
+            elements = (reply.get("content") or {}).get("elements") or []
+            for el in elements:
+                if not isinstance(el, dict):
+                    continue
+                if el.get("type") in ("person", "mention_user") or el.get("person") is not None or el.get("mention_user") is not None:
+                    leaked.append((str(cid), str(reply.get("reply_id") or ""), el))
+                elif el.get("type") in ("text_run", "text"):
+                    tr = el.get("text_run") if isinstance(el.get("text_run"), dict) else {}
+                    txt = tr.get("text") if "text" in tr else el.get("text", "")
+                    if isinstance(txt, str) and _count_bare_mentions(txt) > 0:
+                        leaked.append((str(cid), str(reply.get("reply_id") or ""), {"bare_mention": txt[:80]}))
+    if leaked:
+        raise DocStructureError(f"迁移评论回读检测到未降级 mention 元素：{len(leaked)} 处")
+    if expected is not None:
+        for cid, parts in expected.items():
+            copied = by_id[str(cid)]
+            check_migration_source(copied)
+            replies = copied["reply_list"]["replies"]
+            if all(r.get("create_time") is not None for r in replies):
+                replies = sorted(replies, key=lambda r: (int(r["create_time"]), str(r["reply_id"])))
+            if [downgrade_reply_elements(r["content"])[0] for r in replies] != parts:
+                raise DocStructureError("副本回读缺少原文、引用、链接或完整回复")
+    return {
+        "migrated_readback_verified": True,
+        "comments_verified": len(created_ids),
+        "replies_verified": checked_replies,
+        "leaked_mentions": 0,
+    }
+
+
+def _run_comment_write(run, args, bot):
+    result = run(args, profile=bot, timeout=180)
+    try:
+        payload = json.loads(result.stdout or result.stderr)
+    except ValueError as exc:
+        raise DocStructureError(f"评论写入返回非JSON：{(result.stderr or result.stdout)[:200]}") from exc
+    if result.returncode or payload.get("ok") is not True:
+        raise DocStructureError(f"评论写入失败：{payload.get('error', payload)}")
+    return payload.get("data") or {}
+
+
+def migrate_comments(
+    run,
+    *,
+    target_url,
+    bot,
+    comments,
+    target_block_id=None,
+    full_comment=False,
+    user_names=None,
+    include_quote=True,
+    separator="/",
+    apply=False,
+    identity="bot",
+    source_same_target=False,
+    allow_same_block=False,
+):
+    """Preview or execute mention-safe comment migration with post-write readback verification."""
+    if source_same_target and target_block_id and not allow_same_block:
+        for row in comments:
+            relation = row.get("relation") or {}
+            if not row.get("is_whole") and not relation.get("content_deleted"):
+                blocks = _relation_blocks(relation.get("relation", {}))
+                if target_block_id in blocks:
+                    raise DocStructureError(
+                        f"原评论{row.get('comment_id')}仍在目标块{target_block_id}存活；应优先保留原评论，禁止重复迁移"
+                    )
+
+    plan = build_migrated_comment_plan(
+        comments,
+        target_block_id=target_block_id,
+        full_comment=full_comment,
+        user_names=user_names,
+        include_quote=include_quote,
+        separator=separator,
+    )
+    if not apply:
+        return {
+            "ok": True,
+            "mode": "DRY_RUN",
+            "target_url": target_url,
+            "identity": identity,
+            "planned_count": len(plan),
+            "plan": plan,
+        }
+
+    created = []
+    with tempfile.TemporaryDirectory(prefix="link16-comment-migrate-") as tmpdir:
+        tmp = Path(tmpdir)
+        for idx, item in enumerate(plan):
+            assert_no_mention_elements(item["root_elements"], separator=separator)
+            root_file = tmp / f"comment-{idx}-root.json"
+            root_file.write_text(json.dumps(item["root_elements"], ensure_ascii=False), encoding="utf-8")
+            cmd = ["drive", "+add-comment", "--doc", target_url, "--content", "@" + str(root_file), "--as", identity]
+            if item["full_comment"]:
+                cmd.append("--full-comment")
+            else:
+                cmd.extend(["--block-id", item["target_block_id"]])
+            data = _run_comment_write(run, cmd, bot)
+            new_cid = str(data.get("comment_id") or "")
+            if not new_cid:
+                raise DocStructureError(f"迁移第{idx + 1}条评论未返回 comment_id")
+            created_replies = []
+            for ridx, r_elems in enumerate(item["followup_replies"], 2):
+                assert_no_mention_elements(r_elems, separator=separator)
+                reply_file = tmp / f"comment-{idx}-reply-{ridx}.json"
+                reply_file.write_text(json.dumps(r_elems, ensure_ascii=False), encoding="utf-8")
+                rcmd = [
+                    "drive", "+add-reply", "--url", target_url, "--comment-id", new_cid,
+                    "--content", "@" + str(reply_file), "--as", identity,
+                ]
+                rdata = _run_comment_write(run, rcmd, bot)
+                created_replies.append(rdata)
+            created.append({
+                "source_comment_id": item["source_comment_id"],
+                "new_comment_id": new_cid,
+                "target_block_id": item["target_block_id"],
+                "full_comment": item["full_comment"],
+                "followup_created": len(created_replies),
+                "folded_replies_count": item["folded_replies_count"],
+                "stats": item["stats"],
+            })
+
+    readback_rows = read_comments(run, target_url, bot)
+    expected = {c["new_comment_id"]: [item["root_elements"], *item["followup_replies"]]
+                for c, item in zip(created, plan, strict=True)}
+    verified = verify_migrated_readback(readback_rows, list(expected), expected=expected)
+    return {
+        "ok": True,
+        "mode": "APPLY",
+        "target_url": target_url,
+        "identity": identity,
+        "created": created,
+        "verification": verified,
+    }

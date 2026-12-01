@@ -83,6 +83,59 @@ class UserReadLaneTests(unittest.TestCase):
                 docio_cli.user_read_profile("tb26-a")
 
 
+class RegisteredPersonalUserTests(unittest.TestCase):
+    """An explicit personal OAuth profile need not own a local bridge process."""
+
+    def setUp(self):
+        self.old_explicit = docio_cli._EXPLICIT_USER_PROFILE
+        docio_cli._EXPLICIT_USER_PROFILE = "personal"
+        docio_cli._VERIFIED_REMOTE_USER_PROFILES.clear()
+        self.live = {"appId": "cli_personal", "identities": {
+            "bot": {"verified": True, "openId": "ou_registered"},
+            "user": {"verified": True, "available": True}}}
+
+    def tearDown(self):
+        docio_cli._EXPLICIT_USER_PROFILE = self.old_explicit
+        docio_cli._VERIFIED_REMOTE_USER_PROFILES.clear()
+
+    def check(self, registered=None):
+        with patch.object(docio_cli, "roster", return_value=ROSTER), \
+             patch.object(docio_cli, "app_id_of", return_value=None), \
+             patch.object(docio_cli, "profile_names", return_value={"personal": {"appId": "cli_personal"}}), \
+             patch("registry.find", return_value=registered or {"verified": True, "open_id": "ou_registered"}), \
+             patch.object(docio_cli, "lark_cli", return_value=["node", "run.js"]), \
+             patch.object(docio_cli.subprocess, "run", return_value=docio_cli.subprocess.CompletedProcess(
+                 [], 0, json.dumps(self.live), "")):
+            return docio_cli.require_profile_identity("personal")
+
+    def test_explicit_live_registered_personal_user_passes(self):
+        self.assertEqual(self.check()["appId"], "cli_personal")
+
+    def test_auto_or_unrequested_profile_does_not_expand_candidates(self):
+        docio_cli._EXPLICIT_USER_PROFILE = None
+        with self.assertRaises(SystemExit):
+            self.check()
+
+    def test_registry_bot_identity_mismatch_is_rejected(self):
+        self.live["identities"]["bot"]["openId"] = "ou_someone_else"
+        with self.assertRaises(SystemExit):
+            self.check()
+
+    def test_app_id_mismatch_is_rejected(self):
+        self.live["appId"] = "cli_other"
+        with self.assertRaises(SystemExit):
+            self.check()
+
+    def test_missing_personal_user_authorization_is_rejected(self):
+        self.live["identities"]["user"] = {"status": "missing"}
+        with self.assertRaises(SystemExit):
+            self.check()
+
+    def test_unverified_registry_entry_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            self.check({"verified": False, "open_id": "ou_registered"})
+
+
 class WindowsShimSafetyTests(unittest.TestCase):
     """A Feishu URL carries `&`; cmd.exe would split on it and run the tail."""
 

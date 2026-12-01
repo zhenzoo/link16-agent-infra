@@ -165,6 +165,8 @@ def _tenant_token_with_retry(app_id, secret, attempts=3):
 # call of that read then runs as the user on this profile, so the resource
 # adapters stay identity-agnostic and nothing else ever falls back silently.
 _READ_AS_USER = None
+_EXPLICIT_USER_PROFILE = None
+_VERIFIED_REMOTE_USER_PROFILES = set()
 
 
 def run_lark(args, *, profile=None, stdin=None, timeout=180, cwd=None):
@@ -204,9 +206,52 @@ def require_profile_identity(bot):
     """Persistent profiles are only used explicitly, and must match the roster."""
     entry = profile_names().get(bot)
     expected = app_id_of(bot)
+    if (not expected and entry and bot == _EXPLICIT_USER_PROFILE
+            and bot not in {name for name, *_ in roster()}):
+        _verify_registered_user_profile(bot, entry)
+        return entry
     if not expected or not entry or entry.get("appId") != expected:
         raise SystemExit(f"{bot} 的CLI profile缺失或应用身份不一致；拒绝使用该配置")
     return entry
+
+
+def _verify_registered_user_profile(profile, entry):
+    """Validate an explicitly selected user OAuth app without starting its bot.
+
+    The bridge roster is a process ownership list, not a list of all apps for
+    which this person may grant OAuth. Cross-machine user apps must still match
+    the global registry's live bot identity. Never add them to the local roster.
+    """
+    from registry import find
+    registered = find(profile)
+    if not registered or not registered.get("verified") or not registered.get("open_id"):
+        raise SystemExit(f"{profile} 不在已核全局名册；拒绝使用个人授权")
+    key = (profile, entry.get("appId"), registered["open_id"])
+    if key in _VERIFIED_REMOTE_USER_PROFILES:
+        return
+    argv = lark_cli()
+    tail = ["--profile", profile, "auth", "status", "--json", "--verify"]
+    _guard_shim_args(argv, tail)
+    result = subprocess.run(
+        argv + tail, capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        env=credential_environment(),
+    )
+    try:
+        status = json.loads(result.stdout)
+        identities = status.get("identities") or {}
+        app = identities.get("bot") or {}
+        user = identities.get("user") or {}
+        valid = (result.returncode == 0 and status.get("appId") == entry.get("appId")
+                 and app.get("verified") is True
+                 and app.get("openId") == registered["open_id"]
+                 and user.get("verified") is True and user.get("available") is True)
+    except (ValueError, TypeError, AttributeError):
+        valid = False
+    if not valid:
+        raise SystemExit(f"{profile} 的应用身份或本人OAuth实查未通过；拒绝使用该配置")
+    _VERIFIED_REMOTE_USER_PROFILES.add(key)
 
 
 def cmd_profiles(args):
@@ -301,6 +346,8 @@ def user_identity(profile):
 
 def user_read_profile(requested):
     """Pick the registered profile that holds a live user login for `read --as-user`."""
+    global _EXPLICIT_USER_PROFILE
+    _EXPLICIT_USER_PROFILE = None if requested == "auto" else requested
     if requested == "auto":
         try:
             logged = {row.get("appId") for row in json.loads(run_lark(["auth", "list"]).stdout)}
@@ -1211,6 +1258,63 @@ def cmd_edit_text(args):
         _READ_AS_USER = None
 
 
+def cmd_migrate_comments(args):
+    """评论迁移副本入口：原评论保留优先；仅迁移副本降级 mention，禁止触发真实 @ 通知。"""
+    global _READ_AS_USER
+    from docio_comments import migrate_comments, migration_names, read_comments
+    _write_identity(args)
+    try:
+        bot = resolve_bot(args.bot)
+        identity = "user" if _READ_AS_USER else "bot"
+        info = inspect_url(args.to_url, bot)
+        if not info.get("ok") or info.get("type") not in ("doc", "docx"):
+            print(f"迁移中止：目标须为可访问的 Docx/Wiki（{info.get('verdict')}）")
+            return 2
+        if args.from_json:
+            raw = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
+            comments = raw["items"] if isinstance(raw, dict) and isinstance(raw.get("items"), list) else raw
+            source_same_target = False
+        elif args.from_url:
+            src_info = inspect_url(args.from_url, bot)
+            if not src_info.get("ok") or src_info.get("type") not in ("doc", "docx"):
+                print(f"迁移中止：源文档不可访问（{src_info.get('verdict')}）")
+                return 2
+            comments = read_comments(run_lark, args.from_url, bot)
+            source_same_target = src_info.get("token") == info.get("token")
+        else:
+            print("迁移中止：须提供 --from-url 或 --from-json")
+            return 2
+
+        if args.comment_id:
+            wanted = {c.strip() for raw_id in args.comment_id for c in raw_id.split(",") if c.strip()}
+            comments = [r for r in comments if str(r.get("comment_id")) in wanted]
+        user_names = migration_names(args.user_names or os.environ.get("LINK16_COMMENT_USER_NAMES"))
+        result = migrate_comments(
+            run_lark,
+            target_url=args.to_url,
+            bot=bot,
+            comments=comments,
+            target_block_id=args.block_id,
+            full_comment=bool(args.full_comment),
+            user_names=user_names,
+            include_quote=not args.no_quote,
+            separator=args.separator,
+            apply=bool(args.apply),
+            identity=identity,
+            source_same_target=source_same_target,
+            allow_same_block=bool(args.allow_same_block),
+        )
+        if args.receipt:
+            Path(args.receipt).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    except (DocStructureError, ValueError, KeyError, TypeError, OSError) as exc:
+        print(f"评论迁移停止：{exc}")
+        return 2
+    finally:
+        _READ_AS_USER = None
+
+
 def cmd_write(args):
     """写回：默认 dry-run；--apply 之后【独立回读逐格核验】，不核验不算写成功。"""
     _write_identity(args)
@@ -1604,6 +1708,24 @@ def main(argv=None):
     p_edit.add_argument("--resume", action="store_true", help="核对已有批次后续跑，不重发不确定写入")
     p_edit.add_argument("--as-user", nargs="?", const="auto", metavar="PROFILE")
     p_edit.set_defaults(func=cmd_edit_text)
+
+    p_mig = sub.add_parser("migrate-comments",
+                           help="迁移评论副本（原评论优先保留；迁移副本强制降级 mention，禁止触发真实 @ 通知）")
+    src_group = p_mig.add_mutually_exclusive_group(required=True)
+    src_group.add_argument("--from-url", help="源文档 URL（读取真实评论列表）")
+    src_group.add_argument("--from-json", help="本地原生评论列表 JSON 文件（items 数组）")
+    p_mig.add_argument("--to-url", required=True, help="目标文档 URL")
+    p_mig.add_argument("--comment-id", action="append", default=[], help="仅迁移指定 comment_id（可重复或逗号分隔）")
+    p_mig.add_argument("--block-id", help="目标局部评论 block_id；缺省走全文评论")
+    p_mig.add_argument("--full-comment", action="store_true", help="显式写入全文评论（多条回复自动折叠保留）")
+    p_mig.add_argument("--user-names", help="可选 JSON 映射文件：{open_id: 显示名}，仅用于降级文本显示，不触发通知")
+    p_mig.add_argument("--separator", default="/", help="mention 降级分隔符（默认 '/' -> '@/人名'）")
+    p_mig.add_argument("--no-quote", action="store_true", help="不在迁移首条附加原文引用前缀")
+    p_mig.add_argument("--allow-same-block", action="store_true", help="仅测试/显式覆盖：允许目标块与存活原评论同块")
+    p_mig.add_argument("--apply", action="store_true", help="真正写入迁移副本并回读核验（缺省 dry-run 零写入）")
+    p_mig.add_argument("--receipt", help="保存迁移预演/执行回执 JSON 路径")
+    p_mig.add_argument("--as-user", nargs="?", const="auto", metavar="PROFILE")
+    p_mig.set_defaults(func=cmd_migrate_comments)
 
     p_share = sub.add_parser("share", help="把协作群挂为该资源的协作者（默认 dry-run）")
     p_share.add_argument("url")
