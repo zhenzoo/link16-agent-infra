@@ -22,6 +22,13 @@ last_reviewed: 2026-12-01
 > 版本历史 · 每条「why + what」。语义化：大=架构重构 / 中=新能力或显著重构 / 小=修复。
 > **git tag 与本表一一对应**（2026-07-02 补建·此前只有 CHANGELOG 无 tag）——回退点看 `git tag`。
 
+## v0.49.0 — 2026-12-01 · 表格与 PRD 评审改动样式 SOP-153、四平台技能与轻量 Formal Verification Lint
+
+- **表格/PRD 评审改动标注规范与共享技能（SOP-153 / `link16-table-review`）**：新增 `docs/SOP-153-table-review-diff.md` 与四平台受管技能 `.agents/skills/link16-table-review/`（`SKILL.md` + 跨仓便携入口 `check.py`），明确 HTML 同单元格上旧下新暖黄高亮（`.cell-diff` / `.diff-inline-box`）、绿增（`tr.diff-row-add`）、红删加删除线（`tr.diff-row-del`）、顶部有效锚点索引（`.review-banner`）、对话分模块逐条点对点对照（定位＋旧→新＋可追溯依据＋待拍板单列）以及多轮拍板后清理闭环；适用于所有慎重 PRD／表格文档及主人点名「用这种样式」的任意文档。
+- **轻量化 Formal Verification Lint（`feishu/table_review_lint.py`）与联动集成**：提供 `html [--require]` 与 `chat [--with-text-lint]` 双子命令（自报 `covers` / `caught` / `judge`，采用 RGB 色差判定防止纯白误放行）；自动接入 `file_verification.py`（`link16-file-check` 检测到评审标注 HTML 时自动联动校验），纳入 `profile_bootstrap.py` 四平台自动分发与 `zero_seat_guard.py` 0 号位协调脚本白名单。
+- **桥控穿透与同租户回信修复（`02ebfd8`）**：合并远端 0 号位群控穿透 PTY 阻塞队列及同租户 A2A 回信复用入站发件地址修复。
+- **验证与分发**：`test_table_review_lint` / `test_file_verification` / `test_profile_bootstrap` / `test_zero_seat_guard` / `test_agy_runtime` 共 63 passed、16 subtests passed（含真实 `PRD-124` 正例及缺原文/缺黄标/死锚点/静默裸改/缺依据等全量反例）；5 份新增与修订 Markdown 均通过 `link16-file-check`（0 issues）；TB26 本机已执行 `profile_bootstrap.py --apply` 与 `--doctor` 全四平台（Claude / Codex / Kimi / AGY）绿灯对齐。
+
 ## v0.48.0 — 2026-12-01 · 零手动无头自动授权、四平台 0 号位门禁与 A2A/DocIO/AGY 全链路加固
 
 - **无头浏览器自动授权与全舰队 Level 3 权限推齐**：新增独立持久化无头浏览器入口 `feishu/feishu_oauth_auto.py`（`setup` / `check` / `approve-url` / `sync-scopes`）、`SOP-155` 与 `.agents/skills/link16-browser-auth`，配合 `feishu/send_as_user_web.py`（默认通用 `https://www.feishu.cn/next/messenger/` 兼容个人与企业租户）与 `SOP-152`，替代易弹窗冲突的 `chrome-direct`；`windows_bootstrap.py`、`SOP-100`、`SOP-120` 与 `link16-init` 纳入 `lark-cli` / `browser-act` / `jina` 装机插件勾选与 `link16-feishu-auto` 一次初始化。
