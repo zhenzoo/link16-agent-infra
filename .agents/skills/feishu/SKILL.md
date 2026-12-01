@@ -95,7 +95,7 @@ description: Link16 飞书/Lark 统一入口。覆盖全套能力：① 读取�
 | 看门狗状态 | `python feishu/bridge_watchdog.py status` |
 | 查看或设置 cron | `python feishu/bridge_cron.py board`；详情读 `docs/ARCH-150-agent-cron.md` |
 | Proactive 权限预检与极简验收工作台刷新 | 先 `python feishu/proactive_scanner.py --bot <我> --preflight-only` 逐项验齐 5 项能力（读聊/读Wiki与妙记/写表与文档/贴表情/网页本人外发）；全绿后按 `docs/SOP-150-proactive-agent-loop.md` 与 `feishu/tasks/proactive-loop.yaml` 生成只含高信号待发草稿、共享表 1:1 原貌预览与审批直达的本地工作台 HTML |
-| 以本人身份在飞书网页发文字 | `python feishu/send_as_user_web.py --bot <我> --target-name "<人名或群名>" --target-type dm\|group --chat-id <oc_xxx> --text "…"` 默认预检。本人确认具体收件人与文案后，加 `--send` 发送并回读。 |
+| 以本人身份在飞书网页发文字或文件附件 | `python feishu/send_as_user_web.py --bot <我> --target-name "<人名或群名>" --target-type dm\|group --chat-id <oc_xxx> [--text "…"] [--file <路径> ...]` 默认预检（可加 `--probe-chat` 实机核验网页与收件人而不发送；支持多 `--file` 纯发文件）。本人确认具体收件人、正文或文件后，加 `--send` 发送并回读验真。 |
 | 在飞书网页转发已签原卡 | 业务原作者按下方「网页转发原卡」办理，并从实际收件人的私聊验收。 |
 | 以主人身份贴表情回应消息 | `lark-cli --profile <我> im reactions create --message-id <om_xxx> --emoji-type OK --as user`（免审 UAT `im:message.reactions:write_only`） |
 | 飞书审批（查历史报销/采购单、填单发起、待办处理） | 走官方 `lark-approval`（`lark-cli --profile <我> approval ... --as user`）：细粒度 5 项权限（`approval:approval:read` / `instance:read` / `instance:write` / `task:read` / `task:write`）均属 **Level 3 免审**；提交审批或同意/拒绝前须经主人确认 |
