@@ -31,7 +31,15 @@ FEISHU_SKILL_SOURCE = PROJECT_ROOT / ".agents" / "skills" / "feishu"
 WORKLINE_SKILL_SOURCE = PROJECT_ROOT / ".agents" / "skills" / "feishu-workline"
 PLATFORMS_SKILL_SOURCE = PROJECT_ROOT / ".agents" / "skills" / "link16-platforms"
 PROACTIVE_SKILL_SOURCE = PROJECT_ROOT / ".agents" / "skills" / "link16-proactive"
-MANAGED_SKILL_SOURCES = (FEISHU_SKILL_SOURCE, WORKLINE_SKILL_SOURCE, PLATFORMS_SKILL_SOURCE, PROACTIVE_SKILL_SOURCE)
+BROWSER_AUTH_SKILL_SOURCE = PROJECT_ROOT / ".agents" / "skills" / "link16-browser-auth"
+MANAGED_SKILL_SOURCES = (
+    FEISHU_SKILL_SOURCE,
+    WORKLINE_SKILL_SOURCE,
+    PLATFORMS_SKILL_SOURCE,
+    PROACTIVE_SKILL_SOURCE,
+    BROWSER_AUTH_SKILL_SOURCE,
+    PROJECT_ROOT / ".agents" / "skills" / "link16-file-check",
+)
 SKILL_MANIFEST = ".link16-skill-install.json"
 SKILL_MANAGED_BY = "link16-agent-infra"
 LEGACY_CODEX_ADAPTER = "claude-compat-feishu"
@@ -868,7 +876,7 @@ def main(argv=None) -> int:
         print(json.dumps({"applied": args.apply, "rows": rows}, ensure_ascii=False, indent=2))
     else:
         action = "已应用" if args.apply else ("体检" if args.doctor else "只预览")
-        print(f"{action}：Link16 profiles / Shell 函数 / feishu + feishu-workline + link16-platforms + link16-proactive skills")
+        print(f"{action}：Link16 profiles / Shell 函数 / " + " + ".join(p.name for p in MANAGED_SKILL_SOURCES) + " skills")
         status_text = {
             "ok": "✅ 已对齐",
             "missing": "⏳ 缺失",

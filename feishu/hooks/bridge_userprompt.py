@@ -353,7 +353,8 @@ def _work_context(bot, sd, active=None):
         f"For replace append --project \"<项目>\" --task \"<具体对象+动作+交付结果>\" "
         f"--progress \"<Stage 链>\"; for progress append --progress; keep needs no semantic flags.\n"
         f"The first side effect of this turn must be that command; continue the user's request only after it succeeds.\n\n"
-        f"{skill}"
+        f"{skill}\n\n文件交付：修改文字或编号后，运行 link16-file-check 检查改过的文件及所属仓库的正式检查。"
+        "有对应在线原章时，另核同版回读，分别报告本地和线上结论。"
     )
 
 
