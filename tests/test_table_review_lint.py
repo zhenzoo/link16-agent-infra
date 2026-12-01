@@ -192,6 +192,19 @@ def test_chat_counterexamples_catch_missing_diff_basis_or_numbering():
     assert r3["ok"] is False
     assert any("CHAT.DEL_MISSING_OLD" in x for x in r3["issues"])
 
+    inline_stacked = (
+        "1. **【修改｜5.1.2 SD 卡落盘】**\n"
+        "   - 旧：仅写单文件存储。\n"
+        "   - 新：5 类文件存 `DCIM/100OBSBOT/`：① 主摄原片 `VID_0001.MP4`；② 主摄代理 `VID_0001.LRV`；③ 导播流 `DIR_0001.MP4`。\n"
+        "   - 依据：12/01 建武 r540。\n"
+    )
+    r4 = trl.check_chat(inline_stacked, with_text_lint=False)
+    assert r4["ok"] is False
+    assert sum(1 for x in r4["issues"] if "LIST.INLINE" in x) == 1
+    r4_full = trl.check_chat(inline_stacked, with_text_lint=True)
+    assert r4_full["ok"] is False
+    assert sum(1 for x in r4_full["issues"] if "LIST.INLINE" in x) == 1
+
 
 def test_file_verification_auto_triggers_table_review_lint_on_review_html(tmp_path):
     bad_html = tmp_path / "review.html"
@@ -236,7 +249,10 @@ def test_real_prd124_benchmark_when_available():
     prd124 = Path(r"C:\410_VibeCoding\OBSBOT\OBSBOT-baseball\docs\PRD-124-tc101s-camera-body.html")
     if not prd124.is_file():
         pytest.skip("local PRD-124 benchmark not present on this machine")
-    res = trl.check_html(prd124.read_text(encoding="utf-8-sig"), require=True, source_label=str(prd124))
+    raw = prd124.read_text(encoding="utf-8-sig")
+    if not trl.has_review_diff_markers(raw):
+        pytest.skip("local PRD-124 has been finalized cleanly without review-diff markers per SOP-153 §4")
+    res = trl.check_html(raw, require=True, source_label=str(prd124))
     assert res["ok"] is True, res["issues"]
     assert res["stats"]["banners"] >= 1
     assert res["stats"]["cell_diffs"] >= 1

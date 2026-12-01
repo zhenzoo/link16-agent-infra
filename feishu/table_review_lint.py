@@ -441,6 +441,14 @@ def check_chat(
                 issues.append(f"TEXT_LINT.{prob}")
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"TEXT_LINT.SKIPPED 无法调用 user_text：{exc}")
+    else:
+        try:
+            from text_lint import inline_list_issues
+
+            for prob in inline_list_issues(text, "markdown"):
+                issues.append(f"TEXT_LINT.{prob}")
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"TEXT_LINT.SKIPPED 无法调用 text_lint：{exc}")
 
     return {
         "ok": len(issues) == 0,
@@ -451,9 +459,13 @@ def check_chat(
         "warnings": warnings,
         "covers": (
             "SOP-153 对话逐条对照单：有序编号、具体变动对象/定位、"
-            "修改项旧→新对照（或新增正文/删减原文）与每条可追溯依据"
+            "修改项旧→新对照（或新增正文/删减原文）、每条可追溯依据，"
+            "以及禁止在同段或同列表项内堆叠多个内联序号项（LIST.INLINE）"
         ),
-        "caught": "纯散文汇总无编号、修改项缺少旧→新只写笼统结论、删减项不留原文、缺少会议/文档/拍板依据",
+        "caught": (
+            "纯散文汇总无编号、修改项缺少旧→新只写笼统结论、删减项不留原文、"
+            "缺少会议/文档/拍板依据、同段或单个 bullet 内用 ①②③ 或 (1)(2) 连写堆成大段不换行"
+        ),
         "judge": (
             "轻量级机械对照检查：确保左看 HTML、右核文字能逐条核验；"
             "引用的会议时间戳或拍板结论是否准确仍需对照原件核实。"

@@ -26,6 +26,53 @@ RATIO_LABEL = re.compile(r"(?:售价\s*[:∶/比]\s*成本|售价成本比|售�
 APPROVAL_LABEL = re.compile(r"(?:[✅✔✓]\s*)?(?:本次|本单)?(?:报销|报销审批|报销单)(?:业务)?(?:已|已经)完成[。.!！]?")
 PARSERS = {".md": "markdown", ".markdown": "markdown", ".txt": "text", ".html": "html", ".htm": "html"}
 
+_FULLWIDTH_ASCII = str.maketrans(
+    "（）０１２３４５６７８９ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ"
+    "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ：；．，",
+    "()0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ:;.,",
+)
+_BLOCK_CONTAINERS = frozenset({"p", "li", "ul", "ol", "table", "pre", "blockquote"})
+# Match ≥2 sequential inline numbered items packed into one paragraph or list item without line breaks.
+# Preserves circled digits ①-⑳ (not NFKC-folded) and excludes bare meta-mentions (e.g. "①②", "先试①，再试②", "第 1、2 行").
+_INLINE_LIST_PATTERNS = (
+    (
+        "①…②…",
+        re.compile(
+            r"(?:^|[\s:;,。、—\-/])①\s*(?=[^\s,。;:、)\]】….①-⑳])[^\n②]{2,}?"
+            r"[\s;,。、)）】]?\s*②\s*[^\s,。;:、)\]】….①-⑳]",
+        ),
+    ),
+    (
+        "(1)…(2)…",
+        re.compile(
+            r"(?:^|[\s:;,。、—\-])\(1\)\s*(?=[^\s,。;:、)\]】….])[^\n]{2,}?"
+            r"[\s;,。、]\s*\(2\)\s*[^\s,。;:、)\]】….]",
+        ),
+    ),
+    (
+        "1)…2)…",
+        re.compile(
+            r"(?:^|[\s:;,。、—\-])1\)\s*(?=[^\s,。;:、)\]】….])[^\n]{2,}?"
+            r"[\s;,。]\s*2\)\s*[^\s,。;:、)\]】….]",
+        ),
+    ),
+    (
+        "1.…2.…",
+        re.compile(
+            r"(?:^|[\s:;—\-])(?<![第表图行列节章号步骤版本])1(?:\.(?!\d)|、)\s*"
+            r"(?![0-9\s,。;:、)\]】….])[^\n]{2,}?"
+            r"[\s;,。]\s*2(?:\.(?!\d)|、)\s*(?![0-9\s,。;:、)\]】….])\S",
+        ),
+    ),
+    (
+        "(a)…(b)…",
+        re.compile(
+            r"(?:^|[\s:;,。、—\-])\(a\)\s*(?=[^\s,。;:、)\]】….])[^\n]{2,}?"
+            r"[\s;,。]\s*\(b\)\s*[^\s,。;:、)\]】….]",
+        ),
+    ),
+)
+
 
 def normalized(value):
     return unicodedata.normalize("NFKC", value).strip()
@@ -33,6 +80,97 @@ def normalized(value):
 
 def text_of(node):
     return normalized(node.get_text(" ", strip=True))
+
+
+def _direct_prose_segments(block):
+    """Extract direct own prose segments of a ``<p>`` or ``<li>`` split by ``<br>``.
+
+    Excludes nested lists/tables/code-blocks/quotes and replaces inline ``<code>``
+    spans with a neutral placeholder so code tokens never trigger false positives
+    while surrounding prose containing inline backticks is still checked.
+    """
+    segments = []
+    buf = []
+
+    def walk(node):
+        for child in node.children:
+            name = getattr(child, "name", None)
+            if name is None:
+                buf.append(str(child))
+            elif name == "br":
+                segments.append("".join(buf))
+                buf.clear()
+            elif name == "code":
+                buf.append(" ␣ ")
+            elif name in _BLOCK_CONTAINERS or name in {"script", "style", "template"}:
+                continue
+            else:
+                walk(child)
+
+    walk(block)
+    segments.append("".join(buf))
+    out = []
+    for seg in segments:
+        cleaned = re.sub(r"https?://\S+", " URL ", seg)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+_PREFIX_COUNTER_CHARS = frozenset("第表图行列节章号步骤版本vVrR#§")
+
+
+def _ol_item_number(block):
+    """Return the 1-based ordinal of an ``<li>`` inside an ``<ol>``, or ``None``."""
+    if block.name != "li":
+        return None
+    parent = block.parent
+    if not parent or parent.name != "ol":
+        return None
+    try:
+        start = int(parent.get("start") or 1)
+    except (TypeError, ValueError):
+        start = 1
+    siblings = parent.find_all("li", recursive=False)
+    for offset, sib in enumerate(siblings):
+        if sib is block:
+            return start + offset
+    return None
+
+
+def inline_numbered_list(block):
+    """Return the matched inline-numbering pattern label if ``block`` packs ≥2 numbered items inline."""
+    if block.name not in {"p", "li"}:
+        return None
+    segments = _direct_prose_segments(block)
+    for seg in segments:
+        normed = seg.translate(_FULLWIDTH_ASCII)
+        for label, pattern in _INLINE_LIST_PATTERNS:
+            if pattern.search(normed):
+                return label
+    # Catch ordered-list missing newline: "1. item one 2. item two" where CommonMark
+    # consumes leading "1. " into <ol><li> leaving "2. item two" inline inside item 1.
+    ol_num = _ol_item_number(block)
+    if ol_num is not None:
+        nxt = ol_num + 1
+        nxt_re = re.compile(
+            rf"(?:[\s;,。]\s*){nxt}(?:\.(?!\d)|[)）、])\s*(?![0-9\s,。;:、)\]】….])\S"
+        )
+        for seg in segments:
+            normed = seg.translate(_FULLWIDTH_ASCII)
+            for match in nxt_re.finditer(normed):
+                prefix = normed[:match.start()].rstrip()
+                if prefix and prefix[-1] in _PREFIX_COUNTER_CHARS:
+                    continue
+                if len(prefix) >= 2:
+                    return f"{ol_num}.…{nxt}.…"
+    return None
+
+
+def inline_list_issues(source, fmt="markdown"):
+    """Return only ``LIST.INLINE`` findings for a Markdown/HTML/text document."""
+    return [item for item in inspect(source, fmt) if item.startswith("LIST.INLINE ")]
 
 
 def dense_prose(block):
@@ -216,10 +354,16 @@ def inspect(source, fmt="markdown", *, review=None):
                 review.append(f"措辞建议 段落{index} · {note}")
         if APPROVAL_LABEL.fullmatch(value) and not block.find("code"):
             add("STATUS.AMBIGUOUS", f"文本块{index}", "写原单能证明的具体状态，如草稿已保存、已提交或已到账。")
+        if block.name in {"p", "li"}:
+            inline_kind = inline_numbered_list(block)
+            if inline_kind:
+                pos_label = f"段落{index}" if block.name == "p" else f"列表项{index}"
+                add(
+                    "LIST.INLINE",
+                    pos_label,
+                    f"同一段落或列表项内堆叠多个序号项（{inline_kind}）；请将每个序号项单独换行成二级列表或独立段落。",
+                )
         if block.name == "p":
-            if not block.find("code") and re.match(r"^[(]?1[).、]\s*\D", value) and re.search(
-                    r"[\s；;][(]?2[).、]\s*\D", value):
-                add("LIST.INLINE", f"段落{index}", "已编号的多个事项各占一个列表项。")
             previous = block.find_previous_sibling()
             if value and previous and previous.name == "p" and value == text_of(previous) and str(block) == str(previous):
                 add("PROSE.REPEAT", f"段落{index}", "相邻两段完全相同。")
