@@ -76,7 +76,7 @@ def test_zero_seat_blocks_self_research_code_edit_history_and_chained_smuggling(
         ("read_file", {"Path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/feishu_bridge.py"}),
         ("Read", {"file_path": "C:/410_VibeCoding/OBSBOT/OBSBOT-baseball/docs/PRD-124.html"}),
         ("edit_file", {"Path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/feishu_bridge.py"}),
-        ("Write", {"file_path": "C:/Users/remo/scratch/exploit.py"}),  # disallowed suffix .py
+        ("Write", {"file_path": "C:/Users/remo/scratch/exploit.py"}),
         ("apply_patch", {"input": "*** Begin Patch\n*** Update File: feishu/feishu_bridge.py\n@@\n*** End Patch"}),
         ("run_command", {"CommandLine": "git log -n 20"}),
         ("Bash", {"command": "python -c 'import pathlib; print(list(pathlib.Path().iterdir()))'"}),
@@ -192,3 +192,70 @@ def test_tb25_zero_seat_allows_content_workbench_and_blocks_self_execution():
         zero_seats=seats,
         mode="enforce",
     )["allow"] is False
+
+
+def test_zero_seat_allows_own_inbox_attachments_readonly_and_blocks_other_bots_or_traversal(tmp_path):
+    allowed_own_inbox = [
+        ("read_file", {"Path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/_state/inbox/tb26-baseball/20260826/img_v3_0213_abc.jpg"}),
+        ("read_file", {"Path": r"C:\410_VibeCoding\Post\link16-agent-infra\feishu\_state\inbox\tb26-baseball\20260826\photo.png"}),
+        ("Read", {"file_path": "feishu/_state/inbox/tb26-baseball/20260826/spec.pdf"}),
+        ("ReadFile", {"path": "./feishu/_state/inbox/tb26-baseball/20260826/note.txt"}),
+        ("ReadMediaFile", {"path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/_state/inbox/tb26-baseball/20260826/img.webp"}),
+        ("view_image", {"path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/_state/inbox/TB26-BASEBALL/20260826/shot.png"}),
+    ]
+    for tool, args in allowed_own_inbox:
+        res = zsg.evaluate_tool_call("tb26-baseball", tool, args, zero_seats=ZERO_SEATS, mode="enforce")
+        assert res["allow"] is True, f"expected allow for own inbox read {tool} {args} -> {res}"
+
+    blocked_cases = [
+        ("read_file", {"Path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/_state/inbox/tb26-baseball-4/20260826/img.jpg"}),
+        ("read_file", {"Path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/_state/inbox/tb26-baseball-zhen/20260826/img.jpg"}),
+        ("read_file", {"Path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/_state/inbox/tb26-link16/20260826/img.png"}),
+        ("view_image", {"path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/_state/inbox/tb26-link16/20260826/img.png"}),
+        ("ReadMediaFile", {"path": "feishu/_state/inbox/tb26-baseball-2/20260826/a.jpg"}),
+        ("read_file", {"Path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/_state/inbox/tb26-baseball/../tb26-link16/20260826/secret.jpg"}),
+        ("read_file", {"Path": r"C:\410_VibeCoding\Post\link16-agent-infra\feishu\_state\inbox\tb26-baseball\20260826\..\..\tb26-baseball-4\a.jpg"}),
+        ("read_file", {"Path": "feishu/_state/inbox/tb26-baseball/../../../feishu_bridge.py"}),
+        ("read_file", {"Path": "../feishu/_state/inbox/tb26-baseball/20260826/img.jpg"}),
+        ("read_file", {"Path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/_state/inbox/tb26-baseball"}),
+        ("write_file", {"Path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/_state/inbox/tb26-baseball/20260826/note.txt"}),
+        ("edit_file", {"Path": "feishu/_state/inbox/tb26-baseball/20260826/note.md"}),
+        ("Write", {"file_path": "feishu/_state/inbox/tb26-baseball/20260826/inject.json"}),
+        ("apply_patch", {"input": "*** Begin Patch\n*** Add File: feishu/_state/inbox/tb26-baseball/20260826/x.txt\n+hi\n*** End Patch"}),
+    ]
+    for tool, args in blocked_cases:
+        res = zsg.evaluate_tool_call("tb26-baseball", tool, args, zero_seats=ZERO_SEATS, mode="enforce")
+        assert res["allow"] is False, f"expected deny for {tool} {args} -> {res}"
+        assert res["action"] == "deny"
+
+    env = os.environ.copy()
+    env["FEISHU_BRIDGE_SESSION"] = "tb26-baseball"
+    env["FEISHU_BRIDGE_OUTBOX_DIR"] = str(tmp_path)
+    env["LINK16_ZERO_SEAT_GUARD"] = "enforce"
+    allow_proc = subprocess.run(
+        [sys.executable, str(HOOK_SCRIPT), "--runtime", "agy"],
+        input=json.dumps({
+            "toolCall": {
+                "name": "read_file",
+                "args": {"Path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/_state/inbox/tb26-baseball/20260826/img_v3_demo.jpg"},
+            }
+        }),
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+    )
+    assert allow_proc.returncode == 0
+    assert json.loads(allow_proc.stdout) == {"decision": "allow"}
+    assert not (tmp_path / "zero-seat-audit-tb26-baseball.jsonl").exists()
+
+    deny_proc = subprocess.run(
+        [sys.executable, str(HOOK_SCRIPT), "--runtime", "agy"],
+        input=json.dumps({
+            "toolCall": {
+                "name": "read_file",
+                "args": {"Path": "C:/410_VibeCoding/Post/link16-agent-infra/feishu/_state/inbox/tb26-baseball-4/20260826/img_v3_other.jpg"},
+            }
+        }),
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+    )
+    assert deny_proc.returncode == 0
+    assert json.loads(deny_proc.stdout)["decision"] == "deny"
+    assert (tmp_path / "zero-seat-audit-tb26-baseball.jsonl").is_file()

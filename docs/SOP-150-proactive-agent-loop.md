@@ -48,7 +48,7 @@ last_reviewed: 2026-12-01
 **会话控制。** 0 号位的跨机与本机会话控制名单统一登记在跨机同步名册 `~/.claude-personal/link16/agent-registry.json` 的 `session_controls` 中（不依赖 Windows `HKLM` 注册表）。每条绑定一个 0 号位应用（`bot` + `app_id`）、协作群（`chat_id`）及受管机器列表（`machines`，省略或 `*` 表示同群全部机器）。接收桥逐条向飞书服务端回查原消息，核对发件应用、群、目标、原文和发送时间，对受管机器全部执行者放行 `/account`（只读查账号与切号 `/account <本机已登记账号>`）、`/screen`、`/close`、`/new`、`/stop`、`/clear`、`/handoff [profile]`。角色随名册长期生效，新注册执行者自动继承接收规则；修改或撤销后重启对应机器飞书桥即生效。
 
 **0 号位防自做硬约束（2026-11-30 主人拍板，覆盖四平台）。** 凡登记在 `session_controls` 的 0 号位总控（当前为 `tb26-baseball`、`tx26-3d-model`），职责严格限定为分派、转发、催办、验收汇总与工作台串行发布；**严禁亲自调研、查仓库代码、查历史会话占用上下文、改业务文件或执行业务脚本**。该规则由 `feishu/zero_seat_guard.py` 与四平台统一 `PreToolUse` 钩子 `feishu/hooks/bridge_zero_seat_pretool.py`（Claude Code、Codex、Kimi Code、Antigravity CLI 共用）机械拦截并落盘审计（`feishu/_state/zero-seat-audit-<bot>.jsonl`）：
-- **允许的协调工具与路径**：`session_work.py`、`send_feishu_msg.py`、`send_feishu_file.py`、`bot_control.py`、`bridge_history.py`、`proactive_*.py`、`refresh-board.py`、`text_lint.py`、`open_local.py`、`agent_profile_cli.py platforms`，以及读写 `PLAN-890*`、`scratch/` 临时转交稿与自有 `feishu/_state/proactive/<bot>/` 状态（读取额外放行自有 `bridge-inbox-<bot>-*.txt` 与 Link16 规范入口）。
+- **允许的协调工具与路径**：`session_work.py`、`send_feishu_msg.py`、`send_feishu_file.py`、`bot_control.py`、`bridge_history.py`、`proactive_*.py`、`refresh-board.py`、`text_lint.py`、`open_local.py`、`agent_profile_cli.py platforms`，以及读写 `PLAN-890*`、`scratch/` 临时转交稿与自有 `feishu/_state/proactive/<bot>/` 状态（读取额外放行自有 `bridge-inbox-<bot>-*.txt`、自有收件箱附件目录 `feishu/_state/inbox/<bot>/` 与 Link16 规范入口）。
 - **拦截动作**：联网搜索、代码检索（`Grep`/`Glob`）、读取业务仓代码或他人历史、写业务代码/文档、执行非白名单脚本或串联命令（如 `&& git log`、`python -c`）。非 0 号位与非托管终端自动放行。
 
 **A2A 防漏收三层硬保护（2026-11-30，覆盖四平台）。** 为根治 0 号位派单静默消失或收不到执行者结论，由 `feishu/a2a_delivery_guard.py` 串联入站、巡检与出站三道机械闸门：
