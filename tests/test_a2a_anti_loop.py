@@ -186,6 +186,53 @@ class TestLiveIncidentAntiLoop(unittest.TestCase):
             )
             self.assertTrue(res_after_human["allow"])
 
+    def test_technical_status_receipts_not_blocked_as_courtesy_ack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            bot = "tx26-link16"
+            chat_id = "oc_60ea7301c01bb4427bd924a83b2cfb73"
+            peer_bot = "ou_20cfb0e7029c9ec11835acc9b0793e46"
+            route = {"kind": "p2a-ext", "dest": chat_id, "at": peer_bot, "bot": True}
+
+            first = a2a_anti_loop.check_outbound_bot_reply(
+                sd, bot, route, "首次同步回执：已拉取 main。", now=2000.0,
+            )
+            self.assertTrue(first["allow"])
+
+            allowed_receipts = [
+                "account ok",
+                "doctor ok",
+                "status ok · HEAD e693d84",
+                "bridge sync ok (182/182 passed)",
+                "收到，已完成拉取与重启，SHA a9a97861",
+            ]
+            for idx, msg in enumerate(allowed_receipts):
+                with self.subTest(allowed=msg):
+                    self.assertEqual(a2a_anti_loop.is_courtesy_ack(msg), (False, False))
+                    res = a2a_anti_loop.check_outbound_bot_reply(
+                        sd, bot, route, msg, now=2010.0 + idx, record_if_allowed=False,
+                    )
+                    self.assertTrue(res["allow"], msg=f"unexpected block for {msg!r}: {res}")
+
+            blocked_courtesy = [
+                "OK",
+                "ok.",
+                "ACK",
+                "Roger, standing by.",
+                "收到，保持只读待命。",
+                "好的，已验收结单，辛苦了！",
+                "已验收结单，无需回复，请勿再触发回环。",
+            ]
+            for idx, msg in enumerate(blocked_courtesy):
+                with self.subTest(blocked=msg):
+                    is_ack, _ = a2a_anti_loop.is_courtesy_ack(msg)
+                    self.assertTrue(is_ack, msg=f"expected courtesy ack for {msg!r}")
+                    res = a2a_anti_loop.check_outbound_bot_reply(
+                        sd, bot, route, msg, now=2050.0 + idx, record_if_allowed=False,
+                    )
+                    self.assertFalse(res["allow"], msg=f"expected block for {msg!r}")
+                    self.assertEqual(res["reason"], "courtesy_ack_loop_guard")
+
 
 class TestFourPlatformNoReplyAndAgyDeadlock(unittest.TestCase):
     def test_agy_stop_no_reply_suppresses_group_but_keeps_p2a(self):

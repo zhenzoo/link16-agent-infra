@@ -545,6 +545,7 @@ def _is_local_board(board_bot: str, force_remote: bool, force_local: bool) -> bo
 
 
 def inspect_board(*, board_bot: str | None = None, html_path: Path | None = None, author: str | None = None) -> dict:
+    pending_rows: dict[str, dict] = {}
     if html_path is not None:
         info = signoff.parse_online_board(html_path.read_bytes())
     elif board_bot:
@@ -557,10 +558,27 @@ def inspect_board(*, board_bot: str | None = None, html_path: Path | None = None
         info = signoff.parse_online_board(page_path.read_bytes())
         info["accepted_release"] = binding["accepted_release"]
         info["mobile_version"] = version
+        if paths["plan"].is_file():
+            plan = signoff.read(paths["plan"])
+            for spec in plan.get("outcomes") or []:
+                if not isinstance(spec, dict) or not spec.get("id"):
+                    continue
+                row_id = spec["id"]
+                if row_id in info["rows"]:
+                    continue
+                row_author = signoff._registered_plan_author(plan, row_id, spec.get("parent")) or ""
+                pending_rows[row_id] = {
+                    "spec": spec,
+                    "author": row_author,
+                    "published": False,
+                }
     else:
         raise ValueError("inspect 需要 --board-bot 或 --html")
     if author:
         info["rows"] = {k: v for k, v in info["rows"].items() if signoff.same_agent(v["author"], author)}
+        pending_rows = {k: v for k, v in pending_rows.items() if signoff.same_agent(v["author"], author)}
+    if pending_rows or board_bot:
+        info["pending_rows"] = pending_rows
     return info
 
 

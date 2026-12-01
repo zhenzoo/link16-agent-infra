@@ -336,3 +336,125 @@ def test_close_from_receipt_merges_existing_timeline_node_and_skips_second_round
     ))
     assert gate.Board(updated).released("302", ver) == ["grip"]
 
+
+def test_apply_remote_update_newly_registered_unpublished_row_and_inspect_pending(tmp_path, monkeypatch):
+    root, url, local, plan_file, plan, render_plan, package = _setup_board(tmp_path, monkeypatch)
+    app_map = {
+        "tx26-3d-model-2": "cli_aa77f466b3b8dcf0",
+        "tb26-baseball-7": "cli_aa4483b459789cf2",
+        "tb26-baseball": "cli_aa07d05cbc399cfd",
+    }
+    resolve_app = lambda bot, author: app_map[gate.normalize_agent(author)]
+
+    new_row_id = "nov30-dec-firmware-test-align"
+    new_item = dict(
+        id=new_row_id,
+        agent="tx26-3d-model-2",
+        name="TC101S 12月底最小验收表",
+        expected="待原作者 tx26-3d-model-2 回填 12 月底最小验收表",
+        dispatch_mid="om_dispatchnewrow01",
+    )
+    before_spec = dict(
+        id=new_row_id,
+        parent=new_row_id,
+        kind="file",
+        name="TC101S 12月底最小验收表",
+        expected="待原作者 tx26-3d-model-2 回填 12 月底最小验收表",
+        label="原飞书验收表",
+        href="https://example.org/sheet-placeholder",
+    )
+    after_spec = dict(
+        before_spec,
+        label="TC101S 12月底最小验收表（终版）",
+        href="https://example.org/tc101s-acceptance-final",
+    )
+    plan["items"].insert(0, new_item)
+    plan["outcomes"].insert(0, before_spec)
+    _save(plan_file, plan)
+
+    import proactive_followup
+    fake_state = tmp_path / "_state"
+    monkeypatch.setattr(proactive_followup.dispatch, "STATE", fake_state)
+    _save(fake_state / "proactive" / "tb26-baseball" / "followup.json", {
+        "tasks": {
+            new_row_id: {
+                "id": new_row_id,
+                "peer": "tx26-3d-model-2",
+                "request_mid": "om_dispatchnewrow01",
+                "closed": False,
+            }
+        }
+    })
+
+    def render_with_new_item(data):
+        tl_cfg = {"months": ["2026-11"], "tracks": ["TC101S · 外观 ID", "TC101S · 三脚架"], "nodes": []}
+        tl = _project_timeline(tl_cfg, {}, [], tmp_path, daily=True, closed_outcomes=data.get("closed_outcomes"))
+        return render("朱镇", datetime.fromisoformat("2026-12-01T18:30:00+08:00"),
+                      [dict(i, results=[]) for i in data["items"]], "", tl, url, data)
+
+    inspected = sync.inspect_board(board_bot="tb26-baseball")
+    assert new_row_id not in inspected["rows"]
+    assert new_row_id in inspected["pending_rows"]
+    assert inspected["pending_rows"][new_row_id]["author"] == "tx26-3d-model-2"
+    assert inspected["pending_rows"][new_row_id]["published"] is False
+
+    filtered = sync.inspect_board(board_bot="tb26-baseball", author="tx26-3D-model-2")
+    assert list(filtered["pending_rows"]) == [new_row_id]
+
+    wrong_env = sync.build_envelope(
+        "update", board_bot="tb26-baseball", board_url=url,
+        row=new_row_id, author="tb26-baseball-7",
+        payload={"before": before_spec, "after": after_spec},
+    )
+    wrong_text = sync.format_envelope_message(wrong_env)
+    with pytest.raises(ValueError, match="远端签收凭据作者与原行作者不符"):
+        sync.apply_remote_envelope(
+            "tb26-baseball", "om_wrongnewrow01", plan_file, render_with_new_item,
+            read_msg=lambda bot, mid: {
+                "message_id": mid, "deleted": False, "msg_type": "text", "content": wrong_text,
+                "sender": {"sender_type": "app", "id_type": "app_id", "id": app_map["tb26-baseball-7"]},
+            },
+            resolve_app_id=resolve_app, check_mention=False,
+        )
+
+    ghost_before = dict(before_spec, id="unregistered-ghost-row", parent="unregistered-ghost-row")
+    ghost_after = dict(after_spec, id="unregistered-ghost-row", parent="unregistered-ghost-row")
+    ghost_env = sync.build_envelope(
+        "update", board_bot="tb26-baseball", board_url=url,
+        row="unregistered-ghost-row", author="tx26-3D-model-2",
+        payload={"before": ghost_before, "after": ghost_after},
+    )
+    ghost_text = sync.format_envelope_message(ghost_env)
+    with pytest.raises(ValueError, match="只有原行的业务作者可回填"):
+        sync.apply_remote_envelope(
+            "tb26-baseball", "om_ghostnewrow01", plan_file, render_with_new_item,
+            read_msg=lambda bot, mid: {
+                "message_id": mid, "deleted": False, "msg_type": "text", "content": ghost_text,
+                "sender": {"sender_type": "app", "id_type": "app_id", "id": app_map["tx26-3d-model-2"]},
+            },
+            resolve_app_id=resolve_app, check_mention=False,
+        )
+
+    valid_env = sync.build_envelope(
+        "update", board_bot="tb26-baseball", board_url=url,
+        row=new_row_id, author="tx26-3D-model-2",
+        payload={"before": before_spec, "after": after_spec},
+    )
+    valid_text = sync.format_envelope_message(valid_env)
+    applied = sync.apply_remote_envelope(
+        "tb26-baseball", "om_validnewrow01", plan_file, render_with_new_item,
+        read_msg=lambda bot, mid: {
+            "message_id": mid, "deleted": False, "msg_type": "text", "content": valid_text,
+            "sender": {"sender_type": "app", "id_type": "app_id", "id": app_map["tx26-3d-model-2"]},
+        },
+        resolve_app_id=resolve_app, check_mention=False,
+    )
+    assert applied["ok"] is True and applied["row"] == new_row_id
+    updated = gate.read(plan_file)
+    assert updated["outcomes"][0]["href"] == after_spec["href"]
+    local.write_text(render_with_new_item(updated), encoding="utf-8")
+    built = pack(local, root / "mobile", archive_paths=True, round_plan=updated)
+    validate_file(local, plan_file)
+    validate_file(root / "mobile" / built["version"] / "index.html", plan_file)
+
+

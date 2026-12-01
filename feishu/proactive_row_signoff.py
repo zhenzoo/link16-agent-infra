@@ -355,6 +355,24 @@ def check_candidate(page, plan, *, sign=None):
     return list(changes)
 
 
+def _registered_plan_author(plan, key, parent):
+    items = plan.get("items") or []
+    matched = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get("id")
+        aliases = item.get("aliases") or []
+        if item_id in {key, parent} or key in aliases or parent in aliases:
+            agent = str(item.get("agent") or "").strip()
+            norm = normalize_agent(agent)
+            if norm:
+                matched[norm] = agent
+    if len(matched) != 1:
+        return None
+    return next(iter(matched.values()))
+
+
 def write_row(plan_path, patch, render_candidate, *, remote_proof=None):
     """Apply a single author's edit under the original publisher's existing serialization lock."""
     plan = read(plan_path)
@@ -364,20 +382,25 @@ def write_row(plan_path, patch, render_candidate, *, remote_proof=None):
     if (set(patch) - {"before", "after", "approval_receipt"} or key != after["id"]
             or before["parent"] != after["parent"] or before["kind"] != after["kind"]):
         raise ValueError("只可原位更新同一业务行及其凭据")
+    index = next((i for i, s in enumerate(plan["outcomes"]) if s["id"] == key), None)
     original = board.original.get(key)
-    if not original:
-        raise ValueError("只有原行的业务作者可回填：" + key)
-    original_author = original[1]["agent"]
+    if original:
+        original_author = original[1]["agent"]
+    else:
+        if index is None or plan["outcomes"][index].get("parent") != before["parent"]:
+            raise ValueError("只有原行的业务作者可回填：" + key)
+        original_author = _registered_plan_author(plan, key, before["parent"])
+        if not original_author:
+            raise ValueError("只有原行的业务作者可回填：" + key)
     if same_agent(original_author, board.bot):
         raise ValueError("主号不能代填业务行：" + key)
     if remote_proof is not None:
         Board._validate_remote_proof(remote_proof, original_author, board.bot)
     elif not same_agent(os.environ.get("FEISHU_BRIDGE_SESSION"), original_author):
         raise ValueError("只有原行的业务作者可回填：" + key)
-    index = next((i for i, s in enumerate(plan["outcomes"]) if s["id"] == key), None)
     if index is None or plan["outcomes"][index] not in (before, after):
         raise ValueError("该行在读取后已变化，请重读后再签回：" + key)
-    if (original[0] == after == plan["outcomes"][index] and
+    if (original is not None and original[0] == after == plan["outcomes"][index] and
             ("approval_receipt" not in patch or plan.get("approval_receipts", {}).get(key) == patch["approval_receipt"])):
         return
     plan["outcomes"][index] = after

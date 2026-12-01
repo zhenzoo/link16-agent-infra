@@ -37,15 +37,30 @@ _ACTIONABLE_RE = re.compile(
     r"https?://|file:///|```)",
     re.IGNORECASE,
 )
+_SUBSTANTIVE_STATUS_RE = re.compile(
+    r"(\b(?:account|profile|doctor|status|health|bridge|hook|lint|pytest|passed|failed|"
+    r"error|warn|sha|sha256|commit|push|pull|sync|branch|main|head|pid|port|version|"
+    r"release|build|deploy|restart|ready|online|offline|idle|active|agy|claude|codex|"
+    r"kimi|tb\d+|tx\d+|om_[A-Za-z0-9]+|oc_[A-Za-z0-9]+|ou_[A-Za-z0-9]+|cli_[A-Za-z0-9]+)\b|"
+    r"\b[0-9a-f]{7,40}\b|\bv?\d+\.\d+(?:\.\d+)?\b|\b\d+/\d+\b|"
+    r"\.(?:py|md|html|json|yaml|yml|ps1|sh|js|ts)\b|"
+    r"已拉取|已推送|已提交|已重启|已同步|已落盘|已发布|已切换|已更新|已修复|已上线|已签收|"
+    r"单测通过|测试通过|检查通过|校验通过|验证通过|回归通过|失败|报错|异常|卡点|版本|提交|回读|校验|核验|单测|进程|账号)",
+    re.IGNORECASE,
+)
 _EXPLICIT_STOP_RE = re.compile(
     r"(无需回复|不用回复|不必回复|无须回复|请勿回复|请勿再|不再回复|停止回复|不要回复|"
     r"切断回环|结束回环|避免回环|防止回环|触发回环|静默结单|无需再回|停止互回|勿再回复|"
     r"no[\s_-]*reply[\s_-]*needed|do\s+not\s+reply|stop\s+loop)",
     re.IGNORECASE,
 )
-_COURTESY_ACK_RE = re.compile(
-    r"(收到|好的|明白|了解|知悉|已验收|已结单|已归档|已记录|保持待命|保持只读|"
-    r"只读待命|静候|辛苦|感谢|谢谢|\b(?:ok|ack|roger|got\s+it|noted|copy\s+that|standing\s+by)\b)",
+_COURTESY_CLAUSE_SPLIT_RE = re.compile(r"[\s.,，。！!？?；;、·\-—~～:：()（）\[\]【】]+")
+_COURTESY_PHRASE_RE = re.compile(
+    r"^(?:收到|收到了|好的|好|好嘞|明白|明白了|了解|了解了|知悉|已知悉|知道了|辛苦|辛苦了|"
+    r"感谢|谢谢|多谢|不客气|已验收|验收通过|已验收通过|已验收结单|已结单|结单|已归档|已记录|"
+    r"保持待命|保持只读|保持只读待命|只读待命|原地待命|继续待命|静候|静候指示|静候新指令|"
+    r"不再打扰|无事|无新增|无其他事项|ok|okay|ack|roger|got|it|noted|copy|that|"
+    r"standing|by|thanks|thank|you|understood|wilco|done|acknowledged)$",
     re.IGNORECASE,
 )
 
@@ -117,12 +132,13 @@ def is_courtesy_ack(text: str | None) -> tuple[bool, bool]:
     body = strip_bridge_footer(text)
     if not body or len(body) > COURTESY_ACK_MAX_LEN:
         return False, False
-    if _ACTIONABLE_RE.search(body):
+    if _ACTIONABLE_RE.search(body) or _SUBSTANTIVE_STATUS_RE.search(body):
         return False, False
     explicit_stop = bool(_EXPLICIT_STOP_RE.search(body))
     if explicit_stop:
         return True, True
-    if _COURTESY_ACK_RE.search(body):
+    clauses = [c for c in _COURTESY_CLAUSE_SPLIT_RE.split(body) if c]
+    if clauses and len(clauses) <= 6 and all(_COURTESY_PHRASE_RE.match(c) for c in clauses):
         return True, False
     return False, False
 
