@@ -179,7 +179,12 @@ DOCUMENT_READ_USER_SCOPES = (
     "base:record:read", "base:view:read", "docs:document.comment:read",
     "docs:document.content:read", "docs:document.media:download", "docx:document:readonly",
     "board:whiteboard:node:read", "sheets:spreadsheet:read", "sheets:spreadsheet.meta:read",
-    "wiki:wiki:readonly", "drive:file:download", "drive:drive.metadata:readonly",
+    "wiki:node:read", "wiki:node:retrieve", "wiki:wiki:readonly",
+    "drive:file:download", "drive:drive.metadata:readonly",
+)
+PROACTIVE_MEETING_USER_SCOPES = (
+    "minutes:minutes.search:read", "minutes:minutes.basic:read", "minutes:minutes.artifacts:read",
+    "vc:meeting.search:read", "vc:note:read", "im:chat.tabs:read",
 )
 
 

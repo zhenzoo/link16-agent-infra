@@ -291,6 +291,21 @@ class WmuxPostInstallTests(unittest.TestCase):
         installs = [{"key": "node", "returncode": 0}]
         self.assertEqual(wb.deployment_failures(rows, installs, []), ["missing:node"])
 
+    def test_plugin_selection_defaults_and_overrides(self):
+        self.assertEqual(wb.parse_plugins(), {"lark-cli", "browser-act"})
+        self.assertEqual(wb.parse_plugins(["jina"], ["browser-act"]), {"lark-cli", "jina"})
+        with self.assertRaisesRegex(ValueError, "未知插件"):
+            wb.parse_plugins(["no-such-plugin"])
+
+    def test_plugin_plan_uses_user_status_vocabulary(self):
+        with mock.patch.object(wb, "detect_plugin", side_effect=lambda k: Path("C:/bin/lark-cli") if k == "lark-cli" else None):
+            rows = wb.plugin_plan({"lark-cli", "browser-act"})
+        by_key = {r["key"]: r for r in rows}
+        self.assertEqual(by_key["lark-cli"]["user_status"], "已存在跳过")
+        self.assertEqual(by_key["browser-act"]["user_status"], "将安装")
+        self.assertEqual(by_key["jina"]["user_status"], "本次不安装")
+        self.assertTrue(all(r["user_status"] in wb.USER_STATUSES for r in rows))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

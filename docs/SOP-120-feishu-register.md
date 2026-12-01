@@ -191,7 +191,7 @@ SDK 凭据与本机登记核实后记 registered，应用业务权限两次回�
    browser-act session list
    ```
 
-   完整读取CLI返回的使用说明；升级后以安装技能声明的兼容版本为准。需要创建/选择本地Chrome绑定时，先`browser-act get-skills advanced`，按返回指令建立chrome-direct；不导出Cookie/token、不默认复制浏览器profile。已有用户浏览器无法接管且要求关闭重启Chrome时，不擅自中断用户浏览器，按第6项回退。
+   完整读取CLI返回的使用说明；升级后以安装技能声明的兼容版本为准。**优先使用 Link16 专属独立无头持久化浏览器 `link16-feishu-auto`（`type=chrome`，详见 [`SOP-155`](SOP-155-browser-auto-oauth.md)）**：执行 `python feishu/feishu_oauth_auto.py setup` 检查或经用户一次性确认完成首次 `--headed-login` / `--import-profile`，使后续全部免审授权全程无头运行、不弹窗、不碰主人日常 Chrome；不导出 Cookie/token，也绝不未经确认静默复制浏览器 profile。仅当无法使用 `link16-feishu-auto` 时才回退 `chrome-direct`；若回退路径要求关闭重启用户 Chrome，不擅自中断，按第 6 项交用户处理。
 3. **核对首次发布能否免审，再点最后的创建。** 先核企业、应用、本人、两组预填权限及企业的发版免审规则。规则可能同时取决于应用可用范围、数据范围及审批流程条件。SDK 最后的“创建”可能直接触发首次发布。页面仅列权限、且没有可核的本企业规则证明本次免审时，停在这个按钮之前。
 4. **API回读才算后台完成。** 原App凭据再次运行scope审计，按`(scope_name, scope_type)`核`grant_status=1`，保留被跳过的准确项目和原因；传播期只读复核，不重复开通。缺口清零只代表本轮后台范围完成。首次安装仍由Monitor检查桥、群与认主，不能因网页成功跳过。
 5. **本人授权与业务验收。** 认主后读取同一任务的 `links --job <job-id> --watch`，核对每张官方页面上的应用、企业、本人和所请求权限，再完成普通同意。每批回读缺口，最终 `status.json` 须显示完整目标范围、零缺口及同一主人姓名查询通过。随后实测本应用的私聊和文档读取。

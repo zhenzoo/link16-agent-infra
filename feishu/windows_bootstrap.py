@@ -69,6 +69,51 @@ COMPONENTS = (
 )
 COMPONENT_BY_KEY = {row.key: row for row in COMPONENTS}
 OPTIONAL_KEYS = {row.key for row in COMPONENTS if not row.required}
+
+
+@dataclass(frozen=True)
+class Plugin:
+    key: str
+    label: str
+    default_selected: bool
+    official_source: str
+    purpose: str
+    probe_url: str
+    install_command: tuple[str, ...]
+
+
+PLUGINS = (
+    Plugin(
+        "lark-cli",
+        "Feishu Official CLI (lark-cli)",
+        True,
+        "Feishu official npm (@larksuite/cli)",
+        "飞书文档/审批/妙搭/任务/通讯录原生 CLI 与官方手册",
+        "https://registry.npmjs.org/@larksuite/cli",
+        ("npm", "install", "-g", "@larksuite/cli"),
+    ),
+    Plugin(
+        "browser-act",
+        "BrowserAct CLI (browser-act)",
+        True,
+        "BrowserAct official (uv tool · Python 3.12)",
+        "独立无头浏览器 link16-feishu-auto：一次登录/导入后免手动点 OAuth 与网页端能力",
+        "https://pypi.org/simple/browser-act-cli/",
+        ("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+         "python -m pip install --user uv; python -m uv tool install browser-act-cli --python 3.12"),
+    ),
+    Plugin(
+        "jina",
+        "Jina CLI (jina-cli)",
+        False,
+        "PyPI (feishu/requirements-agent-tools.txt)",
+        "网页 URL 转 Markdown 抓取（按需可选）",
+        "https://pypi.org/simple/jina-cli/",
+        ("python", "-m", "pip", "install", "-r", "feishu/requirements-agent-tools.txt"),
+    ),
+)
+PLUGIN_BY_KEY = {row.key: row for row in PLUGINS}
+DEFAULT_PLUGINS = {row.key for row in PLUGINS if row.default_selected}
 USER_STATUSES = {
     "将安装", "已存在跳过", "已验证", "需要登录", "需要人工确认", "本次不安装",
 }
@@ -242,6 +287,88 @@ def parse_skips(values):
     if required:
         raise ValueError("Link16 核心依赖不能跳过：" + ", ".join(sorted(required)))
     return skipped
+
+
+def detect_plugin(key):
+    """返回已安装的可选增强插件路径；None 表示未安装。"""
+    if key == "lark-cli":
+        found = preflight._fresh_which("lark-cli")
+        return Path(found) if found else None
+    if key == "browser-act":
+        found = preflight._fresh_which("browser-act")
+        if found:
+            return Path(found)
+        return _first_file([Path.home() / ".local" / "bin" / "browser-act.exe"])
+    if key == "jina":
+        found = preflight._fresh_which("jina")
+        return Path(found) if found else None
+    raise KeyError(key)
+
+
+def parse_plugins(enable_values=(), skip_values=()):
+    """Resolve the selected Link16 optional plugin keys from defaults + CLI flags."""
+    selected = set(DEFAULT_PLUGINS)
+    for raw in enable_values or ():
+        for part in raw.split(","):
+            key = part.strip().lower()
+            if not key:
+                continue
+            if key not in PLUGIN_BY_KEY:
+                raise ValueError("未知插件：" + key)
+            selected.add(key)
+    for raw in skip_values or ():
+        for part in raw.split(","):
+            key = part.strip().lower()
+            if not key:
+                continue
+            if key not in PLUGIN_BY_KEY:
+                raise ValueError("未知插件：" + key)
+            selected.discard(key)
+    return selected
+
+
+def plugin_plan(selected_plugins=None):
+    selected = DEFAULT_PLUGINS if selected_plugins is None else set(selected_plugins)
+    rows = []
+    for plugin in PLUGINS:
+        path = detect_plugin(plugin.key)
+        if plugin.key not in selected:
+            status = "skipped"
+            user_status = "本次不安装"
+        elif path:
+            status = "installed"
+            user_status = "已存在跳过"
+        else:
+            status = "missing"
+            user_status = "将安装"
+        row = asdict(plugin)
+        row.update(
+            status=status,
+            user_status=user_status,
+            detected_path=str(path) if path else "",
+            install_command=list(plugin.install_command),
+        )
+        rows.append(row)
+    return rows
+
+
+def apply_plugins(rows):
+    """Best-effort installer for selected optional plugins; never aborts core bootstrap."""
+    results = []
+    for row in rows:
+        if row["status"] != "missing":
+            continue
+        proxy = network_route.proxy_url()
+        configured = (os.environ.get("LINK16_ROUTE_DEFAULT") or "").strip().lower()
+        prefer = configured if configured in {"direct", "proxy"} else ("proxy" if proxy else "direct")
+        decision = network_route.detect(row["probe_url"], prefer, proxy)
+        if not decision.usable:
+            results.append({"key": row["key"], "returncode": 2, "route": decision.selected, "reason": decision.reason})
+            continue
+        env = network_route.child_environment(decision.selected, proxy)
+        done = subprocess.run(row["install_command"], env=env, check=False)
+        results.append({"key": row["key"], "returncode": done.returncode, "route": decision.selected, "reason": decision.reason})
+    return results
 
 
 def installation_plan(skipped=()):
@@ -690,19 +817,27 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=f"Link16 Windows {len(COMPONENTS)} 项依赖安装计划（默认只预览）")
     parser.add_argument("--skip", action="append", default=[],
                         help="只允许跳过 provider：claude、codex、kimi、agy；可逗号分隔")
+    parser.add_argument("--plugins", action="append", default=[],
+                        help="额外勾选的 Link16 增强插件（如 jina）；可逗号分隔")
+    parser.add_argument("--skip-plugins", action="append", default=[],
+                        help="取消默认勾选的 Link16 增强插件（如 lark-cli,browser-act）；可逗号分隔")
     parser.add_argument("--apply", action="store_true", help="安装缺失项并执行 wmux 收尾")
     parser.add_argument("--yes", action="store_true", help="确认已把完整清单展示给用户")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
         skipped = parse_skips(args.skip)
+        selected_plugins = parse_plugins(args.plugins, args.skip_plugins)
     except ValueError as exc:
         parser.error(str(exc))
     initial_rows = installation_plan(skipped)
+    initial_plugins = plugin_plan(selected_plugins)
     if args.apply and not args.yes:
         parser.error(f"--apply 需要 --yes；agent 必须先把 {len(COMPONENTS)} 项清单一次性展示给用户")
     installs = apply_missing(initial_rows) if args.apply else []
+    plugin_installs = apply_plugins(initial_plugins) if args.apply else []
     rows = installation_plan(skipped) if args.apply else initial_rows
+    plugins = plugin_plan(selected_plugins) if args.apply else initial_plugins
     post = [configure_python_utf8(apply=args.apply), configure_user_path(apply=args.apply)]
     if "codex" not in skipped:
         channel = preflight.check_codex_installation()
@@ -727,6 +862,7 @@ def main(argv=None):
     link16 = link16_user_plan(raw_health, evaluated_health)
     desktop_notes = list(DESKTOP_CLIENT_NOTES) if inside_desktop_client() else []
     payload = {"applied": args.apply, "components": software, "software": software,
+               "plugins": plugins, "plugin_installs": plugin_installs,
                "link16": link16, "installs": installs,
                "post_install": post, "failures": failures, "gstack_default": False,
                "desktop_client_notes": desktop_notes}
@@ -738,6 +874,10 @@ def main(argv=None):
             flag = "必需" if row["required"] else "默认选中/可跳过"
             print(f"  {idx}. [{row['user_status']}] {row['label']} · {flag} · {row['official_source']}")
         print(f"  gstack：默认不安装（不在 {len(COMPONENTS)} 项清单里）")
+        print("\nLink16 增强插件（装机前一次勾选，失败不阻塞核心桥）：")
+        for idx, row in enumerate(plugins, 1):
+            flag = "默认推荐/可跳过" if row["default_selected"] else "按需勾选"
+            print(f"  {idx}. [{row['user_status']}] {row['label']} · {flag} · {row['purpose']}")
         for row in post:
             print(f"  [{row['status']:^9}] {row['task']} · {row['detail']}")
         print("\nLink16 层（飞书智能体真正能工作所需）：")
@@ -750,7 +890,7 @@ def main(argv=None):
             for note in desktop_notes:
                 print(f"  · {note}")
         if not args.apply:
-            print("下一步：把清单展示给用户；确认后运行 --apply --yes，可用 --skip claude,codex,kimi,agy 跳过不需要的 CLI。")
+            print("下一步：把上面软件+插件清单一次性展示给用户；确认后运行 --apply --yes（可用 --skip 跳过 CLI，--plugins/--skip-plugins 调整增强插件）。")
     return 1 if failures else 0
 
 

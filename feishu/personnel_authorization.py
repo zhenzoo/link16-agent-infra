@@ -20,6 +20,7 @@ CAPABILITY_SCOPES = {
     "personnel": SCOPES,
     "chat-read": audit.CHAT_READ_USER_SCOPES,
     "docio-read": audit.DOCUMENT_READ_USER_SCOPES,
+    "meeting-read": audit.PROACTIVE_MEETING_USER_SCOPES,
 }
 DEFAULT_CAPABILITIES = ("docio-read", "chat-read")
 # A tested device-flow request size, not a published Feishu limit.

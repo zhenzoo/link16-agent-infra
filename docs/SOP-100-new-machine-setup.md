@@ -52,8 +52,9 @@ agent 负责运行后文的命令、选路、修复和验收。用户只会经�
 | Claude / Codex / Kimi 登录页 | 登录用户本轮选择并命名的隔离 profile；不用的 provider 可明确跳过 | 建立 local registry、隔离 home 与对应入口，不复制任何认证 |
 | 「你已有的记忆 / 活跃项目 / 建议 bot 名」勾选清单 | 选本机主要负责的仓库和要导入的来源，可修改建议名 | `context_scan.py` 只读盘点记忆和近 7 天活跃项目，再对照本机登记的工作目录。Link16 作为部署智能体。业务仓首个智能体推荐为项目 0 号位，之后新增的推荐为执行者。受管机器按 SOP-150 核验发令应用的 0 号位身份。新执行者沿用机器策略。 |
 | 导入预览（新建/修改哪些文件） | 点头 | `context_import.py --apply` 把 CLAUDE.md / 记忆 / skills 合并进所选 profile home，留 receipt 可回滚；永不复制凭据 |
-| 飞书应用确认（每只bot一次） | 已授权普通确认由agent代办；只有扫码/验证码或账号组织未知时介入 | 官方 SDK 首个确认预填业务包，按模型/CWD派生配置，凭据只写本机；用户OAuth独立验 |
-| 飞书权限与人员查询结果 | 正常无须点链接；自动操作失败才提供有效链接和需点动作，管理员审批项跳过说明 | 按Feishu skill / SOP-120 §2.0.1准备本地工具、代办免审页面、分别回读后台与本App用户OAuth并实查；认主后自动启动查人、文档及聊天的本人授权 |
+| 专属无头浏览器首次登录（每台机一次） | 同意装 `browser-act`，选「独立窗口登录一次飞书」或「导入本机 Chrome 登录态」 | 按 §2.2 / `SOP-155` 建立独立无头持久化浏览器 `link16-feishu-auto` 并验活；**此后建 bot、全舰队免审 OAuth 授权与飞书网页端能力全程无头自动完成，不再打扰主 Chrome** |
+| 飞书应用确认（每只bot一次） | 已授权普通确认由agent无头代办；只有扫码/验证码或账号组织未知时介入 | 官方 SDK 首个确认预填业务包，按模型/CWD派生配置，凭据只写本机；经 `link16-feishu-auto` 无头完成本人 OAuth 并独立回读 |
+| 飞书权限与人员查询结果 | 正常无须点链接；自动操作失败才提供有效链接和需点动作，管理员审批项跳过说明 | 按 `link16-browser-auth` / `SOP-155` / `SOP-120 §2.0.1` 无头代办免审页面、分别回读后台与本 App 用户 OAuth 并实查；认主后自动补齐全部 Level 3 权限 |
 | 绿色验收表 | 在飞书私聊 bot 发一句「在吗」 | 核对 Git Bash、wmux、profile、桥和 `main` 全绿 |
 
 展示给用户的说明应聚焦「现在会发生什么 / 你要点哪里」；
@@ -111,6 +112,15 @@ Claude Code / Codex CLI / Kimi Code CLI / Antigravity CLI 默认选中，可取�
 | 7 | ☑ 可取消 | Codex CLI | OpenAI 官方 Windows standalone 安装器 `https://chatgpt.com/codex/install.ps1` |
 | 8 | ☑ 可取消 | Kimi Code CLI | Moonshot 官方原生安装器 `https://code.kimi.com/kimi-code/install.ps1`；不是旧 Python kimi-cli |
 | 9 | ☑ 可取消 | Antigravity CLI (`agy`) | Google 官方原生安装器 `https://antigravity.google/cli/install.ps1` |
+
+同一次确认同时展示 **Link16 增强插件区**（可选，安装失败不阻塞核心桥；用 `--plugins` / `--skip-plugins` 调整，不再在后面各章节零散打断用户）：
+
+| 插件 | 默认 | 用途与来源 |
+|---|---|---|
+| `lark-cli` | ☑ 默认推荐 | 飞书官方 `@larksuite/cli`（文档/审批/妙搭/任务/通讯录与官方手册） |
+| `browser-act` | ☑ 默认推荐 | `uv tool install browser-act-cli --python 3.12`；配合 §2.2 一次登录/导入，后续无头自动授权与网页端能力零点击 |
+| `jina` | ☐ 按需勾选 | `feishu/requirements-agent-tools.txt`；网页 URL 转 Markdown 抓取（§2.1） |
+| 个人配置/插件仓 | ☐ 按需勾选 | 如 `claude-config`（`media-dl` / `doc2x` / `typst` / `impeccable` 等个人工具包），勾选后在装完 Link16 衔接 `BOOTSTRAP.md` 的能力包勾选 |
 
 全新 Windows 用户按默认安装时，四种 CLI 都使用上述官方脚本，不通过 WinGet/npm/uv 安装，
 也不传自定义程序安装目录。官方默认程序入口如下（未设置官方安装目录覆盖变量时）：
@@ -192,7 +202,7 @@ python feishu/network_route.py run --url https://chatgpt.com/codex/install.ps1 -
 |---|---|---|
 | 飞书桥、wmux RPC、注册、网络/机器体检 | **完整可用** | 不改变核心链路 |
 | 隔离 profile | `profile_bootstrap.py` 按本机 local registry 建独立 home 与 Shell 函数；用户分别原生登录 | 可再叠加本人规则、模型预设与长期记忆 |
-| 飞书操作入口 | repo-owned `.agents/skills/feishu` 与显式触发的 `.agents/skills/feishu-workline`，bootstrap 安装并校验 hash/drift | 不需要私人 skill |
+| 飞书操作与自动授权入口 | repo-owned `.agents/skills/feishu`、`feishu-workline`、`link16-proactive` 与 `link16-browser-auth`，由 `profile_bootstrap.py` 自动安装并校验 hash/drift | 不需要私人 skill |
 | 个人 workflows | 不安装，也不影响桥 | 用户自己决定 anysearch、push、pull、align、commit 等增强 |
 | Jina | 不属于桥；用户明确选择时才装 `requirements-agent-tools.txt` | 由用户自己的配置决定额外增强 |
 | gstack | **不安装、也不需要** | 仍是单独来源、明确 opt-in，不随个人 skills 同步而默认安装 |
@@ -497,6 +507,33 @@ python -c "import shutil; print(shutil.which('jina'))"           # 有绝对路�
 jina read "https://example.com" | head -3
 ```
 出现 `Title: Example Domain` = 端到端通了；否则把它标为“可选工具未就绪”，继续核心部署。
+
+### 2.2 · `browser-act` 与新用户专属无头浏览器（推荐 · 一次登录/导入，后续零手动点击）
+
+Link16 的飞书应用注册免审授权（`SOP-120 §2.0.1`）、全舰队 Level 3 权限一键推齐（`feishu/feishu_oauth_auto.py`）、以及需登录态的飞书网页端能力（以本人身份发消息 `send_as_user_web.py`、假勤/邮箱/OKR `feishu_web_workbench.py`）均共用一只由 `browser-act` 托管的**独立持久化无头 Chrome（固定名 `link16-feishu-auto`，`type=chrome`）**。
+
+- **为什么不用 `chrome-direct`**：`chrome-direct` 直接接管用户日常 Chrome，无法无头运行，容易触发 `--allow-restart-chrome`、远程调试确认弹窗或 `Error 230404`。
+- **新用户只需做一次**：安装 `browser-act-cli` 后，让新用户首次在 `link16-feishu-auto` 里登录一次飞书（或经明确确认从本机 Chrome 导入一次登录态），之后登录态持久化在独立 Profile 中，**所有智能体后续操作全程无头、零弹窗、不碰日常主 Chrome**。完整命令与安全闸门见 [`SOP-155`](SOP-155-browser-auto-oauth.md)。
+
+```powershell
+# 1. 安装 browser-act-cli（必须指定 Python 3.12，不要用系统默认的 3.13）
+python -m pip install --user uv
+python -m uv tool install browser-act-cli --python 3.12
+
+# 2. 只读体检 + 列出本机可导入的 Chrome Profile
+python feishu/feishu_oauth_auto.py setup
+
+# 3. 经新用户一次性确认后，二选一完成首次登录态固化：
+# 路径 A（推荐 · 零打扰主 Chrome）：弹出独立窗口让新用户登录一次飞书，完成后固化并无头验活
+python feishu/feishu_oauth_auto.py setup --apply --headed-login
+# （新用户在弹出窗口里登录飞书成功后执行）
+python feishu/feishu_oauth_auto.py setup --finish-login
+
+# 路径 B（复用主 Chrome 登录态 · 须先告知可能短暂关闭主 Chrome 并获确认）：
+python feishu/feishu_oauth_auto.py setup --apply --import-profile <PROFILE_ID>
+```
+
+验收：`python feishu/feishu_oauth_auto.py check` 返回 `"ok": true, "logged_in": true`。未安装或跳过时，Link16 核心桥仍可部署，但建 bot 与补权限会回退到人工点击官方链接。
 
 ---
 

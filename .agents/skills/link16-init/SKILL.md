@@ -18,11 +18,12 @@ description: Link16 首次安装 / 初始化的一站式剧本。用于开始部
 
 | 阶段 | 他会看到 | 他要做 | 你在做 |
 |---|---|---|---|
-| ① 装依赖 | 9 项软件清单 | 点头 | `windows_bootstrap.py` 预览 → `--apply --yes`（含补用户 PATH） |
+| ① 装依赖 | 9 项软件 + 增强插件（`lark-cli` / `browser-act` / `jina`）统一勾选表 | 一次拍板要/不要 | `windows_bootstrap.py` 预览 → `--apply --yes`（含 `--skip` / `--plugins` / `--skip-plugins` 与补用户 PATH） |
 | ② 账号 | Claude-work / Claude-personal / Codex-personal / Codex-work / Kimi / Antigravity (`agy`) 及全部已有编号账号 | 选一次并登录 | `profile_bootstrap.py --choices --json` → `--select <name> --apply --login` |
 | ③ 盘点（可选） | 本人记忆、skills、活跃项目和建议 bot | 选择导入范围 | 仅已要求导入时运行 `context_scan.py --out` |
 | ④ 导入（可选） | 选定内容的文件变更预览 | 确认范围内自动执行 | `context_import.py --apply` |
-| ⑤ 建 bot | 智能体代办应用创建、免审权限与普通OAuth | 正常无需点链接；自动操作失败才按提示介入 | 后台注册并读取links，按Feishu skill / SOP-120 §2.0.1准备工具、核身份、操作页面、回读权限 |
+| ④.5 浏览器登录（一次） | `browser-act` 与 `link16-feishu-auto` 首次登录/导入提示 | 选「独立窗口登录一次飞书」或确认「导入本机 Chrome 登录态」 | 按 `SOP-155` 装 `browser-act-cli` 并跑 `feishu_oauth_auto.py setup`，固化无头登录态 |
+| ⑤ 建 bot | 智能体无头代办应用创建、免审权限与普通 OAuth | 正常无需点链接；自动操作失败才按提示介入 | 后台注册并读取 links，经 `link16-feishu-auto` 无头核身份、点免审授权、回读权限 |
 | ⑥ 验收 | 账号启动与桥连接通过，随后私聊提示 | 私聊认主 | Monitor 自动补起新桥；配置自启并跑 `service_doctor.py` |
 
 只在 ROLE-010 规定的实际人工动作停下。账号选定后不再问内部 profile ID/home；组织在官方授权页核对，不提前追问准确名称。用户已授权配置启动项时，核 before/after 后直接 apply，不重复要许可；生产重启仍需要维护窗口。
@@ -69,6 +70,22 @@ python feishu/context_import.py --profile <名> --scan feishu/_state/context-sca
 ```
 预览给用户看一眼「新建/修改哪些文件」再 `--apply`。永不复制 `.claude.json` / `.credentials.json` / `auth.json` / `.env` / sessions。
 出错或后悔：`python feishu/context_import.py --rollback --receipt <打印出来的 receipt 路径>`。
+
+### 2.4.5 专属无头浏览器一次初始化（SOP-100 §2.2 / SOP-155）
+在建第一只 bot 前，先一次性装好 `browser-act` 并固化新用户的飞书无头登录态（`link16-feishu-auto`），以后所有 bot 的创建授权、全舰队 Level 3 权限推齐及飞书网页端能力全部零手动点击、零弹窗，也不打扰主人日常 Chrome：
+```powershell
+# 若尚未安装 browser-act（必须 --python 3.12）
+python -m pip install --user uv
+python -m uv tool install browser-act-cli --python 3.12
+
+# 只读检查并列出本机可导入 Profile
+python feishu/feishu_oauth_auto.py setup
+```
+经用户一次性确认后二选一：
+- **路径 A（推荐，不碰主 Chrome）**：`python feishu/feishu_oauth_auto.py setup --apply --headed-login` → 新用户在弹出的独立窗口里登录一次飞书 → `python feishu/feishu_oauth_auto.py setup --finish-login`。
+- **路径 B（导入已有主 Chrome 登录态）**：先提示可能短暂关闭主 Chrome，获同意后 `python feishu/feishu_oauth_auto.py setup --apply --import-profile <PROFILE_ID>`。
+
+看到 `logged_in: true` 即进入下一步；若用户明确跳过，后续建 bot 退回人工点击官方链接。
 
 ### 2.5 建用户选定的 bot（SOP-120）
 已有明确项目就使用该目录。新机和增量注册默认开通私聊及本组织登记的共享群。由同租户、已在群的发起者按 SOP-120 邀请并回读，收到群内原单回信后确认可派单。普通终端用 `--notify-bot` 指定已在群的发起者。明确只做私聊时显式选 `--capability core`。
