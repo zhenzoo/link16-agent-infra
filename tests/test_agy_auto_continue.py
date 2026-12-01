@@ -519,6 +519,77 @@ class BridgeAutoContinueExecutorTests(unittest.TestCase):
             self.assertEqual(done["state"], "idle")
             self.assertEqual(done["reason"], "回合已结束，等待下一步指令")
 
+    def test_agy_subagent_hooks_never_hijack_parent_route_or_workline_gate(self):
+        import bridge_agy_hook
+        import session_work
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp) / "state"
+            sd.mkdir(parents=True)
+            bot = "unit-agy-sub"
+            parent_cid = "f1ff2e75-b140-4195-842c-e20fb7708f1a"
+            sub_cid = "702ad5ed-b4ad-4a99-bce3-5b307eb4686d"
+            new_parent_cid = "99999999-aaaa-4bbb-8ccc-dddddddddddd"
+            parent_tp = Path(tmp) / "parent.jsonl"
+            sub_tp = Path(tmp) / "sub.jsonl"
+            new_tp = Path(tmp) / "new_parent.jsonl"
+
+            parent_tp.write_text(
+                "\n".join([
+                    json.dumps({"step_index": 0, "type": "USER_INPUT", "status": "DONE",
+                                "content": "<USER_REQUEST>do deploy [飞书 from=leader to=unit-agy-sub via=群:test route=a2a dest=oc_g at=ou_p peer=leader mid=om_req1]</USER_REQUEST>"}),
+                    json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                                "tool_calls": [{"name": "invoke_subagent"}]}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            sub_tp.write_text(
+                "\n".join([
+                    json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "status": "DONE",
+                                "content": f"[Message] sender={parent_cid} content=generate image"}),
+                    json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                                "content": "saved img.png"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            bridge_agy_hook._save_session_binding(
+                sd, bot, {"conversationId": parent_cid, "transcriptPath": str(parent_tp), "cwd": tmp}
+            )
+            parent_route = {"kind": "a2a", "dest": "oc_g", "at": "ou_p", "peer": "leader", "mid": "om_req1"}
+            active = turn_delivery_guard.activate(sd, bot, parent_route, session=parent_cid)
+            session_work.begin_turn(bot, active["turn_key"], session=parent_cid, runtime="agy", state_dir=sd)
+
+            for ev in ("SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"):
+                sub_inp = {
+                    "hookEventName": ev,
+                    "conversationId": sub_cid,
+                    "transcriptPath": str(sub_tp),
+                    "lastUserInput": "",
+                    "invocationNum": 0,
+                }
+                self.assertTrue(bridge_agy_hook._is_agy_subagent(sd, bot, sub_inp, ev), msg=ev)
+
+            self.assertFalse(bridge_agy_hook._is_agy_subagent(
+                sd, bot, {"conversationId": parent_cid, "transcriptPath": str(parent_tp), "lastUserInput": ""}, "Stop"
+            ))
+
+            turn_delivery_guard.compare_and_clear(sd, bot, active["turn_key"])
+            self.assertTrue(bridge_agy_hook._is_agy_subagent(
+                sd, bot, {"conversationId": sub_cid, "transcriptPath": str(sub_tp), "lastUserInput": ""}, "Stop"
+            ))
+            self.assertTrue(bridge_agy_hook._is_agy_subagent(
+                sd, bot, {"conversationId": sub_cid, "transcriptPath": str(sub_tp), "lastUserInput": ""}, "PreInvocation"
+            ))
+
+            new_tp.write_text(
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "fresh prompt"}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(bridge_agy_hook._is_agy_subagent(
+                sd, bot, {"conversationId": new_parent_cid, "transcriptPath": str(new_tp), "lastUserInput": "fresh prompt"},
+                "PreInvocation",
+            ))
+
 
 if __name__ == "__main__":
     unittest.main()

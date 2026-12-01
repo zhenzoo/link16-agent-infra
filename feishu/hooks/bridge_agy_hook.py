@@ -83,6 +83,74 @@ def _session_binding_path(sd: Path, bot: str) -> Path:
     return sd / f"bridge-agy-session-{bot}.json"
 
 
+def _read_session_binding(sd: Path, bot: str) -> dict | None:
+    path = _session_binding_path(sd, bot)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _transcript_is_subagent(tp: str | None, parent_cid: str) -> bool:
+    if not tp:
+        return False
+    path = Path(tp)
+    if not path.is_file():
+        return False
+    try:
+        rows = agy_events._read_jsonl(path)
+    except OSError:
+        return False
+    if not rows:
+        return False
+    has_user_input = False
+    sender_marker = f"sender={parent_cid}" if parent_cid else ""
+    for _ln, rec in rows:
+        kind = rec.get("type")
+        if kind == "USER_INPUT":
+            has_user_input = True
+        elif kind == "SYSTEM_MESSAGE" and sender_marker and sender_marker in str(rec.get("content") or ""):
+            return True
+    return not has_user_input
+
+
+def _is_agy_subagent(sd: Path, bot: str, inp: dict, event: str) -> bool:
+    if inp.get("parentConversationId") or inp.get("isSubagent") or inp.get("subagentType"):
+        return True
+    cid = str(inp.get("conversationId") or "").strip()
+    if not cid:
+        return False
+    binding = _read_session_binding(sd, bot)
+    bound_cid = (
+        str(binding.get("conversation_id") or "").strip()
+        if isinstance(binding, dict) and not binding.get("closed")
+        else ""
+    )
+    active_route = None
+    try:
+        active_route = turn_delivery_guard.read_route(sd, bot)
+    except OSError:
+        active_route = None
+    active_cid = (
+        str(active_route.get("session") or "").strip()
+        if isinstance(active_route, dict) and active_route.get("active")
+        else ""
+    )
+    if cid == bound_cid or cid == active_cid:
+        return False
+    if active_cid and active_cid != cid:
+        return True
+    if bound_cid and bound_cid != cid:
+        if event == "PreInvocation" and not agy_events.strip_user_wrappers(inp.get("lastUserInput")):
+            return True
+        if _transcript_is_subagent(inp.get("transcriptPath"), bound_cid):
+            return True
+    return False
+
+
 def _stop_cursor_path(sd: Path, bot: str) -> Path:
     return sd / f"bridge-agy-stop-cursor-{bot}.json"
 
@@ -576,6 +644,9 @@ def main() -> int:
         _noop(event)
         return 0
     sd = _state_dir()
+    if _is_agy_subagent(sd, bot, inp, event):
+        _noop(event)
+        return 0
     if event == "SessionStart":
         _save_session_binding(sd, bot, inp)
         _emit({})
