@@ -1677,7 +1677,7 @@ def _prepare_worker_update(bot):
             bot["_update_progress"]({"status": "failed"})
 
 
-def _startup_control_allowed(bot, row):
+def _startup_control_allowed(bot, row, *, include_inspect=False):
     """Read-only authorization for preemption; normal slash handling rechecks it."""
     try:
         payload = json.loads(row['payload'])
@@ -1690,13 +1690,36 @@ def _startup_control_allowed(bot, row):
             if key:
                 text = text.replace(key, '')
         text = _unmangle_slash(text.strip())
+        allowed_cmds = {'/close', '/new', '/stop'}
+        if include_inspect:
+            allowed_cmds |= {'/account', '/acc', '/账号', '/screen'}
+        chat_type = message.get('chat_type')
+        chat_id = message.get('chat_id')
+        sender = payload.get('sender', {}).get('sender_id', {}).get('open_id')
+        if chat_type not in {'p2p', 'private'}:
+            peer_req = _peer_slash_request(text, bot['name'])
+            if peer_req:
+                peer, command = peer_req
+                cmd = command.split()[0].lower() if command else ''
+                if cmd not in allowed_cmds:
+                    return False
+                if _stale_slash_lag(cmd, bridge_inbound.event_ts(message.get('create_time'), 0), row['received']) is not None:
+                    return False
+                import agent_grant
+                if agent_grant.primary_command(command):
+                    policy = agent_grant.primary_policy()
+                    binding = agent_grant.primary_binding(policy, peer) if policy is not None else None
+                    if not (sender and binding and binding[1] == chat_id):
+                        return False
+                    return bool(agent_grant.review_primary(policy, peer, binding[0], chat_id, command)[0])
+                rule = agent_grant.project_rule(bot, peer)
+                return bool(sender and rule is not None and rule.get('target') == bot['name'] and rule.get('chat_id') == chat_id)
         cmd = text.split()[0].lower() if text else ''
-        if cmd not in {'/close', '/new', '/stop'}:
+        if cmd not in allowed_cmds:
             return False
         if _stale_slash_lag(cmd, bridge_inbound.event_ts(message.get('create_time'), 0), row['received']) is not None:
             return False
-        sender = payload.get('sender', {}).get('sender_id', {}).get('open_id')
-        if message.get('chat_type') in {'p2p', 'private'}:
+        if chat_type in {'p2p', 'private'}:
             return bool(sender and (sender in ALLOWED_OPEN_IDS or sender == load_owner(bot['name'])))
         return bool(sender and _gate_verdict(bot, sender, cmd, text)[0])
     except (KeyError, ValueError, TypeError):
@@ -2915,6 +2938,54 @@ def _record_automatic_outbound(bot_name, route, target, text, mid, fragment):
     )
 
 
+def _verified_same_tenant_reply_route(bot_name, route):
+    """Reuse the incoming sender open_id for verified same-tenant group replies.
+
+    Feishu delivers the sender's exact app-scoped open_id in the incoming event.
+    After verifying that `mid` came from `peer`'s registered app_id via
+    `GET /im/v1/messages/{mid}` (covered by `im:message:readonly`), replying
+    directly avoids requiring `im:chat.members:read` / `lark-cli im +chat-members-list`
+    on worker bots that only carry the SPEC-220 group `@` baseline.
+    """
+    dest = route.get("dest")
+    at_id = route.get("at")
+    mid = route.get("mid")
+    peer = route.get("peer")
+    if not (dest and str(dest).startswith("oc_")
+            and isinstance(at_id, str) and re.fullmatch(r"ou_[A-Za-z0-9]+", at_id)
+            and isinstance(mid, str) and re.fullmatch(r"om_[a-zA-Z0-9_-]+", mid)
+            and peer):
+        return None
+    from send_feishu_msg import cross_tenant_route, _creds_for, resolve_app_id
+    if cross_tenant_route(bot_name, peer) is not None:
+        return None
+    if route.get("verified_at") is True:
+        return {"xt": None, "target": dest, "ats": [at_id]}
+    creds = _creds_for(bot_name)
+    expected_app = resolve_app_id(peer)
+    if not expected_app:
+        try:
+            import registry
+            expected_app = (registry.find(peer) or {}).get("app_id")
+        except Exception:
+            expected_app = None
+    if not creds or not expected_app:
+        return None
+    try:
+        import feishu_rest
+        token = _tenant_token(*creds)
+        result = feishu_rest.api("GET", f"https://open.feishu.cn/open-apis/im/v1/messages/{mid}", token=token)
+        for row in (result.get("data") or {}).get("items", []):
+            author = row.get("sender") or {}
+            if (result.get("code") == 0 and row.get("message_id") == mid
+                    and row.get("chat_id") == dest and not row.get("deleted")
+                    and author.get("sender_type") == "app" and author.get("id") == expected_app):
+                return {"xt": None, "target": dest, "ats": [at_id]}
+    except Exception:
+        return None
+    return None
+
+
 async def _deliver_peer_result(bot_name, text, route, purpose, fragment):
     """A2A requests return once; results are consumed without reflexive output."""
     if purpose == "progress":
@@ -2941,10 +3012,12 @@ async def _deliver_peer_result(bot_name, text, route, purpose, fragment):
                 return {"ok": True, "message_id": None, "suppressed": True}
     try:
         from send_feishu_msg import send_agent_message
+        resolved = await asyncio.to_thread(_verified_same_tenant_reply_route, bot_name, route)
         sent = await asyncio.to_thread(
             send_agent_message, bot_name, route["peer"], text or "",
             reply_to=route["mid"], in_chat=route.get("dest"),
             message_uuid=_provider_message_uuid(fragment),
+            resolved=resolved,
         )
         recorded = bool(sent["ok"] and sent["message_id"]) and _record_automatic_outbound(
             bot_name, sent["route"], sent["to"], text, sent["message_id"], fragment,
@@ -3221,8 +3294,9 @@ def _run_bot(bot_name=None):
 
     msg_lock = asyncio.Lock()   # 本 bot 进程内消息串行（防并发注入交错 / ensure_session race · 见 on_message）
     durable_inbox = bridge_inbox.Inbox(STATE_DIR, bot['name'])
-    durable_inbox.priority = lambda row: _startup_control_allowed(bot, row)
-    bot = {**bot, '_startup_cancelled': lambda: durable_inbox.pending_control(durable_inbox.priority)}
+    durable_inbox.priority = lambda row: _startup_control_allowed(bot, row, include_inspect=True)
+    bot = {**bot, '_startup_cancelled': lambda: durable_inbox.pending_control(
+        lambda row: _startup_control_allowed(bot, row, include_inspect=False))}
     imported = durable_inbox.import_legacy(lambda: bridge_inbound.read_records(STATE_DIR, bot['name'], strict=True))
     if imported:
         blog(bot['name'], f'迁移 {imported} 个历史接收 ID，仅用于旧事件去重，不假定旧任务完成或重新执行。')
@@ -3997,6 +4071,9 @@ def _run_bot(bot_name=None):
                     else:
                         results.append(f"未登记的跨 bot 控制命令：{cmd}")
                     route = {"kind": "a2a", "peer": peer, "mid": msg.id, "dest": msg.chat_id}
+                    if sender and re.fullmatch(r"ou_[A-Za-z0-9]+", sender):
+                        route["at"] = sender
+                        route["verified_at"] = True
                     fragment = {"fragment_id": f"peer-command:{bot['name']}:{msg.id}"}
                     await _deliver_peer_result(bot["name"], results[-1] if results else "请在目标会话核对执行结果",
                                                route, "answer", fragment)

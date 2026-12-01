@@ -139,3 +139,49 @@ def test_progress_updates_one_card_and_unknown_creation_never_recreates(monkeypa
         await asyncio.sleep(.01)
         assert send.call_count == 1
     asyncio.run(run())
+
+
+def test_zero_seat_group_control_preempts_stuck_handoff_without_cancelling_startup_for_inspect(
+        tmp_path, monkeypatch):
+    import agent_grant
+    bot = {'name': 'unit'}
+    monkeypatch.setattr(fb, 'load_owner', lambda name: 'owner')
+    monkeypatch.setattr(fb, 'ALLOWED_OPEN_IDS', set())
+    monkeypatch.setattr(agent_grant, 'primary_policy',
+                        lambda: {'leader': ('cli_leader', 'oc_collab')})
+    inbox = bridge_inbox.Inbox(tmp_path, bot['name'])
+    inbox.priority = lambda row: fb._startup_control_allowed(bot, row, include_inspect=True)
+    startup_cancel = lambda: inbox.pending_control(
+        lambda row: fb._startup_control_allowed(bot, row, include_inspect=False))
+
+    def group_msg(mid, text, chat='oc_collab', sender='ou_leader_in_unit'):
+        return {'message': {'message_id': mid, 'message_type': 'text', 'chat_type': 'group',
+                            'content': json.dumps({'text': '@_user_1 ' + text}), 'chat_id': chat,
+                            'mentions': [{'key': '@_user_1'}],
+                            'create_time': str(int(time.time() * 1000))},
+                'sender': {'sender_id': {'open_id': sender}}}
+
+    # Simulate a stuck queued handoff retry ahead of an incoming 0-seat /account
+    inbox.receive(group_msg('stuck', 'leader → unit\n\nold work'))
+    first = inbox.claim()
+    inbox.boundary(first['id'], prompt='old work', session='s1',
+                   handoff={'workspace_id': 'ws', 'pty': 'p1', 'profile': 'cxp'})
+    inbox.fail(first['id'], bridge_inbox.InputSurfaceUnavailable('输入框不是可核实的空稿'), retryable=True)
+
+    # Unauthorized peer or wrong chat cannot preempt
+    inbox.receive(group_msg('bad_chat', 'leader → unit\n\n/account [飞书_from_leader_to_unit]',
+                            chat='oc_wrong'))
+    inbox.receive(group_msg('bad_peer', 'stranger → unit\n\n/close [飞书_from_stranger_to_unit]'))
+    assert inbox.claim() is None
+
+    # Authorized 0-seat /account preempts stuck handoff in claim() but does NOT cancel cold-start
+    inbox.receive(group_msg('inspect', 'leader → unit\n\n/account [飞书_from_leader_to_unit]'))
+    assert not startup_cancel()
+    assert inbox.claim()['id'] == 'inspect'
+    inbox.finish('inspect')
+
+    # Authorized 0-seat /close DOES both preempt and cancel cold-start
+    inbox.receive(group_msg('close_cmd', 'leader → unit\n\n/close [飞书_from_leader_to_unit]'))
+    assert startup_cancel()
+    assert inbox.claim()['id'] == 'close_cmd'
+

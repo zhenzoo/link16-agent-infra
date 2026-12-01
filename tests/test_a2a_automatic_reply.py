@@ -341,3 +341,58 @@ def test_mutation_removing_reply_relation_exposes_real_echo(wire):
     asyncio.run(drain(A, answer(route, anchor="mutated"), {}))
     with pytest.raises(AssertionError):
         assert not wire.sent, "mutated reply relation is not a passing no-echo test"
+
+
+def test_verified_same_tenant_reply_reuses_incoming_open_id_without_chat_members_list(wire, monkeypatch):
+    import feishu_rest
+    import proactive_business_list as pbl
+
+    def fail_members(*args, **kwargs):
+        raise AssertionError("same-tenant verified reply must not require im +chat-members-list")
+
+    monkeypatch.setattr(pbl, "read_members", fail_members)
+    monkeypatch.setattr(sender, "_creds_for", lambda bot: ("cli_a", "sec_a") if bot == A else ("cli_c", "sec_c"))
+    monkeypatch.setattr(sender, "resolve_app_id", lambda peer: "cli_c" if peer == C else None)
+    monkeypatch.setattr(bridge, "_tenant_token", lambda aid, sec: "tok_fixture")
+    monkeypatch.setattr(feishu_rest, "api", lambda method, url, token=None: {
+        "code": 0,
+        "data": {"items": [{
+            "message_id": "om_req_42",
+            "chat_id": "oc_personal",
+            "deleted": False,
+            "sender": {"sender_type": "app", "id": "cli_c", "id_type": "app_id"},
+        }]},
+    })
+
+    # 1. Normal same-tenant A2A reply verified via GET /im/v1/messages/{mid}
+    route = {"kind": "a2a", "peer": C, "mid": "om_req_42", "dest": "oc_personal", "at": "ou_c1n2a3"}
+    asyncio.run(drain(A, answer(route), {}))
+    assert len(wire.sent) == 1
+    body = json.loads(wire.sent[0]["body"]["content"])["text"]
+    assert body.startswith(f'<at user_id="ou_c1n2a3"></at> {A} → {C}\n\nprobe result')
+
+    # 2. Pre-verified peer slash reply (verified_at=True) needs neither members list nor extra GET
+    monkeypatch.setattr(feishu_rest, "api", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no extra GET")))
+    slash_route = {"kind": "a2a", "peer": C, "mid": "om_cmd_99", "dest": "oc_personal",
+                   "at": "ou_c1n2a3", "verified_at": True}
+    res = asyncio.run(bridge._deliver_peer_result(A, "account ok", slash_route, "answer",
+                                                  {"fragment_id": "peer-command:test:om_cmd_99"}))
+    assert res["ok"] is True
+    assert len(wire.sent) == 2
+    assert json.loads(wire.sent[1]["body"]["content"])["text"].startswith(
+        f'<at user_id="ou_c1n2a3"></at> {A} → {C}\n\naccount ok')
+
+    # 3. Counterexample: mismatched sender app_id must NOT reuse incoming route["at"]
+    monkeypatch.setattr(feishu_rest, "api", lambda method, url, token=None: {
+        "code": 0,
+        "data": {"items": [{
+            "message_id": "om_spoof",
+            "chat_id": "oc_personal",
+            "deleted": False,
+            "sender": {"sender_type": "app", "id": "cli_other", "id_type": "app_id"},
+        }]},
+    })
+    assert bridge._verified_same_tenant_reply_route(
+        A, {"kind": "a2a", "peer": C, "mid": "om_spoof", "dest": "oc_personal", "at": "ou_spoof"}
+    ) is None
+
