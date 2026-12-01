@@ -39,6 +39,7 @@ MANAGED_SKILL_SOURCES = (
     PROACTIVE_SKILL_SOURCE,
     BROWSER_AUTH_SKILL_SOURCE,
     PROJECT_ROOT / ".agents" / "skills" / "link16-file-check",
+    PROJECT_ROOT / ".agents" / "skills" / "link16-table-review",
 )
 SKILL_MANIFEST = ".link16-skill-install.json"
 SKILL_MANAGED_BY = "link16-agent-infra"

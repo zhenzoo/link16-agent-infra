@@ -101,6 +101,8 @@ class ProfileBootstrapTests(unittest.TestCase):
             self.assertTrue((home / ".agents" / "skills" / "link16-browser-auth" / "SKILL.md").is_file())
             self.assertTrue((home / ".claude-personal" / "skills" / "link16-file-check" / "SKILL.md").is_file())
             self.assertTrue((home / ".agents" / "skills" / "link16-file-check" / "SKILL.md").is_file())
+            self.assertTrue((home / ".claude-personal" / "skills" / "link16-table-review" / "SKILL.md").is_file())
+            self.assertTrue((home / ".agents" / "skills" / "link16-table-review" / "SKILL.md").is_file())
             hooks = json.loads((home / ".codex-personal" / "hooks.json").read_text(encoding="utf-8"))
             self.assertEqual(set(hooks["hooks"]), {"Stop", "PreToolUse", "PostToolUse", "UserPromptSubmit"})
             bashrc = (home / ".bashrc").read_text(encoding="utf-8")

@@ -1,0 +1,242 @@
+"""Positive, counterexample, CLI, and integration tests for SOP-153 table_review_lint."""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "feishu"))
+import file_verification as fv  # noqa: E402
+import table_review_lint as trl  # noqa: E402
+import zero_seat_guard as zsg  # noqa: E402
+
+SKILL_CHECK = ROOT / ".agents" / "skills" / "link16-table-review" / "check.py"
+
+VALID_CSS = """
+.review-banner{background:#fffbf0;border-left:4px solid #c97a00}
+.diff-legend{display:flex}
+.diff-old{background:#f7f8fa;color:#646a73}
+.diff-new{background:#fff3c4;color:#2b2100;box-shadow:inset 3px 0 #c97a00}
+.diff-tag{font-weight:700}
+tr.diff-row-add>td{background:#e6f7ec}
+.diff-badge-add{background:#1f8a4c;color:#fff}
+tr.diff-row-del>td{background:#ffecec}
+.diff-del-text{text-decoration:line-through}
+.diff-del-note{font-size:12px}
+.diff-badge-del{background:#d93025;color:#fff}
+"""
+
+VALID_HTML = f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>PRD 示例评审稿</title>
+<style>{VALID_CSS}</style></head><body>
+<section id="changes-20261201" class="review-banner">
+  <h2>2026-12-01 本地评审标注稿（待确认后同步线上）</h2>
+  <p>依据 11/30 评审会议逐字稿原位标出改动。</p>
+  <div class="diff-legend">
+    <span class="diff-chip">修改格：上旧下新，暖黄高亮</span>
+    <span class="diff-chip">新增行：绿色高亮</span>
+    <span class="diff-chip">删减行：红色高亮加删除线</span>
+  </div>
+  <ul>
+    <li><a href="#feature-2-1-1">2.1.1 分辨率与帧率</a> 补全 4K30 明确像素。</li>
+    <li><a href="#feature-5-1-1">5.1.1 录制规格</a> 新增代理行并删减重复行。</li>
+  </ul>
+</section>
+<table>
+  <tr>
+    <td id="feature-2-1-1">2.1.1 分辨率与帧率</td>
+    <td class="cell-diff">
+      <div class="diff-old"><span class="diff-tag">原</span>开启 EIS：最高 4K 30FPS</div>
+      <div class="diff-new"><span class="diff-tag">新</span>开启 EIS：最高 4K 30fps（3840×2160）</div>
+    </td>
+  </tr>
+  <tr>
+    <td id="feature-5-1-1" rowspan="3">5.1.1 录制规格</td>
+    <td><div class="diff-inline-box"><div class="diff-old"><span class="diff-tag">原</span>4K30 录制</div><div class="diff-new"><span class="diff-tag">新</span>4K30（3840×2160）录制</div></div></td>
+  </tr>
+  <tr class="diff-row-add">
+    <td><span class="diff-badge-add">新增</span>代理流固定 1080P 30fps</td>
+  </tr>
+  <tr class="diff-row-del">
+    <td><span class="diff-badge-del">删减</span><span class="diff-del-text">直播推流 1080P60</span><span class="diff-del-note">去重：已归口第 7 章</span></td>
+  </tr>
+</table>
+</body></html>
+"""
+
+VALID_CHAT = """**第 2 / 5 / 7 章评审修改对照单（1/1）**
+
+1. **【修改｜2.1.1 分辨率与帧率】**
+   - 旧：开启 EIS：最高 4K 30FPS。
+   - 新：开启 EIS：最高 4K 30fps（3840×2160）。
+   - 依据：11/30 评审逐字稿 00:14:20–00:16:05。
+2. **【新增｜5.1.1 代理码流】**
+   - 新增：设备端拼接加裁剪框单路输出 1080P30（1920×1080）。
+   - 依据：11/30 评审会议拍板原话。
+3. **【修改｜5.1.4 停录收尾（验收列）】**
+   - E新：【主人验收】正常与卡满停录均正常封尾、文件完整可播。
+   - 依据：11/30 逐字稿 01:39:25–01:40:00。
+4. **【删减/合并｜5.1.1 重复直播规格】**
+   - 原文：直播推流 1080P60（已删除线标注）。
+   - 原因与依据：与 7.1.1 重复，依会议纪要统一归口第 7 章。
+
+### 待拍板未决点
+- 单段自动分段上限（32GB 或 64GB）待调研结论后拍板。
+"""
+
+
+def test_valid_review_html_passes_with_self_report_trio():
+    res = trl.check_html(VALID_HTML, require=True, source_label="valid.html")
+    assert res["ok"] is True, res["issues"]
+    assert res["issues"] == []
+    assert res["stats"] == {
+        "banners": 1,
+        "cell_diffs": 2,
+        "row_adds": 1,
+        "row_dels": 1,
+        "banner_anchors": 2,
+    }
+    for key in ("covers", "caught", "judge"):
+        assert res[key].strip()
+
+
+def test_clean_non_review_html_passes_auto_but_fails_when_required():
+    plain = "<!doctype html><html><body><table><tr><td id='a'>普通表格</td><td>内容</td></tr></table></body></html>"
+    assert trl.check_html(plain, require=False)["ok"] is True
+    req = trl.check_html(plain, require=True)
+    assert req["ok"] is False
+    assert any("HTML.NO_REVIEW_STYLE" in x for x in req["issues"])
+
+
+def test_counterexample_missing_old_text_in_cell_diff_is_caught():
+    bad = VALID_HTML.replace('<div class="diff-old"><span class="diff-tag">原</span>开启 EIS：最高 4K 30FPS</div>', "")
+    res = trl.check_html(bad, require=True)
+    assert res["ok"] is False
+    assert any("HTML.MOD_MISSING_OLD" in x for x in res["issues"])
+
+
+def test_counterexample_missing_yellow_highlight_css_is_caught():
+    bad = VALID_HTML.replace("background:#fff3c4;", "background:#ffffff;")
+    res = trl.check_html(bad, require=True)
+    assert res["ok"] is False
+    assert any("HTML.NO_YELLOW_HIGHLIGHT" in x for x in res["issues"])
+
+
+def test_counterexample_identical_old_and_new_is_caught():
+    bad = VALID_HTML.replace(
+        '<div class="diff-new"><span class="diff-tag">新</span>开启 EIS：最高 4K 30fps（3840×2160）</div>',
+        '<div class="diff-new"><span class="diff-tag">新</span>开启 EIS：最高 4K 30FPS</div>',
+    )
+    res = trl.check_html(bad, require=True)
+    assert res["ok"] is False
+    assert any("HTML.MOD_IDENTICAL" in x for x in res["issues"])
+
+
+def test_counterexample_broken_anchor_and_silent_naked_edit_are_caught():
+    broken = VALID_HTML.replace('href="#feature-2-1-1"', 'href="#feature-9-9-9"')
+    res1 = trl.check_html(broken, require=True)
+    assert res1["ok"] is False
+    assert any("HTML.ANCHOR_BROKEN" in x for x in res1["issues"])
+
+    # Banner lists #feature-2-1-1, but author silently replaced cell text without .cell-diff.
+    naked = VALID_HTML.replace(
+        '<td class="cell-diff">\n      <div class="diff-old"><span class="diff-tag">原</span>开启 EIS：最高 4K 30FPS</div>\n      <div class="diff-new"><span class="diff-tag">新</span>开启 EIS：最高 4K 30fps（3840×2160）</div>\n    </td>',
+        "<td>开启 EIS：最高 4K 30fps（3840×2160）</td>",
+    )
+    res2 = trl.check_html(naked, require=True)
+    assert res2["ok"] is False
+    assert any("HTML.ANCHOR_NO_DIFF" in x for x in res2["issues"])
+
+
+def test_counterexample_deleted_row_missing_strikethrough_or_text_is_caught():
+    bad_no_text = VALID_HTML.replace('<span class="diff-del-text">直播推流 1080P60</span>', "")
+    res1 = trl.check_html(bad_no_text, require=True)
+    assert res1["ok"] is False
+    assert any("HTML.DEL_NO_TEXT" in x for x in res1["issues"])
+
+    bad_no_strike = VALID_HTML.replace("text-decoration:line-through", "color:#999")
+    res2 = trl.check_html(bad_no_strike, require=True)
+    assert res2["ok"] is False
+    assert any("HTML.NO_STRIKETHROUGH" in x for x in res2["issues"])
+
+
+def test_valid_chat_comparison_passes_with_text_lint():
+    res = trl.check_chat(VALID_CHAT, with_text_lint=True, source_label="valid_chat.md")
+    assert res["ok"] is True, res["issues"]
+    assert res["items_checked"] == 4
+    for key in ("covers", "caught", "judge"):
+        assert res[key].strip()
+
+
+def test_chat_counterexamples_catch_missing_diff_basis_or_numbering():
+    prose_only = "本轮已经更新了第 2 章与第 5 章全部表格，请查看 HTML。"
+    r0 = trl.check_chat(prose_only)
+    assert r0["ok"] is False
+    assert any("CHAT.TOO_FEW_ITEMS" in x for x in r0["issues"])
+
+    missing_diff = "1. **【修改｜2.1.1 分辨率】**\n   - 已按最新要求更新完成。\n   - 依据：11/30 评审会议。\n"
+    r1 = trl.check_chat(missing_diff)
+    assert r1["ok"] is False
+    assert any("CHAT.MOD_MISSING_DIFF" in x for x in r1["issues"])
+
+    missing_basis = "1. **【修改｜2.1.1 分辨率】**\n   - 旧：4K30。\n   - 新：4K30（3840×2160）。\n"
+    r2 = trl.check_chat(missing_basis)
+    assert r2["ok"] is False
+    assert any("CHAT.MISSING_BASIS" in x for x in r2["issues"])
+
+    del_no_old = "1. **【删减｜5.1.1 重复行】**\n   - 依据：11/30 会议去重。\n"
+    r3 = trl.check_chat(del_no_old)
+    assert r3["ok"] is False
+    assert any("CHAT.DEL_MISSING_OLD" in x for x in r3["issues"])
+
+
+def test_file_verification_auto_triggers_table_review_lint_on_review_html(tmp_path):
+    bad_html = tmp_path / "review.html"
+    bad_html.write_text(
+        VALID_HTML.replace('<div class="diff-old"><span class="diff-tag">原</span>开启 EIS：最高 4K 30FPS</div>', ""),
+        encoding="utf-8",
+    )
+    res = fv.verify_file(bad_html)
+    assert any("HTML.MOD_MISSING_OLD" in x for x in res["issues"])
+    assert res["table_review_lint"]["ok"] is False
+
+
+def test_portable_skill_check_cli_and_zero_seat_allowlist(tmp_path):
+    draft = tmp_path / "reply.md"
+    draft.write_text(VALID_CHAT, encoding="utf-8")
+    env = os.environ.copy()
+    env["LINK16_AGENT_INFRA_ROOT"] = str(ROOT)
+    proc = subprocess.run(
+        [sys.executable, str(SKILL_CHECK), "chat", str(draft), "--with-text-lint", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["items_checked"] == 4
+
+    # 0-seat orchestrator must be allowed to lint its own comparison drafts.
+    guard_res = zsg.evaluate_tool_call(
+        "tb26-baseball",
+        "run_command",
+        {"CommandLine": f'python feishu/table_review_lint.py chat "{draft}" --with-text-lint'},
+        zero_seats={"tb26-baseball"},
+    )
+    assert guard_res["allow"] is True
+
+
+def test_real_prd124_benchmark_when_available():
+    prd124 = Path(r"C:\410_VibeCoding\OBSBOT\OBSBOT-baseball\docs\PRD-124-tc101s-camera-body.html")
+    if not prd124.is_file():
+        pytest.skip("local PRD-124 benchmark not present on this machine")
+    res = trl.check_html(prd124.read_text(encoding="utf-8-sig"), require=True, source_label=str(prd124))
+    assert res["ok"] is True, res["issues"]
+    assert res["stats"]["banners"] >= 1
+    assert res["stats"]["cell_diffs"] >= 1

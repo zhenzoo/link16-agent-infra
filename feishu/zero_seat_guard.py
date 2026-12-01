@@ -90,6 +90,7 @@ ALLOWED_COORD_SCRIPTS = frozenset({
     "release-workbench-increment.py",
     "accept-timeline.py",
     "text_lint.py",
+    "table_review_lint.py",
     "open_local.py",
     "zero_seat_guard.py",
 })

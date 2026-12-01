@@ -193,11 +193,18 @@ def verify_file(path, contract=None, baseline=None, online=None, local_only=Fals
         contract = next((p for parent in path.resolve().parents
                          if (p:=parent/"scripts"/"verification"/(path.stem+".json")).is_file()), None)
     result = dict(file=str(path), issues=issues, existing=inherited)
+    if fmt == "html":
+        from table_review_lint import check_html as check_review_html, has_review_diff_markers
+        if has_review_diff_markers(source):
+            review_res = check_review_html(source, require=False, source_label=str(path))
+            issues.extend(review_res["issues"])
+            result["table_review_lint"] = {"ok": review_res["ok"], "stats": review_res["stats"]}
     if not contract:
         if online or local_only:
             raise ValueError("此文件缺少登记的章节验收合同")
         issues.extend(heading_issues(source, fmt))
-        result["scope"] = "文字与显式编号标题"
+        result["issues"] = list(dict.fromkeys(issues))
+        result["scope"] = "文字与显式编号标题" + ("＋评审改动样式" if "table_review_lint" in result else "")
         return result
     if fmt != "html":
         raise ValueError("章节表合同须使用有编号的正式 HTML")
