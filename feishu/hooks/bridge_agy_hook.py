@@ -29,6 +29,7 @@ for _p in (str(FEISHU_DIR), str(HOOKS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import agy_auto_continue  # noqa: E402
 import agy_events  # noqa: E402
 import bridge_env  # noqa: E402
 import bridge_inbox  # noqa: E402
@@ -129,6 +130,7 @@ def _save_stop_cursor(
     user_step: int,
     answer_step: int | None = None,
     turn_key: str | None = None,
+    termination_reason: str | None = None,
 ) -> None:
     payload: dict = {
         "conversation_id": str(cid),
@@ -139,6 +141,8 @@ def _save_stop_cursor(
         payload["answer_step"] = answer_step
     if turn_key:
         payload["turn_key"] = turn_key
+    if termination_reason:
+        payload["termination_reason"] = str(termination_reason)
     try:
         bridge_injection.atomic_write_json(_stop_cursor_path(sd, bot), payload)
     except OSError:
@@ -155,7 +159,16 @@ def _handle_pre_invocation(sd: Path, bot: str, inp: dict) -> None:
     cid = str(inp.get("conversationId") or "")
     bridge_inbox.confirm_prompt(sd, bot, prompt, cid or None)
     route = turn_delivery_guard.route_from_prompt(prompt)
-    if not prompt:
+    restored_route = agy_auto_continue.on_new_user_turn(
+        sd,
+        bot,
+        conversation_id=cid,
+        prompt=prompt,
+        has_explicit_route=("[飞书" in prompt),
+    )
+    if restored_route:
+        route = restored_route
+    elif not prompt:
         # A task notification may wake the same conversation without a user
         # envelope. Carry its pinned destination, including peer reply metadata.
         previous = turn_delivery_guard.read_route(sd, bot)
@@ -318,14 +331,72 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
             agy_events.strip_user_wrappers(inp.get("lastUserInput"))
         )
     )
+    cur_user_step = agy_events.current_user_step(tp)
     prev_cursor = _read_stop_cursor(sd, bot)
     same_user_turn = False
     after_step = None
     if cid and prev_cursor and str(prev_cursor.get("conversation_id") or "") == cid:
-        if prev_cursor.get("user_step") == agy_events.current_user_step(tp):
+        if prev_cursor.get("user_step") == cur_user_step:
             same_user_turn = True
             if isinstance(prev_cursor.get("answer_step"), int):
                 after_step = prev_cursor["answer_step"]
+
+    retry_summary = None
+    err_text = str(inp.get("error") or "")
+    if term_reason == "ERROR":
+        err_info = agy_events.classify_error(err_text, transcript_path=tp)
+        step_for_retry = cur_user_step if isinstance(cur_user_step, int) else 0
+        if err_info["recoverable"]:
+            if agy_auto_continue.bridge_supports_auto_continue(sd, bot):
+                decision = agy_auto_continue.on_transient_error(
+                    sd,
+                    bot,
+                    conversation_id=cid,
+                    user_step=step_for_retry,
+                    route=public_route,
+                    turn_key=turn_key or None,
+                    workline_gate=(active_route or {}).get("workline_gate")
+                    if isinstance(active_route, dict)
+                    else None,
+                    error_code=err_info["code"],
+                    error_summary=err_info["summary"],
+                )
+                if decision["action"] in {"retry", "duplicate"}:
+                    if cid:
+                        _save_stop_cursor(
+                            sd,
+                            bot,
+                            cid,
+                            step_for_retry,
+                            turn_key=turn_key or None,
+                            termination_reason=term_reason,
+                        )
+                    _emit({"decision": "stop"})
+                    return
+                retry_summary = agy_auto_continue.format_exhausted_summary(
+                    attempts=int(decision.get("attempts") or agy_auto_continue.MAX_RETRIES),
+                    max_retries=int(decision.get("max_retries") or agy_auto_continue.MAX_RETRIES),
+                    summary=err_info["summary"],
+                )
+                if isinstance(decision.get("route"), dict):
+                    public_route = decision["route"]
+            else:
+                retry_summary = agy_auto_continue.format_no_bridge_cap_summary(
+                    summary=err_info["summary"],
+                )
+        else:
+            agy_auto_continue.record_hard_error(
+                sd,
+                bot,
+                conversation_id=cid,
+                user_step=step_for_retry,
+                error_code=err_info["code"],
+                error_summary=err_info["summary"],
+            )
+            if err_info["kind"] == "hard_error":
+                retry_summary = agy_auto_continue.format_hard_error_summary(
+                    summary=err_info["summary"],
+                )
 
     user_step, answer = agy_events.build_answer_record(
         tp,
@@ -334,6 +405,8 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
         route=public_route,
         turn_key=turn_key or None,
         after_step=after_step,
+        error_text=err_text or None,
+        retry_summary=retry_summary,
     )
     answer_step = answer.get("answer_step")
     if cid and same_user_turn:
@@ -355,6 +428,8 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
 
     try:
         _append_outbox(sd, bot, answer)
+        if term_reason in {"", "NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "INJECTED_RESPONSE"} and answer.get("has_new_content"):
+            agy_auto_continue.on_success(sd, bot, conversation_id=cid)
         if cid:
             _save_stop_cursor(
                 sd,
@@ -363,6 +438,7 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
                 user_step,
                 answer_step=answer_step if isinstance(answer_step, int) else None,
                 turn_key=turn_key or None,
+                termination_reason=term_reason,
             )
         if turn_key:
             turn_delivery_guard.compare_and_clear(sd, bot, turn_key)

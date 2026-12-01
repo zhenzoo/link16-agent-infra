@@ -32,6 +32,92 @@ _TRAILING_META_RE = re.compile(
     re.DOTALL,
 )
 
+# Hard-error deny rules run FIRST so auth/quota/policy/crash failures never auto-retry.
+_HARD_ERROR_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "auth_or_eligibility",
+        re.compile(
+            r"(?:eligibility\s+check\s+failed|oauth2?|/userinfo\b|not\s+logged\s+in|"
+            r"sign\s+in\s+with\s+google|authentication_error|unauthenticated|"
+            r"unauthorized|invalid_grant|token\s+expired|\b401\b|\b403\b|"
+            r"\bforbidden\b|permission\s+denied)",
+            re.IGNORECASE,
+        ),
+        "认证、权限或资格校验失败",
+    ),
+    (
+        "quota_or_rate_limit",
+        re.compile(
+            r"(?:quota\s+exceeded|insufficient\s+quota|resource_exhausted|"
+            r"rate[_\s-]?limit|too\s+many\s+requests|\b429\b|billing)",
+            re.IGNORECASE,
+        ),
+        "额度耗尽或限流受限",
+    ),
+    (
+        "policy_or_budget",
+        re.compile(
+            r"(?:invalid_argument|invalid_prompt|policy\s+violation|safety\s+block|"
+            r"content\s+filter|token\s+budget|context[_\s]length|maximum\s+context|"
+            r"bad\s+request|\b400\b)",
+            re.IGNORECASE,
+        ),
+        "请求参数、策略或上下文超限",
+    ),
+    (
+        "runtime_crash",
+        re.compile(
+            r"(?:panic:|segmentation\s+fault|out\s+of\s+memory|\boom\b|signal:\s*killed)",
+            re.IGNORECASE,
+        ),
+        "运行进程异常崩溃",
+    ),
+)
+
+# Transient upstream network blip allow rules (evaluated ONLY after hard-error deny list).
+_TRANSIENT_NETWORK_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "agy_network_banner",
+        re.compile(r"there\s+was\s+a\s+network\s+issue\s+connecting\s+to\s+the\s+server", re.IGNORECASE),
+        "上游服务瞬时网络抖动",
+    ),
+    (
+        "tls_handshake_timeout",
+        re.compile(r"(?:tls\s+handshake\s+timeout|remote\s+error:\s*tls)", re.IGNORECASE),
+        "上游连接 TLS 握手超时",
+    ),
+    (
+        "stream_transport_eof",
+        re.compile(
+            r"(?:streamGenerateContent|API\s+error\s*\(attempt\s+\d+\)).{0,240}"
+            r"(?:\bEOF\b|timeout|connection\s+reset|broken\s+pipe|wsarecv|wsasend|"
+            r"dial\s+tcp|no\s+such\s+host|502|503|504|unavailable|bad\s+gateway|service\s+unavailable)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+        "上游流式接口瞬时断连（EOF/超时）",
+    ),
+    (
+        "transport_reset_or_timeout",
+        re.compile(
+            r"(?:unexpected\s+eof|connection\s+reset\s+by\s+peer|broken\s+pipe|"
+            r"i/o\s+timeout|context\s+deadline\s+exceeded|http2:\s*(?:client\s+connection\s+lost|server\s+sent\s+goaway)|"
+            r"502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout|"
+            r"dial\s+tcp[^\r\n]{0,120}(?:timeout|reset|refused|no\s+such\s+host))",
+            re.IGNORECASE,
+        ),
+        "上游连接瞬时超时或重置",
+    ),
+)
+
+_TERMINAL_STOP_REASONS = frozenset({
+    "ERROR",
+    "USER_CANCELED",
+    "MAX_INVOCATIONS",
+    "MAX_FORCED_INVOCATIONS",
+    "MAX_TOKEN_BUDGET_EXCEEDED",
+    "TERMINAL_CUSTOM_HOOK",
+})
+
 # Canonical Antigravity CLI tool name -> (tool_family, display program).
 _TOOLS = {
     "read_file": ("read", "读取"),
@@ -330,6 +416,70 @@ def build_progress_record(
     return record
 
 
+def latest_turn_error(transcript_path: str | Path | None) -> str:
+    """Return the latest ``ERROR_MESSAGE`` string in the current user turn slice, if any."""
+    if not transcript_path:
+        return ""
+    rows = load_transcript(transcript_path)
+    _user_step, turn_rows = _current_turn_slice(rows)
+    for _line_no, rec in reversed(turn_rows):
+        if rec.get("type") == "ERROR_MESSAGE":
+            err = str(rec.get("error") or rec.get("content") or "").strip()
+            if err:
+                return err
+    return ""
+
+
+def classify_error(
+    error_text: str | None = None,
+    *,
+    transcript_path: str | Path | None = None,
+    screen_text: str | None = None,
+) -> dict:
+    """Classify an Antigravity CLI turn error into recoverable transient network vs hard error.
+
+    Hard-error rules (auth/OAuth/eligibility, quota/429, policy/budget, process crash)
+    ALWAYS take precedence over transient transport patterns so non-recoverable errors
+    never trigger auto-continue. Returned ``summary`` is strictly a sanitized category
+    label (never leaks raw tokens, URLs, or exception traces).
+    """
+    parts = [
+        str(error_text or "").strip(),
+        latest_turn_error(transcript_path) if transcript_path else "",
+        str(screen_text or "").strip(),
+    ]
+    combined = "\n".join(p for p in parts if p)
+    if not combined:
+        return {
+            "kind": "unknown_error",
+            "recoverable": False,
+            "code": "empty",
+            "summary": "未知运行错误",
+        }
+    for code, pattern, summary in _HARD_ERROR_RULES:
+        if pattern.search(combined):
+            return {
+                "kind": "hard_error",
+                "recoverable": False,
+                "code": code,
+                "summary": summary,
+            }
+    for code, pattern, summary in _TRANSIENT_NETWORK_RULES:
+        if pattern.search(combined):
+            return {
+                "kind": "transient_network",
+                "recoverable": True,
+                "code": code,
+                "summary": summary,
+            }
+    return {
+        "kind": "unknown_error",
+        "recoverable": False,
+        "code": "unclassified",
+        "summary": "未知运行错误",
+    }
+
+
 def build_answer_record(
     transcript_path: str | Path | None,
     *,
@@ -338,6 +488,8 @@ def build_answer_record(
     route: dict | None = None,
     turn_key: str | None = None,
     after_step: int | None = None,
+    error_text: str | None = None,
+    retry_summary: str | None = None,
 ) -> tuple[int, dict]:
     """Extract the final public answer for the current turn from transcript.
 
@@ -375,12 +527,18 @@ def build_answer_record(
 
     reason = str(termination_reason or "").strip().upper()
     joined = "\n\n".join(final_parts).strip()
+    err_info = None
     if reason in {"", "NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "INJECTED_RESPONSE"} and joined:
         answer_text = joined + "\n\n---\n✅ 已完成"
     elif reason == "USER_CANCELED":
         answer_text = "⏹ Antigravity 本轮已取消。"
     elif reason == "ERROR":
-        answer_text = "⚠️ Antigravity 本轮执行出错，未完成。"
+        err_info = classify_error(error_text, transcript_path=transcript_path)
+        note = str(retry_summary or "").strip()
+        if note:
+            answer_text = f"⚠️ Antigravity 本轮执行出错（{note}），未完成。"
+        else:
+            answer_text = "⚠️ Antigravity 本轮执行出错，未完成。"
     elif reason in {"MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS"}:
         answer_text = "⚠️ Antigravity 已达到本轮最大调用步数上限，未完成。"
     elif reason == "MAX_TOKEN_BUDGET_EXCEEDED":
@@ -400,6 +558,12 @@ def build_answer_record(
         "text": answer_text,
         "ts": int(time.time()),
     }
+    if reason:
+        record["termination_reason"] = reason
+    if err_info:
+        record["error_kind"] = err_info["kind"]
+        record["recoverable_network"] = err_info["recoverable"]
+        record["error_code"] = err_info["code"]
     if route:
         record["route"] = deepcopy(route)
     if turn_key:
@@ -407,20 +571,32 @@ def build_answer_record(
     return user_step, record
 
 
-def activity_from_transcript(transcript_path: str | Path) -> dict:
-    """Compute Watchdog R8 live activity strictly from structured transcript rows."""
+def activity_from_transcript(
+    transcript_path: str | Path,
+    *,
+    stop_cursor: dict | None = None,
+    conversation_id: str | None = None,
+) -> dict:
+    """Compute Watchdog R8 live activity strictly from structured transcript rows.
+
+    When ``stop_cursor`` confirms that the Stop hook already fired with a
+    terminal reason (such as ``ERROR`` or ``USER_CANCELED``) for the latest
+    ``USER_INPUT`` step, report ``idle`` rather than staying falsely ``active``.
+    """
     path = Path(transcript_path)
     if not path.is_file():
         raise FileNotFoundError(str(path))
     rows = _read_jsonl(path)
     key = None
+    cur_user_step: int | None = None
     ended = True
     pending: list[str] = []
     for line_no, rec in rows:
         kind = rec.get("type")
         if kind == "USER_INPUT":
             step = rec.get("step_index")
-            key = (path.name, step if isinstance(step, int) else line_no)
+            cur_user_step = step if isinstance(step, int) else line_no
+            key = (path.name, cur_user_step)
             ended = False
             pending = []
         elif kind == "PLANNER_RESPONSE":
@@ -433,6 +609,20 @@ def activity_from_transcript(transcript_path: str | Path) -> dict:
                 ended = True
         elif kind == "GENERIC" and pending:
             pending.pop(0)
+    if not ended and isinstance(stop_cursor, dict) and cur_user_step is not None:
+        stop_reason = str(stop_cursor.get("termination_reason") or "").strip().upper()
+        stop_cid = str(stop_cursor.get("conversation_id") or "")
+        cid_ok = (not conversation_id) or (not stop_cid) or (stop_cid == str(conversation_id))
+        if (
+            cid_ok
+            and stop_cursor.get("user_step") == cur_user_step
+            and stop_reason in _TERMINAL_STOP_REASONS
+        ):
+            return {
+                "state": "idle",
+                "key": None,
+                "reason": f"当前回合已终止（{stop_reason}），等待续跑或下一步指令",
+            }
     if key is None or ended:
         return {"state": "idle", "key": None, "reason": "回合已结束，等待下一步指令"}
     if "ask_question" in pending:

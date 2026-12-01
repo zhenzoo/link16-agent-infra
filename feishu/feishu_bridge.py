@@ -119,6 +119,7 @@ import bridge_process
 import kimi_process
 import bridge_injection  # noqa: E402  (桥/cron/watchdog/注册监督器跨进程共享注入锁)
 import a2a_delivery_guard  # noqa: E402  (四平台 A2A 防漏收：注入失败/退回空框自动回源告警与回址保底)
+import agy_auto_continue  # noqa: E402  (Antigravity 瞬时网络抖动有界自动原位续跑)
 import bridge_inbound  # noqa: E402  (accepted inbound 先于 slash/session 持久化)
 import bridge_inbox  # noqa: E402
 import bridge_control  # noqa: E402
@@ -1987,6 +1988,7 @@ def ensure_session(bot):
 
 def _close_session_unlocked(bot):
     """Capture old ownership before wmux can discard the parent shell."""
+    agy_auto_continue.clear(STATE_DIR, bot["name"], reason="close")
     rec = load_session(bot["name"]) or {}
     is_kimi = rec.get("agent") == "kimi" or agent_runtime.runtime_name(bot) == "kimi"
     has_kimi = is_kimi or bridge_injection.lock_path(STATE_DIR, "kimi-worker", bot["name"]).exists()
@@ -3156,6 +3158,91 @@ async def _deliver_routed_plain(bot, bot_name, text, route, purpose, fragment, r
         return {"ok": False, "message_id": None}
 
 
+async def _execute_agy_auto_continue_once(bot, bname, msg_lock, route_to_dest):
+    """Execute one due bounded Antigravity in-place ``继续`` recovery step, if any.
+
+    Serialized with ``msg_lock`` so auto-continue never races with incoming
+    Feishu messages, ``/stop``, or ``/close``. Emits an honest error notice to
+    the pinned route if the retry expired, the session closed, or injection
+    failed.
+    """
+    if agent_runtime.runtime_name(bot) != "agy":
+        return None
+    if agy_auto_continue.peek_due_retry(STATE_DIR, bname) is None:
+        return None
+    async with msg_lock:
+        if agent_runtime.runtime_name(bot) != "agy":
+            agy_auto_continue.clear(STATE_DIR, bname, reason="runtime_changed")
+            return None
+        due = agy_auto_continue.claim_due_retry(STATE_DIR, bname)
+        if not due:
+            return None
+        attempt = int(due.get("attempts") or 1)
+        max_retries = int(due.get("max_retries") or agy_auto_continue.MAX_RETRIES)
+        summary = str(due.get("error_summary") or "瞬时网络抖动")
+        route = due.get("route") if isinstance(due.get("route"), dict) else {"kind": "p2a"}
+        root_turn_key = str(due.get("root_turn_key") or "")
+        cid = str(due.get("conversation_id") or "")
+
+        async def _notify_abort(reason_text):
+            notice = agy_auto_continue.format_dispatch_failed_notice(
+                attempt=attempt, max_retries=max_retries, summary=summary, reason=reason_text,
+            )
+            await _deliver_routed_new(bot, bname, notice, route, "answer", None, route_to_dest)
+            if root_turn_key:
+                turn_delivery_guard.compare_and_clear(STATE_DIR, bname, root_turn_key)
+
+        if due.get("kind") == "stale":
+            blog(bname, f"⚠️ AGY 自动续跑已超时过期（第 {attempt}/{max_retries} 次），改发回执")
+            await _notify_abort("桥重启或延迟过久，自动续跑窗口已过期")
+            return "stale"
+
+        rec = load_session(bname) or {}
+        reusable, _ws_present, why = await asyncio.to_thread(_reuse_check, bot, rec)
+        if not reusable:
+            agy_auto_continue.mark_dispatch_failed(STATE_DIR, bname, reason=why or "会话不可复用")
+            blog(bname, f"⚠️ AGY 自动续跑中止：会话不可复用（{why}）")
+            await _notify_abort(why or "会话已关闭")
+            return "session_dead"
+
+        act = await asyncio.to_thread(bridge_activity.read_activity, STATE_DIR, bot)
+        if act.get("state") == "active":
+            agy_auto_continue.mark_superseded(STATE_DIR, bname, reason="already_active")
+            blog(bname, "ℹ️ AGY 会话已恢复活跃，跳过本次自动续跑注入")
+            return "superseded"
+
+        try:
+            ok = await asyncio.to_thread(
+                _inject, rec["pty"], rec["workspace_id"], agy_auto_continue.CONTINUE_TEXT, runtime_bot=bot,
+            )
+        except bridge_inbox.InputSurfaceUnavailable as exc:
+            if agy_auto_continue.requeue_surface_busy(STATE_DIR, bname, conversation_id=cid):
+                blog(bname, f"⏳ AGY 输入框暂未就绪，稍后重试原位续跑（{str(exc)[:80]}）")
+                return "requeued"
+            agy_auto_continue.mark_dispatch_failed(STATE_DIR, bname, reason=str(exc))
+            blog(bname, f"⚠️ AGY 自动续跑放弃：输入框持续不可用（{str(exc)[:100]}）")
+            await _notify_abort(str(exc)[:100])
+            return "failed"
+        except Exception as exc:  # noqa: BLE001
+            agy_auto_continue.mark_dispatch_failed(STATE_DIR, bname, reason=str(exc))
+            blog(bname, f"⚠️ AGY 自动续跑注入异常：{type(exc).__name__}: {str(exc)[:100]}")
+            await _notify_abort(str(exc)[:100] or type(exc).__name__)
+            return "failed"
+
+        if not ok:
+            agy_auto_continue.mark_dispatch_failed(STATE_DIR, bname, reason="回车校验未确认提交")
+            blog(bname, f"⚠️ AGY 第 {attempt}/{max_retries} 次自动续跑卡在输入框，已停止自动重试")
+            await _notify_abort("「继续」卡在输入框未提交")
+            return "failed"
+
+        blog(
+            bname,
+            f"🔁 AGY 瞬时网络抖动已自动原位续跑（第 {attempt}/{max_retries} 次 · "
+            f"退避 {int(float(due.get('delay_sec') or 0))}s · {summary}）",
+        )
+        return "dispatched"
+
+
 # ---------- 外部通道：群名 / 外部真人名字（都 API 源头·绝不硬编码·ARCH-140 §7）----------
 def _group_display(chat_id):
     """chat_id → 群名（名册 groups 段·`via=<群名>` 源头）。查不到回 None。"""
@@ -3467,6 +3554,7 @@ def _run_bot(bot_name=None):
             if cmd == "/clear":
                 durable_inbox.cancel_before(inbound_id)
                 bridge_outbox.pending_clear(str(STATE_DIR), bot["name"])   # 控制命令=撤销投递契约→清账（§2.13·防 doctor 误判重投）
+                agy_auto_continue.clear(STATE_DIR, bot["name"], reason="/clear")
                 session_work.clear(bot["name"], STATE_DIR)                 # 上下文没了=旧工作行作废·回 cwd+ai-title 兜底
                 if not alive:
                     await reply(chat_id, "🛌 没有会话可重置（发句话自动起）"); return
@@ -3478,6 +3566,7 @@ def _run_bot(bot_name=None):
                 _pmark = durable_inbox.last_prompt() or _pend.get("text") or ""
                 durable_inbox.cancel_before(inbound_id)
                 bridge_outbox.pending_clear(str(STATE_DIR), bot["name"])   # B1: /stop=撤销投递契约→清账（防 doctor 误判重投·§2.13·根治「/stop 后又乱重投」）
+                agy_auto_continue.clear(STATE_DIR, bot["name"], reason="/stop")
                 if not alive:
                     await reply(chat_id, "🛌 没有会话可打断"); return
                 if agent_runtime.runtime_name(bot) == 'codex':
@@ -4492,6 +4581,8 @@ def _run_bot(bot_name=None):
             if a2a_delivery_guard.open_requests(STATE_DIR, bname):
                 try:
                     def _check_a2a_open():
+                        if agy_auto_continue.has_active_retry(STATE_DIR, bname):
+                            return []
                         act = bridge_activity.read_activity(STATE_DIR, bot).get("state") or "unknown"
                         obx = bridge_outbox.outbox_path(ad, bname)
                         sz = os.path.getsize(obx) if os.path.exists(obx) else 0
@@ -4629,6 +4720,23 @@ def _run_bot(bot_name=None):
                 except Exception as exc:
                     blog(bname, f'原生接收恢复暂未完成：{str(exc)[:180]}')
         asyncio.create_task(_recover_inbound_receipts())
+
+        async def _watch_agy_auto_continue():
+            last_cap = 0.0
+            try:
+                while not control.stopping():
+                    now_ts = time.time()
+                    if now_ts - last_cap >= 20.0:
+                        agy_auto_continue.touch_bridge_capability(STATE_DIR, bname, now=now_ts)
+                        last_cap = now_ts
+                    try:
+                        await _execute_agy_auto_continue_once(bot, bname, msg_lock, _route_to_dest)
+                    except Exception as exc:  # noqa: BLE001
+                        blog(bname, f'AGY 自动续跑巡检暂未完成：{type(exc).__name__}: {str(exc)[:160]}')
+                    await asyncio.sleep(2)
+            finally:
+                agy_auto_continue.clear_bridge_capability(STATE_DIR, bname)
+        asyncio.create_task(_watch_agy_auto_continue())
 
         wake = asyncio.Event()
         ch.bind_inbox(wake)

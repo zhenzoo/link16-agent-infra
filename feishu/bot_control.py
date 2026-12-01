@@ -57,12 +57,24 @@ _REFUSAL_MARKERS = (
     "没有账号别名",
 )
 _BUSY_MARKERS = (
-    "Running command",
-    "Thought for",
+    "Running command...",
     "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏",
     "⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷",
     "Working (",
     "esc to interrupt",
+)
+
+_LIVE_BUSY_RE = re.compile(
+    r"(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]|esc\s+to\s+interrupt|Working\s*\(|Running\s+command\.{2,})",
+    re.IGNORECASE,
+)
+_FEEDBACK_BAR_RE = re.compile(
+    r"(?:\[1\]\s*Good.*(?:\[2\]\s*Fine|\[0\]\s*Skip)|How\s+was\s+this\s+response\?)",
+    re.IGNORECASE,
+)
+_TRANSIENT_NET_ERR_RE = re.compile(
+    r"there\s+was\s+a\s+network\s+issue\s+connecting\s+to\s+the\s+server",
+    re.IGNORECASE,
 )
 
 
@@ -367,10 +379,44 @@ def parse_account_reply(body: str) -> dict:
 def parse_screen_reply(body: str) -> dict:
     text = (body or "").strip()
     if "现在没有会话" in text:
-        return {"session_state": "cold", "tail": text}
-    if any(marker in text for marker in _BUSY_MARKERS):
-        return {"session_state": "busy", "tail": text[-600:]}
-    return {"session_state": "idle", "tail": text[-600:]}
+        return {
+            "session_state": "cold",
+            "tail": text,
+            "transient_network_error": False,
+            "feedback_prompt": False,
+        }
+    clean = _strip_envelope(text)
+    raw_lines = [
+        ln for ln in clean.splitlines()
+        if ln.strip() and not ln.strip().startswith("```")
+    ]
+    tail_lines = raw_lines[-30:]
+
+    last_live_busy_idx = -1
+    last_feedback_idx = -1
+    last_net_err_idx = -1
+    for idx, line in enumerate(tail_lines):
+        if _LIVE_BUSY_RE.search(line):
+            last_live_busy_idx = idx
+        if _FEEDBACK_BAR_RE.search(line):
+            last_feedback_idx = idx
+        if _TRANSIENT_NET_ERR_RE.search(line):
+            last_net_err_idx = idx
+
+    last_turn_end_idx = max(last_feedback_idx, last_net_err_idx)
+    if last_live_busy_idx > last_turn_end_idx:
+        return {
+            "session_state": "busy",
+            "tail": text[-600:],
+            "transient_network_error": False,
+            "feedback_prompt": False,
+        }
+    return {
+        "session_state": "idle",
+        "tail": text[-600:],
+        "transient_network_error": last_net_err_idx >= 0,
+        "feedback_prompt": last_feedback_idx >= 0,
+    }
 
 
 def inspect_target(sender: str, target: str, *, proactive: bool = False,
@@ -501,6 +547,8 @@ def _print_results(results: list[dict], as_json: bool) -> int:
             extra = ""
             if "current_account" in r:
                 extra = f" · 账号={r.get('current_account')} · 会话={r.get('session_state')}"
+                if r.get("transient_network_error"):
+                    extra += " · ⚠️瞬时网络抖动（可原位发「继续」）"
             elif not r.get("ok"):
                 extra = f" · 卡在 {r.get('failed_step')}: {r.get('reason')}"
             else:

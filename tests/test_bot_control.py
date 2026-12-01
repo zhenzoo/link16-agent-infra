@@ -39,6 +39,50 @@ class BotControlTests(unittest.TestCase):
         self.assertEqual(bot_control.parse_screen_reply("⣾ Running command... 2s")["session_state"], "busy")
         self.assertEqual(bot_control.parse_screen_reply("> ready prompt")["session_state"], "idle")
 
+    def test_parse_screen_reply_treats_agy_feedback_bar_and_network_error_as_idle(self):
+        # Historical Thought/Running lines above Antigravity network error + rating bar must be idle!
+        err_screen = (
+            "```\n"
+            "Thought for 12s\n"
+            "Running command `pytest tests/test_demo.py`\n"
+            "⚠ There was a network issue connecting to the server, please try again.\n"
+            "How was this response? [1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+            "────────────────────────────────────────\n"
+            ">  Auto mode: ... (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "```"
+        )
+        parsed = bot_control.parse_screen_reply(err_screen)
+        self.assertEqual(parsed["session_state"], "idle")
+        self.assertTrue(parsed["transient_network_error"])
+        self.assertTrue(parsed["feedback_prompt"])
+
+        # Normal completed turn with historical Thought for + rating bar must also be idle.
+        done_screen = (
+            "Thought for 6s\n"
+            "已完成检查。\n"
+            "[1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+            "> "
+        )
+        parsed_done = bot_control.parse_screen_reply(done_screen)
+        self.assertEqual(parsed_done["session_state"], "idle")
+        self.assertFalse(parsed_done["transient_network_error"])
+        self.assertTrue(parsed_done["feedback_prompt"])
+
+        # Live spinner AFTER an earlier network error must report busy.
+        resumed_screen = (
+            "⚠ There was a network issue connecting to the server, please try again.\n"
+            "> 继续\n"
+            "⠋ Thinking... (esc to interrupt)\n"
+        )
+        parsed_busy = bot_control.parse_screen_reply(resumed_screen)
+        self.assertEqual(parsed_busy["session_state"], "busy")
+        self.assertFalse(parsed_busy["transient_network_error"])
+
+        # Codex active spinner with prompt below remains busy.
+        codex_busy = "Working (14s • esc to interrupt)\n› "
+        self.assertEqual(bot_control.parse_screen_reply(codex_busy)["session_state"], "busy")
+
     def test_run_sequence_stops_on_refusal_without_sending_next_command(self):
         sent_cmds = []
 

@@ -260,13 +260,27 @@ def _agy_activity(state_dir, name, bot, inspect_tools):
     """Antigravity CLI binds its exact transcriptPath via bridge_agy_hook."""
     import agy_events
 
-    binding = json.loads((Path(state_dir) / f"bridge-agy-session-{name}.json").read_text(encoding="utf-8"))
+    sd = Path(state_dir)
+    binding = json.loads((sd / f"bridge-agy-session-{name}.json").read_text(encoding="utf-8"))
     if binding.get("closed"):
         return {"state": "idle", "key": None, "reason": "Antigravity 会话已关闭"}
     transcript = binding.get("transcript_path")
     if not transcript:
         raise ValueError("会话还没绑定 Antigravity transcript")
-    return agy_events.activity_from_transcript(transcript)
+    stop_cursor = None
+    cursor_path = sd / f"bridge-agy-stop-cursor-{name}.json"
+    if cursor_path.is_file():
+        try:
+            raw = json.loads(cursor_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                stop_cursor = raw
+        except (OSError, ValueError):
+            stop_cursor = None
+    return agy_events.activity_from_transcript(
+        transcript,
+        stop_cursor=stop_cursor,
+        conversation_id=str(binding.get("conversation_id") or "") or None,
+    )
 
 
 # One reader per platform in agent_runtime's adapter table (a test enforces it).
