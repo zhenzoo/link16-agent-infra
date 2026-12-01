@@ -111,27 +111,36 @@ def _append_outbox(sd: Path, bot: str, record: dict) -> None:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def _already_stopped(sd: Path, bot: str, cid: str, user_step: int) -> bool:
+def _read_stop_cursor(sd: Path, bot: str) -> dict | None:
     path = _stop_cursor_path(sd, bot)
     if not path.is_file():
-        return False
+        return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
-    return (
-        isinstance(data, dict)
-        and str(data.get("conversation_id") or "") == str(cid)
-        and data.get("user_step") == user_step
-    )
+        return None
+    return data if isinstance(data, dict) else None
 
 
-def _save_stop_cursor(sd: Path, bot: str, cid: str, user_step: int) -> None:
+def _save_stop_cursor(
+    sd: Path,
+    bot: str,
+    cid: str,
+    user_step: int,
+    answer_step: int | None = None,
+    turn_key: str | None = None,
+) -> None:
+    payload: dict = {
+        "conversation_id": str(cid),
+        "user_step": user_step,
+        "ts": int(time.time()),
+    }
+    if isinstance(answer_step, int):
+        payload["answer_step"] = answer_step
+    if turn_key:
+        payload["turn_key"] = turn_key
     try:
-        bridge_injection.atomic_write_json(
-            _stop_cursor_path(sd, bot),
-            {"conversation_id": str(cid), "user_step": user_step, "ts": int(time.time())},
-        )
+        bridge_injection.atomic_write_json(_stop_cursor_path(sd, bot), payload)
     except OSError:
         pass
 
@@ -236,6 +245,13 @@ def _handle_post_tool_use(sd: Path, bot: str, inp: dict) -> None:
     except OSError:
         pass
 
+    after_step = None
+    prev_cursor = _read_stop_cursor(sd, bot)
+    if cid and prev_cursor and str(prev_cursor.get("conversation_id") or "") == cid:
+        if prev_cursor.get("user_step") == agy_events.current_user_step(tp):
+            if isinstance(prev_cursor.get("answer_step"), int):
+                after_step = prev_cursor["answer_step"]
+
     rec = agy_events.build_progress_record(
         tp,
         conversation_id=cid,
@@ -244,6 +260,7 @@ def _handle_post_tool_use(sd: Path, bot: str, inp: dict) -> None:
         turn_key=turn_key,
         workline_gate=workline_gate,
         fallback_tool=fallback,
+        after_step=after_step,
     )
     if rec:
         try:
@@ -301,16 +318,33 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
             agy_events.strip_user_wrappers(inp.get("lastUserInput"))
         )
     )
+    prev_cursor = _read_stop_cursor(sd, bot)
+    same_user_turn = False
+    after_step = None
+    if cid and prev_cursor and str(prev_cursor.get("conversation_id") or "") == cid:
+        if prev_cursor.get("user_step") == agy_events.current_user_step(tp):
+            same_user_turn = True
+            if isinstance(prev_cursor.get("answer_step"), int):
+                after_step = prev_cursor["answer_step"]
+
     user_step, answer = agy_events.build_answer_record(
         tp,
         conversation_id=cid,
         termination_reason=term_reason,
         route=public_route,
         turn_key=turn_key or None,
+        after_step=after_step,
     )
-    if cid and _already_stopped(sd, bot, cid, user_step):
-        _emit({"decision": "stop"})
-        return
+    answer_step = answer.get("answer_step")
+    if cid and same_user_turn:
+        if (
+            after_step is None
+            or not isinstance(answer_step, int)
+            or answer_step <= after_step
+            or not answer.get("has_new_content", True)
+        ):
+            _emit({"decision": "stop"})
+            return
 
     if term_reason == "NO_TOOL_CALL" and not continuation_active:
         from user_text import problems
@@ -322,7 +356,14 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
     try:
         _append_outbox(sd, bot, answer)
         if cid:
-            _save_stop_cursor(sd, bot, cid, user_step)
+            _save_stop_cursor(
+                sd,
+                bot,
+                cid,
+                user_step,
+                answer_step=answer_step if isinstance(answer_step, int) else None,
+                turn_key=turn_key or None,
+            )
         if turn_key:
             turn_delivery_guard.compare_and_clear(sd, bot, turn_key)
     except OSError:

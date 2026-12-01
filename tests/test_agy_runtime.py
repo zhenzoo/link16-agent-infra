@@ -197,6 +197,12 @@ class AgyHookAndProfileTests(unittest.TestCase):
             self.assertEqual((cfg / "skills.json").read_bytes(), skills_bytes)
 
     def test_bridge_agy_hook_end_to_end_and_env_isolation(self):
+        self._check_bridge_agy_hook(invocation_marker=True)
+
+    def test_bridge_agy_hook_wakeup_without_invocation_marker(self):
+        self._check_bridge_agy_hook(invocation_marker=False)
+
+    def _check_bridge_agy_hook(self, *, invocation_marker):
         script = ROOT / "feishu" / "hooks" / "bridge_agy_hook.py"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -314,6 +320,60 @@ class AgyHookAndProfileTests(unittest.TestCase):
             self.assertEqual(lines[0]["runtime"], "agy")
             self.assertNotIn("PRIVATE_THINK", json.dumps(lines, ensure_ascii=False))
             self.assertIn("foo.py 已完成修改。", lines[1]["text"])
+
+            if not invocation_marker:
+                # 6. Reactive background-task wakeup under the SAME USER_INPUT step:
+                #    Stop must emit the NEW final answer with a unique anchor and
+                #    never drop it or re-include the earlier waiting-turn text.
+                with tp.open("a", encoding="utf-8") as fh:
+                    for rec in (
+                        {"step_index": 4, "type": "SYSTEM_MESSAGE", "status": "DONE",
+                         "content": "[Message] background task finished"},
+                        {"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE",
+                         "content": "后台任务结果已核验，最终巡检汇总完成。"},
+                    ):
+                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+                run_hook({
+                    "hookEventName": "PreInvocation",
+                    "invocationNum": 0,
+                    "conversationId": "conv-e2e",
+                    "transcriptPath": str(tp),
+                    "cwd": str(ws),
+                    "lastUserInput": "改一下 foo.py [飞书 from=owner to=bot route=p2a mid=om_1]",
+                }, bridge_bot="testbot")
+                stop_wakeup = run_hook({
+                    "hookEventName": "Stop",
+                    "conversationId": "conv-e2e",
+                    "transcriptPath": str(tp),
+                    "cwd": str(ws),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "continuationActive": True,
+                }, bridge_bot="testbot")
+                self.assertEqual(stop_wakeup["decision"], "stop")
+                # Duplicate Stop right after wakeup must still be deduplicated.
+                stop_wakeup_dup = run_hook({
+                    "hookEventName": "Stop",
+                    "conversationId": "conv-e2e",
+                    "transcriptPath": str(tp),
+                    "cwd": str(ws),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "continuationActive": True,
+                }, bridge_bot="testbot")
+                self.assertEqual(stop_wakeup_dup["decision"], "stop")
+
+                lines_after = [
+                    json.loads(ln)
+                    for ln in (state_dir / "bridge-outbox-testbot.jsonl").read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                answers = [r for r in lines_after if r["kind"] == "answer"]
+                self.assertEqual(len(answers), 2)
+                self.assertEqual(answers[0]["anchor"], "agy:conv-e2e:0")
+                self.assertEqual(answers[1]["anchor"], "agy:conv-e2e:0:5")
+                self.assertIn("后台任务结果已核验，最终巡检汇总完成。", answers[1]["text"])
+                self.assertNotIn("foo.py 已完成修改。", answers[1]["text"])
+                return
 
             # A task notification wakes the same user step. The old cursor and
             # first answer must survive an upgrade without losing the new one.

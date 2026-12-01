@@ -226,6 +226,18 @@ def _tool_event_payload(name: str, args: dict | None, workspace_root: str | Path
     return program, payload
 
 
+def current_user_step(transcript_path: str | Path | None) -> int:
+    """Return the step_index (or line_no) of the latest USER_INPUT in transcript."""
+    rows = _read_jsonl(Path(transcript_path)) if transcript_path else []
+    user_step, _ = _current_turn_slice(rows)
+    return user_step
+
+
+def _step_id(line_no: int, rec: dict) -> int:
+    step = rec.get("step_index")
+    return int(step) if isinstance(step, int) else line_no
+
+
 def build_progress_record(
     transcript_path: str | Path | None,
     *,
@@ -235,12 +247,15 @@ def build_progress_record(
     turn_key: str | None = None,
     workline_gate: str | None = None,
     fallback_tool: dict | None = None,
+    after_step: int | None = None,
 ) -> dict | None:
     """Build one sanitized milestone-v1 progress record for the active turn."""
     cid = str(conversation_id or "agy")
     rows = load_transcript(transcript_path) if transcript_path else []
     user_step, turn_rows = _current_turn_slice(rows)
-    turn_id = f"agy:{cid}:{user_step}"
+    if after_step is not None:
+        turn_rows = [(ln, r) for ln, r in turn_rows if _step_id(ln, r) > after_step]
+    turn_id = f"agy:{cid}:{user_step}" if after_step is None else f"agy:{cid}:{user_step}:{after_step}"
     acc = MilestoneAccumulator()
     acc.turn = turn_id
     applied = 0
@@ -322,19 +337,27 @@ def build_answer_record(
     termination_reason: str = "NO_TOOL_CALL",
     route: dict | None = None,
     turn_key: str | None = None,
+    after_step: int | None = None,
 ) -> tuple[int, dict]:
     """Extract the final public answer for the current turn from transcript.
 
+    When ``after_step`` is provided (e.g. a reactive background-task wakeup
+    continuing under the same ``USER_INPUT`` step), only non-tool
+    ``PLANNER_RESPONSE`` records strictly after ``after_step`` are collected
+    and a unique anchor ``agy:<cid>:<user_step>:<answer_step>`` is emitted.
     Private ``thinking``, tool outputs, and raw error strings are excluded.
     """
     cid = str(conversation_id or "agy")
     rows = load_transcript(transcript_path) if transcript_path else []
     user_step, turn_rows = _current_turn_slice(rows)
-    anchor = f"agy:{cid}:{user_step}"
 
     final_parts: list[str] = []
-    for _line_no, rec in turn_rows:
+    last_answer_step = after_step if after_step is not None else user_step
+    for line_no, rec in turn_rows:
         if rec.get("type") != "PLANNER_RESPONSE":
+            continue
+        sid = _step_id(line_no, rec)
+        if after_step is not None and sid <= after_step:
             continue
         tool_calls = rec.get("tool_calls")
         if isinstance(tool_calls, list) and len(tool_calls) > 0:
@@ -342,6 +365,13 @@ def build_answer_record(
         text = str(rec.get("content") or "").strip()
         if text:
             final_parts.append(text)
+            last_answer_step = sid
+
+    has_new_content = bool(final_parts)
+    if after_step is not None and has_new_content:
+        anchor = f"agy:{cid}:{user_step}:{last_answer_step}"
+    else:
+        anchor = f"agy:{cid}:{user_step}"
 
     reason = str(termination_reason or "").strip().upper()
     joined = "\n\n".join(final_parts).strip()
@@ -365,6 +395,8 @@ def build_answer_record(
         "runtime": "agy",
         "session": cid,
         "anchor": anchor,
+        "answer_step": last_answer_step,
+        "has_new_content": has_new_content,
         "text": answer_text,
         "ts": int(time.time()),
     }
