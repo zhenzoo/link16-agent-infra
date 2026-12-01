@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[1]
+FEISHU = REPO / "feishu"
+HOOKS = FEISHU / "hooks"
+for _p in (str(FEISHU), str(HOOKS)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import a2a_anti_loop  # noqa: E402
+import agy_events  # noqa: E402
+import bridge_outbox  # noqa: E402
+import codex_app_server_worker  # noqa: E402
+import feishu_bridge  # noqa: E402
+import kimi_native_worker  # noqa: E402
+import session_work  # noqa: E402
+import turn_delivery_guard  # noqa: E402
+
+AGY_HOOK = HOOKS / "bridge_agy_hook.py"
+CLAUDE_STOP_HOOK = HOOKS / "bridge_stop.py"
+CODEX_STOP_HOOK = HOOKS / "codex_bridge_stop.py"
+WORKLINE_STOP_HOOK = HOOKS / "bridge_workline_stop.py"
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _run_hook(script: Path, payload: dict, *, bot: str | None, state_dir: Path, extra_env: dict | None = None) -> tuple[int, dict, str]:
+    env = os.environ.copy()
+    env.pop("FEISHU_BRIDGE_SESSION", None)
+    env.pop("FEISHU_CODEX_EVENT_STREAM", None)
+    if bot:
+        env["FEISHU_BRIDGE_SESSION"] = bot
+    env["FEISHU_BRIDGE_OUTBOX_DIR"] = str(state_dir)
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        timeout=20,
+        check=False,
+    )
+    out = proc.stdout.decode("utf-8", errors="replace").strip()
+    parsed = json.loads(out) if out.startswith("{") else {}
+    return proc.returncode, parsed, out
+
+
+class TestNoReplySentinel(unittest.TestCase):
+    def test_variants_and_footer(self):
+        positives = [
+            "[NO_REPLY]",
+            "NO_REPLY",
+            "[no_reply]",
+            "`[NO_REPLY]`",
+            "**[NO_REPLY]**",
+            "[NO_REPLY]\n\n---\n✅ 已完成",
+            "[NO_REPLY]（已派 tb26-link16 根治双桥自动 @ 回环）",
+            "[NO_REPLY](done)",
+            "[NO_REPLY]: 已验收无需回群",
+        ]
+        for text in positives:
+            with self.subTest(text=text):
+                self.assertTrue(a2a_anti_loop.is_no_reply(text))
+                self.assertTrue(a2a_anti_loop.should_suppress_no_reply(text, {"kind": "a2a", "dest": "oc_1"}))
+                self.assertTrue(a2a_anti_loop.should_suppress_no_reply(text, {"kind": "p2a-ext", "dest": "oc_1", "at": "ou_1"}))
+                self.assertFalse(a2a_anti_loop.should_suppress_no_reply(text, {"kind": "p2a"}))
+                self.assertFalse(a2a_anti_loop.should_suppress_no_reply(text, None))
+
+    def test_substantive_prose_mentioning_no_reply_never_suppressed(self):
+        negatives = [
+            "",
+            "已完成 [NO_REPLY] 功能落地并推送。",
+            "[NO_REPLY]\n1. 第一项已修复\n2. 第二项已验证",
+            "1. 已支持 [NO_REPLY] 静默结单。\n2. 已新增互回熔断。",
+            "NO_REPLY 仅用于群聊静默结单，不用于私聊。",
+        ]
+        for text in negatives:
+            with self.subTest(text=text):
+                self.assertFalse(a2a_anti_loop.is_no_reply(text))
+                self.assertFalse(a2a_anti_loop.should_suppress_no_reply(text, {"kind": "p2a-ext", "dest": "oc_1"}))
+
+
+class TestLiveIncidentAntiLoop(unittest.TestCase):
+    def test_envelope_bot_and_bot_card_flags(self):
+        prompt = (
+            "📨 [转发的卡片]\n收到，保持只读待命 "
+            "[飞书 from=tx26-3D-model-3 to=tb26-baseball via=群:obsagent 大乱斗 · "
+            "route=p2a-ext dest=oc_60ea at=ou_13eaec bot=1 bot_card=1 mid=om_1]"
+        )
+        route = turn_delivery_guard.route_from_prompt(prompt)
+        self.assertEqual(route["kind"], "p2a-ext")
+        self.assertTrue(route["bot"])
+        self.assertTrue(route["bot_card"])
+        self.assertIn("bot=1", turn_delivery_guard.envelope_fields(route))
+        self.assertIn("bot_card=1", turn_delivery_guard.envelope_fields(route))
+
+    def test_1633_card_ping_pong_repro_and_human_exemption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            bot = "tb26-baseball"
+            chat_id = "oc_60ea7301c01bb4427bd924a83b2cfb73"
+            peer_bot = "ou_13eaec1f5c9ca0e8e68e549e29316512"
+            human_id = "ou_human_owner"
+            bot_route = {"kind": "p2a-ext", "dest": chat_id, "at": peer_bot, "bot": True, "bot_card": True}
+            human_route = {"kind": "p2a-ext", "dest": chat_id, "at": human_id}
+
+            msg_bot = SimpleNamespace(
+                link16_sender_type="bot",
+                sender=SimpleNamespace(open_id=peer_bot, is_bot=True, sender_type="app"),
+            )
+            self.assertTrue(a2a_anti_loop.is_bot_sender(msg_bot, "[interactive]"))
+
+            a2a_anti_loop.record_inbound_bot_message(
+                sd, bot, chat_id=chat_id, peer_id=peer_bot, is_card=True, mid="om_1", now=1000.0,
+            )
+
+            res_stop = a2a_anti_loop.check_outbound_bot_reply(
+                sd, bot, bot_route, "已验收结单，无需回复，请勿再触发回环。", now=1010.0,
+            )
+            self.assertFalse(res_stop["allow"])
+            self.assertEqual(res_stop["reason"], "courtesy_ack_loop_guard")
+
+            res_ack = a2a_anti_loop.check_outbound_bot_reply(
+                sd, bot, bot_route, "收到，保持只读待命。", now=1020.0,
+            )
+            self.assertFalse(res_ack["allow"])
+            self.assertEqual(res_ack["reason"], "courtesy_ack_loop_guard")
+
+            res1 = a2a_anti_loop.check_outbound_bot_reply(
+                sd, bot, bot_route, "第一轮完整盘点报告：文件 A、B、C 指标已核对并落盘，具体差异见条目清单与校验输出。" * 4, now=1030.0,
+            )
+            self.assertTrue(res1["allow"])
+
+            res_dup = a2a_anti_loop.check_outbound_bot_reply(
+                sd, bot, bot_route, "第一轮完整盘点报告：文件 A、B、C 指标已核对并落盘，具体差异见条目清单与校验输出。" * 4, now=1040.0,
+            )
+            self.assertFalse(res_dup["allow"])
+            self.assertEqual(res_dup["reason"], "duplicate_bot_reply_loop_guard")
+
+            res2 = a2a_anti_loop.check_outbound_bot_reply(
+                sd, bot, bot_route, "第二轮补充盘点报告：已补查目录 D 与寄存器映射差异，数据偏差 0.2mm，详情列于本段正文。" * 4, now=1050.0,
+            )
+            self.assertTrue(res2["allow"])
+
+            res3 = a2a_anti_loop.check_outbound_bot_reply(
+                sd, bot, bot_route, "第三轮继续交互卡片回复：再次核对并重申结构清单及各项变更摘要。" * 4, now=1060.0,
+            )
+            self.assertFalse(res3["allow"])
+            self.assertEqual(res3["reason"], "bot_card_ping_pong_circuit_breaker")
+
+            for idx in range(5):
+                res_human = a2a_anti_loop.check_outbound_bot_reply(
+                    sd, bot, human_route, "收到，马上处理。", now=1070.0 + idx,
+                )
+                self.assertTrue(res_human["allow"])
+
+            res_dm = a2a_anti_loop.check_outbound_bot_reply(
+                sd, bot, {"kind": "p2a"}, "收到，已处理。", now=1080.0,
+            )
+            self.assertTrue(res_dm["allow"])
+
+            a2a_anti_loop.record_human_reset(sd, bot, chat_id=chat_id, now=1090.0)
+            res_after_human = a2a_anti_loop.check_outbound_bot_reply(
+                sd, bot, {"kind": "p2a-ext", "dest": chat_id, "at": peer_bot, "bot": True},
+                "请读 brief_new_task.md 并执行新的核验任务。", now=1100.0,
+            )
+            self.assertTrue(res_after_human["allow"])
+
+
+class TestFourPlatformNoReplyAndAgyDeadlock(unittest.TestCase):
+    def test_agy_stop_no_reply_suppresses_group_but_keeps_p2a(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            bot = "tb26-baseball"
+            tp = sd / "transcript.jsonl"
+            _write_jsonl(tp, [
+                {"step_index": 0, "type": "USER_INPUT", "content": "hi [飞书 from=peer to=tb26-baseball via=群:test · route=p2a-ext dest=oc_1 at=ou_p bot=1 mid=om_1]"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "[NO_REPLY]（已验收结单）"},
+            ])
+            active = turn_delivery_guard.activate(
+                sd, bot, {"kind": "p2a-ext", "dest": "oc_1", "at": "ou_p", "bot": True},
+                session="cid-1", metadata={"workline_gate": session_work.GATE_CONTRACT},
+            )
+            session_work.begin_turn(bot, active["turn_key"], session="cid-1", runtime="agy", state_dir=sd)
+
+            rc, out, _raw = _run_hook(
+                AGY_HOOK,
+                {"hookEventName": "Stop", "conversationId": "cid-1", "transcriptPath": str(tp), "terminationReason": "NO_TOOL_CALL"},
+                bot=bot, state_dir=sd,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.get("decision"), "stop")
+            self.assertFalse((sd / f"bridge-outbox-{bot}.jsonl").exists())
+            self.assertFalse(turn_delivery_guard.read_route(sd, bot)["active"])
+            self.assertTrue(a2a_anti_loop.audit_path(sd, bot).is_file())
+
+            tp_dm = sd / "transcript_dm.jsonl"
+            _write_jsonl(tp_dm, [
+                {"step_index": 0, "type": "USER_INPUT", "content": "hi [飞书 from=host to=tb26-baseball via=DM · route=p2a mid=om_2]"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "[NO_REPLY]"},
+            ])
+            turn_delivery_guard.activate(sd, bot, {"kind": "p2a"}, session="cid-dm")
+            rc2, out2, _raw2 = _run_hook(
+                AGY_HOOK,
+                {"hookEventName": "Stop", "conversationId": "cid-dm", "transcriptPath": str(tp_dm), "terminationReason": "NO_TOOL_CALL"},
+                bot=bot, state_dir=sd,
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(out2.get("decision"), "stop")
+            outbox_lines = (sd / f"bridge-outbox-{bot}.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(outbox_lines), 1)
+            self.assertIn("[NO_REPLY]", json.loads(outbox_lines[0])["text"])
+
+    def test_agy_stop_prose_repeat_deadlock_fixed_latest_only_and_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            bot = "tb26-baseball"
+            tp = sd / "transcript_deadlock.jsonl"
+            _write_jsonl(tp, [
+                {"step_index": 0, "type": "USER_INPUT", "content": "主线汇报 [飞书 from=host to=tb26-baseball via=DM · route=p2a mid=om_9]"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "后台任务回执第一段内容完全相同。"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "后台任务回执第一段内容完全相同。"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "已改写为全新最终结论，旧段落不再参与本轮文本检查。"},
+            ])
+            _step, ans = agy_events.build_answer_record(tp, conversation_id="cid-dl")
+            self.assertEqual(ans["latest_text"], "已改写为全新最终结论，旧段落不再参与本轮文本检查。")
+            self.assertNotIn("第一段内容完全相同", ans["text"])
+
+            turn_delivery_guard.activate(sd, bot, {"kind": "p2a"}, session="cid-dl")
+            rc, out, _raw = _run_hook(
+                AGY_HOOK,
+                {"hookEventName": "Stop", "conversationId": "cid-dl", "transcriptPath": str(tp), "terminationReason": "NO_TOOL_CALL"},
+                bot=bot, state_dir=sd,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.get("decision"), "stop")
+            outbox_rows = [json.loads(line) for line in (sd / f"bridge-outbox-{bot}.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(outbox_rows), 1)
+            self.assertIn("全新最终结论", outbox_rows[0]["text"])
+            self.assertNotIn("第一段内容完全相同", outbox_rows[0]["text"])
+
+            tp_cap = sd / "transcript_cap.jsonl"
+            _write_jsonl(tp_cap, [
+                {"step_index": 0, "type": "USER_INPUT", "content": "测试上限 [飞书 from=host to=tb26-baseball via=DM · route=p2a mid=om_10]"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "同样一句话重复两次。\n\n同样一句话重复两次。"},
+            ])
+            turn_delivery_guard.activate(sd, bot, {"kind": "p2a"}, session="cid-cap")
+            decisions = []
+            for _ in range(3):
+                _rc, res, _ = _run_hook(
+                    AGY_HOOK,
+                    {"hookEventName": "Stop", "conversationId": "cid-cap", "transcriptPath": str(tp_cap), "terminationReason": "NO_TOOL_CALL"},
+                    bot=bot, state_dir=sd,
+                )
+                decisions.append(res.get("decision"))
+            self.assertEqual(decisions, ["continue", "continue", "stop"])
+
+    def test_claude_codex_kimi_no_reply_suppression(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+
+            bot_c = "claude-bot"
+            tp_c = sd / "claude.jsonl"
+            _write_jsonl(tp_c, [
+                {"type": "user", "message": {"role": "user", "content": "ping"}},
+                {"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "[NO_REPLY]"}]}},
+            ])
+            act_c = turn_delivery_guard.activate(
+                sd, bot_c, {"kind": "a2a", "dest": "oc_1", "peer": "peer-a", "mid": "om_c1"},
+                session="sid-c", metadata={"workline_gate": session_work.GATE_CONTRACT},
+            )
+            session_work.begin_turn(bot_c, act_c["turn_key"], session="sid-c", runtime="claude", state_dir=sd)
+            rc_w, out_w, _ = _run_hook(
+                WORKLINE_STOP_HOOK,
+                {"session_id": "sid-c", "transcript_path": str(tp_c)},
+                bot=bot_c, state_dir=sd,
+            )
+            self.assertEqual(rc_w, 0)
+            self.assertEqual(out_w, {})
+            rc_c, _out_c, _ = _run_hook(
+                CLAUDE_STOP_HOOK,
+                {"session_id": "sid-c", "transcript_path": str(tp_c)},
+                bot=bot_c, state_dir=sd,
+            )
+            self.assertEqual(rc_c, 0)
+            self.assertFalse((sd / f"bridge-outbox-{bot_c}.jsonl").exists())
+            self.assertFalse(turn_delivery_guard.read_route(sd, bot_c)["active"])
+
+            bot_x = "codex-bot"
+            act_x = turn_delivery_guard.activate(
+                sd, bot_x, {"kind": "p2a-ext", "dest": "oc_1", "at": "ou_peer", "bot": True},
+                session="sid-x", metadata={"workline_gate": session_work.GATE_CONTRACT},
+            )
+            session_work.begin_turn(bot_x, act_x["turn_key"], session="sid-x", runtime="codex", state_dir=sd)
+            rc_x, out_x, _ = _run_hook(
+                CODEX_STOP_HOOK,
+                {"session_id": "sid-x", "turn_id": "t1", "last_assistant_message": "NO_REPLY"},
+                bot=bot_x, state_dir=sd,
+            )
+            self.assertEqual(rc_x, 0)
+            self.assertEqual(out_x, {})
+            self.assertFalse((sd / f"bridge-outbox-{bot_x}.jsonl").exists())
+            self.assertFalse(turn_delivery_guard.read_route(sd, bot_x)["active"])
+
+            bot_app = "codex-app-bot"
+            turn_delivery_guard.activate(
+                sd, bot_app, {"kind": "a2a", "dest": "oc_1", "peer": "peer-a", "mid": "om_x2"},
+                session="thr-1",
+            )
+            obs = codex_app_server_worker.MilestoneObserver(
+                rpc=SimpleNamespace(), bot=bot_app, root_thread="thr-1", state_dir=sd, workspace_root=sd,
+            )
+            outbox_app = sd / f"bridge-outbox-{bot_app}.jsonl"
+            ledger_app = sd / f"bridge-codex-ledger-{bot_app}.jsonl"
+            obs._consume(
+                {"method": "_link16/event", "params": {"event": {"event_type": "final", "event_id": "ev-1", "turn": "t-1", "payload": {"text": "[NO_REPLY]"}}}},
+                outbox_app, ledger_app,
+            )
+            self.assertFalse(outbox_app.exists())
+            self.assertFalse(turn_delivery_guard.read_route(sd, bot_app)["active"])
+
+            bot_k = "kimi-bot"
+            wire = sd / "wire.jsonl"
+            _write_jsonl(wire, [
+                {"type": "metadata", "protocol_version": "1.5"},
+                {"type": "turn.prompt", "agentId": "main", "time": 1000000, "input": [{"type": "text", "text": "hello [飞书 from=peer to=kimi-bot via=群:g · route=p2a-ext dest=oc_1 at=ou_p bot=1 mid=om_k1]"}]},
+                {"type": "context.append_loop_event", "agentId": "main", "time": 1001000, "event": {"type": "content.part", "uuid": "u1", "stepUuid": "s1", "part": {"type": "text", "text": "[NO_REPLY]"}}},
+                {"type": "turn.ended", "agentId": "main", "time": 1002000, "reason": "completed"},
+            ])
+            observer = kimi_native_worker.WireObserver(
+                bot=bot_k, session="ksess-1", wire=wire, state_dir=sd, cwd=sd,
+            )
+            observer.poll(now=1003.0)
+            outbox_k = sd / f"bridge-outbox-{bot_k}.jsonl"
+            if outbox_k.exists():
+                recs_k = [json.loads(l) for l in outbox_k.read_text(encoding="utf-8").splitlines() if l.strip()]
+                self.assertFalse(any(r.get("kind") == "answer" for r in recs_k))
+            self.assertTrue(a2a_anti_loop.audit_path(sd, bot_k).is_file())
+
+
+class TestBridgeAndOutboxDefenseInDepth(unittest.TestCase):
+    def test_outbox_drain_and_deliver_routed_new_suppress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            bot = {"name": "tb26-baseball", "app_id": "cli_x", "app_secret": "sec_x"}
+            route = {"kind": "p2a-ext", "dest": "oc_1", "at": "ou_peer", "bot": True, "bot_card": True}
+            sent_cards = []
+            sent_plains = []
+
+            async def fake_new_card(text, **kwargs):
+                with mock.patch.object(feishu_bridge, "STATE_DIR", sd), \
+                     mock.patch.object(feishu_bridge, "_send_interactive_message", side_effect=lambda *a, **kw: sent_cards.append(a) or "om_sent"), \
+                     mock.patch.object(feishu_bridge, "blog"), \
+                     mock.patch.object(feishu_bridge, "receipt"):
+                    return await feishu_bridge._deliver_routed_new(
+                        bot, bot["name"], text, kwargs.get("route"), kwargs.get("purpose"),
+                        kwargs.get("fragment"), lambda r: (r.get("dest"), r.get("at")),
+                    )
+
+            async def fake_edit(mid, text, **kwargs):
+                return True
+
+            async def fake_plain(text, **kwargs):
+                sent_plains.append(text)
+                return {"ok": True, "message_id": "om_plain"}
+
+            state = {"turn": None, "steps": [], "usage": {}, "seg_start": 0, "cur_mid": None,
+                     "flushed": 0, "last_flush": 0, "sent": set(), "picker_active": False}
+            rec = {"kind": "answer", "ts": 1000, "session": "s1", "anchor": "a1",
+                   "text": "[NO_REPLY]\n\n---\n✅ 已完成", "route": route, "turn_key": "tk1"}
+            asyncio.run(bridge_outbox.drain_batch(
+                [rec],
+                new_card=fake_new_card,
+                edit_card=fake_edit,
+                send_plain=fake_plain,
+                state=state,
+                coalesce_sec=3.0,
+                clock=lambda: 1005.0,
+                workline_gate=lambda _r: False,
+            ))
+            self.assertEqual(sent_cards, [])
+            self.assertEqual(sent_plains, [])
+            answers = state["answer_delivery"]["answers"]
+            self.assertEqual(len(answers), 1)
+            frag = next(iter(next(iter(answers.values()))["fragments"].values()))
+            self.assertTrue(frag["acked"])
+            self.assertTrue(frag["suppressed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

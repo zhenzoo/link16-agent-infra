@@ -29,6 +29,7 @@ for _p in (str(FEISHU_DIR), str(HOOKS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import a2a_anti_loop  # noqa: E402
 import agy_auto_continue  # noqa: E402
 import agy_events  # noqa: E402
 import bridge_env  # noqa: E402
@@ -43,6 +44,8 @@ AGY_BRIDGE_POLICY = (
     "确需主人决定时改用普通文字说明选项与推荐并回复。"
     "2) 私有 thinking 不会展示在飞书卡片中；多步任务进行中请在调用工具时输出简短公开进度"
     "（当前阶段/结论/ETA），它们会实时更新到进行中卡片。"
+    "3) 群聊（a2a/p2a-ext）仅需消化其他 bot 回执或验收结单、无需回群时，"
+    "最终只输出 [NO_REPLY] 即可静默结单，不发群卡片也不触发互回循环（主人私聊 p2a 绝不静默）。"
 )
 
 
@@ -283,6 +286,82 @@ def _handle_post_tool_use(sd: Path, bot: str, inp: dict) -> None:
     _emit({})
 
 
+def _lint_guard_path(sd: Path, bot: str) -> Path:
+    return sd / f"bridge-agy-lint-guard-{bot}.json"
+
+
+def _allow_lint_block(sd: Path, bot: str, cid: str, user_step: int, issues: list[str], *, max_blocks: int = 2) -> bool:
+    if not issues:
+        return False
+    sig = "\n".join(issues[:12])
+    path = _lint_guard_path(sd, bot)
+    prev = None
+    try:
+        if path.is_file():
+            prev = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        prev = None
+    count = 1
+    if (
+        isinstance(prev, dict)
+        and str(prev.get("conversation_id") or "") == str(cid)
+        and prev.get("user_step") == user_step
+        and str(prev.get("sig") or "") == sig
+    ):
+        count = int(prev.get("count") or 0) + 1
+    try:
+        bridge_injection.atomic_write_json(
+            path,
+            {"conversation_id": str(cid), "user_step": user_step, "sig": sig, "count": count, "ts": int(time.time())},
+        )
+    except OSError:
+        pass
+    return count <= max_blocks
+
+
+def _clear_lint_guard(sd: Path, bot: str) -> None:
+    try:
+        _lint_guard_path(sd, bot).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _finish_silent_no_reply(
+    sd: Path,
+    bot: str,
+    cid: str,
+    user_step: int,
+    answer: dict,
+    public_route: dict,
+    turn_key: str,
+) -> None:
+    _clear_lint_guard(sd, bot)
+    a2a_anti_loop.record_audit(
+        sd,
+        bot,
+        event="no_reply_suppressed",
+        route=public_route,
+        reason="explicit_no_reply",
+        text=str(answer.get("text") or ""),
+        runtime="agy",
+    )
+    agy_auto_continue.on_success(sd, bot, conversation_id=cid)
+    answer_step = answer.get("answer_step")
+    if cid:
+        _save_stop_cursor(
+            sd,
+            bot,
+            cid,
+            user_step,
+            answer_step=answer_step if isinstance(answer_step, int) else None,
+            turn_key=turn_key or None,
+            termination_reason="NO_REPLY_SUPPRESSED",
+        )
+    if turn_key:
+        turn_delivery_guard.compare_and_clear(sd, bot, turn_key)
+    _emit({"decision": "stop"})
+
+
 def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
     cid = str(inp.get("conversationId") or "")
     tp = inp.get("transcriptPath")
@@ -300,26 +379,7 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
         _emit({"decision": "stop"})
         return
     _save_session_binding(sd, bot, inp)
-    # 1. Synchronous feishu-workline + stuck-delivery gate (normal completion only).
-    if (
-        session_work.enabled()
-        and isinstance(active_route, dict)
-        and active_route.get("workline_gate") == session_work.GATE_CONTRACT
-        and term_reason == "NO_TOOL_CALL"
-        and not continuation_active
-    ):
-        reason = session_work.request_stop_repair(bot, turn_key, state_dir=sd)
-        if not reason:
-            try:
-                from bridge_workline_stop import _stuck_delivery
-                reason = _stuck_delivery(bot, turn_key, sd)
-            except Exception:  # noqa: BLE001
-                reason = ""
-        if reason:
-            _emit({"decision": "continue", "reason": reason})
-            return
 
-    # 2. If active turn is already closed (e.g. peer A2A sealed), do not re-emit.
     if isinstance(active_route, dict) and active_route.get("active") is False:
         _emit({"decision": "stop"})
         return
@@ -340,6 +400,41 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
             same_user_turn = True
             if isinstance(prev_cursor.get("answer_step"), int):
                 after_step = prev_cursor["answer_step"]
+
+    if (
+        term_reason == "NO_TOOL_CALL"
+        and not continuation_active
+        and public_route.get("kind") in a2a_anti_loop.GROUP_ROUTE_KINDS
+    ):
+        peek_user_step, peek_answer = agy_events.build_answer_record(
+            tp,
+            conversation_id=cid,
+            termination_reason=term_reason,
+            route=public_route,
+            turn_key=turn_key or None,
+            after_step=after_step,
+        )
+        if a2a_anti_loop.should_suppress_no_reply(peek_answer.get("text"), public_route):
+            _finish_silent_no_reply(sd, bot, cid, peek_user_step, peek_answer, public_route, turn_key)
+            return
+
+    if (
+        session_work.enabled()
+        and isinstance(active_route, dict)
+        and active_route.get("workline_gate") == session_work.GATE_CONTRACT
+        and term_reason == "NO_TOOL_CALL"
+        and not continuation_active
+    ):
+        reason = session_work.request_stop_repair(bot, turn_key, state_dir=sd)
+        if not reason:
+            try:
+                from bridge_workline_stop import _stuck_delivery
+                reason = _stuck_delivery(bot, turn_key, sd)
+            except Exception:  # noqa: BLE001
+                reason = ""
+        if reason:
+            _emit({"decision": "continue", "reason": reason})
+            return
 
     retry_summary = None
     err_text = str(inp.get("error") or "")
@@ -419,14 +514,20 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
             _emit({"decision": "stop"})
             return
 
+    if a2a_anti_loop.should_suppress_no_reply(answer.get("text"), public_route):
+        _finish_silent_no_reply(sd, bot, cid, user_step, answer, public_route, turn_key)
+        return
+
     if term_reason == "NO_TOOL_CALL" and not continuation_active:
         from user_text import problems
-        issues = problems(answer["text"])
-        if issues:
+        lint_target = str(answer.get("latest_text") or a2a_anti_loop.strip_bridge_footer(answer.get("text")))
+        issues = problems(lint_target) if lint_target else []
+        if issues and _allow_lint_block(sd, bot, cid, user_step, issues):
             _emit({"decision": "continue", "reason": "text-lint\n" + "\n".join(issues[:12])})
             return
 
     try:
+        _clear_lint_guard(sd, bot)
         _append_outbox(sd, bot, answer)
         if term_reason in {"", "NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "INJECTED_RESPONSE"} and answer.get("has_new_content"):
             agy_auto_continue.on_success(sd, bot, conversation_id=cid)
@@ -459,12 +560,16 @@ def main() -> int:
                 inp.get("terminationReason", "NO_TOOL_CALL") == "NO_TOOL_CALL" and
                 not inp.get("continuationActive") and not bridge_env.nested_agent(inp)):
             from user_text import problems
-            _, final = agy_events.build_answer_record(inp["transcriptPath"],
-                                                      conversation_id=str(inp.get("conversationId") or ""))
-            issues = problems(final["text"])
-            if issues:
+            _u_step, final = agy_events.build_answer_record(
+                inp["transcriptPath"],
+                conversation_id=str(inp.get("conversationId") or ""),
+            )
+            lint_target = str(final.get("latest_text") or a2a_anti_loop.strip_bridge_footer(final.get("text")))
+            issues = problems(lint_target) if lint_target else []
+            if issues and _allow_lint_block(_state_dir(), f"cli-{str(inp.get('conversationId') or 'default')[:16]}", str(inp.get("conversationId") or ""), _u_step, issues):
                 _emit({"decision": "continue", "reason": "text-lint\n" + "\n".join(issues[:12])})
                 return 0
+            _clear_lint_guard(_state_dir(), f"cli-{str(inp.get('conversationId') or 'default')[:16]}")
         _noop(event)
         return 0
     if bridge_env.nested_agent(inp):

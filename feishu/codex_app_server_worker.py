@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 
 from bridge_events import CONTRACT, MilestoneAccumulator, normalize_codex_notification
+import a2a_anti_loop
 import bridge_injection
 import agent_runtime
 import turn_delivery_guard
@@ -362,6 +363,24 @@ class MilestoneObserver:
             if event_id and event_id in self.final_event_ids:
                 return
             active_route = _load_route(self.state_dir, self.bot)
+            pub_route = turn_delivery_guard.public_route(active_route) if isinstance(active_route, dict) else None
+            raw_final = str((event.get("payload") or {}).get("text") or "").strip()
+            if event.get("event_type") == "final" and a2a_anti_loop.should_suppress_no_reply(raw_final, pub_route):
+                a2a_anti_loop.record_audit(
+                    self.state_dir,
+                    self.bot,
+                    event="no_reply_suppressed",
+                    route=pub_route,
+                    reason="explicit_no_reply",
+                    text=raw_final,
+                    runtime="codex",
+                )
+                turn_delivery_guard.compare_and_clear(
+                    self.state_dir, self.bot, (active_route or {}).get("turn_key")
+                )
+                if event_id:
+                    self.final_event_ids.add(event_id)
+                return
             if session_work.delivery_work(
                     self.bot, {"route": active_route or {}}, self.state_dir) is False:
                 return

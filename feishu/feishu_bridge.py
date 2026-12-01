@@ -118,6 +118,7 @@ import bridge_doctor  # noqa: E402  (v8 机械自愈：outbox 卡→自动修·�
 import bridge_process
 import kimi_process
 import bridge_injection  # noqa: E402  (桥/cron/watchdog/注册监督器跨进程共享注入锁)
+import a2a_anti_loop  # noqa: E402
 import a2a_delivery_guard  # noqa: E402  (四平台 A2A 防漏收：注入失败/退回空框自动回源告警与回址保底)
 import agy_auto_continue  # noqa: E402  (Antigravity 瞬时网络抖动有界自动原位续跑)
 import bridge_inbound  # noqa: E402  (accepted inbound 先于 slash/session 持久化)
@@ -2997,6 +2998,15 @@ async def _deliver_peer_result(bot_name, text, route, purpose, fragment):
         receipt(bot_name, {**base, "kind": "a2a_result_consumed", "delivered": False,
                            "suppressed": True, "reason": "peer_result_no_auto_reply"})
         return {"ok": True, "message_id": None, "suppressed": True}
+    guard = a2a_anti_loop.check_outbound_bot_reply(
+        STATE_DIR, bot_name, route, text, record_if_allowed=False,
+    )
+    if not guard["allow"]:
+        rkind = "group_no_reply" if guard["reason"] == "explicit_no_reply" else "a2a_loop_suppressed"
+        blog(bot_name, f"🛑 已拦截 A2A 回传({guard['reason']}) peer={route.get('peer')} dest={route.get('dest')}")
+        receipt(bot_name, {**base, "kind": rkind, "delivered": False,
+                           "suppressed": True, "reason": guard["reason"], "len": len(text or "")})
+        return {"ok": True, "message_id": None, "suppressed": True}
     if not route.get("mid"):
         receipt(bot_name, {**base, "kind": "peer_result", "delivered": False,
                            "err": "missing_request_mid"})
@@ -3026,6 +3036,7 @@ async def _deliver_peer_result(bot_name, text, route, purpose, fragment):
         )
         if sent["ok"]:
             a2a_delivery_guard.mark_answered(STATE_DIR, bot_name, route["mid"])
+            a2a_anti_loop.record_outbound_bot_reply(STATE_DIR, bot_name, route, text)
         receipt(bot_name, {**base, "kind": "peer_result", "target": sent["to"],
                            "delivered": sent["ok"], "via": sent["via"],
                            "mid": sent["message_id"], "err": sent["err"],
@@ -3056,6 +3067,16 @@ async def _deliver_routed_new(bot, bot_name, text, route, purpose, fragment, rou
         return {"ok": False, "message_id": None}
     if purpose == "progress" and kind in {"p2a-ext", "a2a"}:
         return "skip-progress"
+    if purpose != "progress" and kind in a2a_anti_loop.GROUP_ROUTE_KINDS:
+        guard = a2a_anti_loop.check_outbound_bot_reply(
+            STATE_DIR, bot_name, effective, text, record_if_allowed=False,
+        )
+        if not guard["allow"]:
+            rkind = "group_no_reply" if guard["reason"] == "explicit_no_reply" else "a2a_loop_suppressed"
+            blog(bot_name, f"🛑 已拦截群回环回复({guard['reason']}) target={target} at={at}")
+            receipt(bot_name, {**base, "kind": rkind, "delivered": False,
+                               "suppressed": True, "reason": guard["reason"], "len": len(text or "")})
+            return {"ok": True, "message_id": None, "suppressed": True}
 
     message_uuid = _provider_message_uuid(fragment)
     if kind == "a2a":
@@ -3065,6 +3086,8 @@ async def _deliver_routed_new(bot, bot_name, text, route, purpose, fragment, rou
                 text or "", at, message_uuid,
             )
             ok = bool(mid)
+            if ok:
+                a2a_anti_loop.record_outbound_bot_reply(STATE_DIR, bot_name, effective, text)
             history_recorded = bool(mid) and _record_automatic_outbound(
                 bot_name, effective, target, text, mid, fragment,
             )
@@ -3109,6 +3132,8 @@ async def _deliver_routed_new(bot, bot_name, text, route, purpose, fragment, rou
                                "err": str(exc)[:120] or type(exc).__name__, "len": len(text or "")})
             return {"ok": False, "message_id": None}
         ok = bool(mid)
+        if ok and purpose != "progress" and kind in a2a_anti_loop.GROUP_ROUTE_KINDS:
+            a2a_anti_loop.record_outbound_bot_reply(STATE_DIR, bot_name, effective, text)
         history_recorded = bool(mid) and _record_automatic_outbound(
             bot_name, effective, target, text, mid, fragment,
         )
@@ -3135,12 +3160,24 @@ async def _deliver_routed_plain(bot, bot_name, text, route, purpose, fragment, r
         receipt(bot_name, {**base, "kind": "send_plain", "delivered": False,
                            "via": None, "err": "no_target", "len": len(text or "")})
         return {"ok": False, "message_id": None}
+    if purpose != "progress" and kind in a2a_anti_loop.GROUP_ROUTE_KINDS:
+        guard = a2a_anti_loop.check_outbound_bot_reply(
+            STATE_DIR, bot_name, effective, text, record_if_allowed=False,
+        )
+        if not guard["allow"]:
+            rkind = "group_no_reply" if guard["reason"] == "explicit_no_reply" else "a2a_loop_suppressed"
+            blog(bot_name, f"🛑 已拦截群纯文本回环回复({guard['reason']}) target={target} at={at}")
+            receipt(bot_name, {**base, "kind": rkind, "delivered": False,
+                               "suppressed": True, "reason": guard["reason"], "len": len(text or "")})
+            return {"ok": True, "message_id": None, "suppressed": True}
     try:
         mid = await asyncio.to_thread(
             _send_text_message, bot["app_id"], bot["app_secret"], target, text or "", at,
             _provider_message_uuid(fragment),
         )
         ok = bool(mid)
+        if ok and purpose != "progress" and kind in a2a_anti_loop.GROUP_ROUTE_KINDS:
+            a2a_anti_loop.record_outbound_bot_reply(STATE_DIR, bot_name, effective, text)
         degraded = kind != "a2a"
         history_recorded = bool(mid) and _record_automatic_outbound(
             bot_name, effective, target, text, mid, fragment,
@@ -4335,14 +4372,30 @@ def _run_bot(bot_name=None):
                         peer_route = turn_delivery_guard.peer_route_from_message(
                             text, dest=_gid, at=sender, mid=msg.id,
                         )
+                        sender_is_bot = a2a_anti_loop.is_bot_sender(msg, text=text)
+                        is_card_inbound = bool(
+                            _card_placeholder or getattr(msg, "raw_content_type", "") == "interactive"
+                        )
                         if peer_route:
                             env_route = turn_delivery_guard.envelope_fields(peer_route)
-                        # 真人（无 a2a 戳 = 不是 peer bot）→ from= 用群成员 API 查真名（owner+外部人都 API 源头·不硬编码·§7.1）
-                        if (not _A2A_FROM_RE.search(text or "")) and sender and _gid:
+                        if sender_is_bot and _gid:
+                            a2a_anti_loop.record_inbound_bot_message(
+                                STATE_DIR,
+                                bot["name"],
+                                chat_id=_gid,
+                                peer_id=(peer_route.get("peer") if peer_route else sender),
+                                is_card=is_card_inbound,
+                                mid=msg.id or "",
+                            )
+                            if (not _A2A_FROM_RE.search(text or "")) and sender:
+                                from_disp = a2a_from_name(text, sender) or sender
+                                env_route = (
+                                    f"route=p2a-ext dest={_gid} at={sender} bot=1"
+                                    + (" bot_card=1" if is_card_inbound else "")
+                                )
+                        elif (not _A2A_FROM_RE.search(text or "")) and sender and _gid:
+                            a2a_anti_loop.record_human_reset(STATE_DIR, bot["name"], chat_id=_gid)
                             from_disp = (await asyncio.to_thread(_resolve_person, sender, _gid, bot)) or sender
-                            # p2a-ext（主人拍板 2026-07-05·撤掉旧「≠owner」排除）：群里【任何真人·含 owner 本人】@ bot
-                            #   → 回【原群】+ @他，不回 DM。主人原话：「只要是群，我在群里 @ 你，你就该在群里回我 + @ 我」。
-                            #   无死循环：环只 bot↔bot(peer 有戳→仍 p2a 回 DM)；真人不会无限自动回复 → 回群安全。owner 也走这条。
                             env_route = f"route=p2a-ext dest={_gid} at={sender}"
                     else:
                         from_disp, via_disp = "host", "DM"

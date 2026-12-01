@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import a2a_anti_loop  # noqa: E402
 import turn_delivery_guard  # noqa: E402
 import session_work  # noqa: E402
 
@@ -36,6 +37,25 @@ def main():
         return  # bot 里再起的智能体不是 bot 本身
 
     answer = inp.get("last_assistant_message")
+    outdir = Path(os.environ.get("FEISHU_BRIDGE_OUTBOX_DIR") or (Path.cwd() / "_autopilot"))
+    active_route = turn_delivery_guard.read_route(outdir, bot) if bot else None
+    public_route = turn_delivery_guard.public_route(active_route) if isinstance(active_route, dict) else None
+    if bot and isinstance(answer, str) and a2a_anti_loop.should_suppress_no_reply(answer, public_route):
+        if os.environ.get("FEISHU_CODEX_EVENT_STREAM") != "1":
+            a2a_anti_loop.record_audit(
+                outdir,
+                bot,
+                event="no_reply_suppressed",
+                route=public_route,
+                reason="explicit_no_reply",
+                text=answer,
+                runtime="codex",
+            )
+            turn_delivery_guard.compare_and_clear(
+                outdir, bot, (active_route or {}).get("turn_key")
+            )
+        return
+
     if isinstance(answer, str) and answer.strip():
         from user_text import stop_feedback
         feedback = stop_feedback(answer)
@@ -52,8 +72,6 @@ def main():
         # configuration cannot cause either final loss or duplicate delivery.
         return
 
-    outdir = Path(os.environ.get("FEISHU_BRIDGE_OUTBOX_DIR") or (Path.cwd() / "_autopilot"))
-    active_route = turn_delivery_guard.read_route(outdir, bot)
     if session_work.delivery_work(bot, {"route": active_route or {}}, outdir) is False:
         return
     text = (inp.get("last_assistant_message") or "").strip()

@@ -14,6 +14,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+import a2a_anti_loop
 import agent_runtime
 import bridge_injection
 import turn_delivery_guard
@@ -282,10 +283,26 @@ class WireObserver:
                         if failed_turn:
                             public["route"]["workline_gate"] = session_work.GATE_CONTRACT
                         if identity not in self.published:
-                            public.update(source_event_id=identity, ts=int(record.get("time", 0) / 1000))
-                            _append(self.outbox, public)
-                            self.published.add(identity)
-                            count += 1
+                            if (
+                                public.get("kind") == "answer"
+                                and not failed_turn
+                                and a2a_anti_loop.should_suppress_no_reply(public.get("text"), public.get("route"))
+                            ):
+                                a2a_anti_loop.record_audit(
+                                    self.state_dir,
+                                    self.bot,
+                                    event="no_reply_suppressed",
+                                    route=public.get("route"),
+                                    reason="explicit_no_reply",
+                                    text=str(public.get("text") or ""),
+                                    runtime="kimi",
+                                )
+                                self.published.add(identity)
+                            else:
+                                public.update(source_event_id=identity, ts=int(record.get("time", 0) / 1000))
+                                _append(self.outbox, public)
+                                self.published.add(identity)
+                                count += 1
                         if public.get("kind") == "answer":
                             if failed_turn:
                                 for _ in range(2):

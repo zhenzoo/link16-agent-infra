@@ -13,8 +13,40 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import a2a_anti_loop  # noqa: E402
 import session_work  # noqa: E402
 import turn_delivery_guard  # noqa: E402
+
+
+def _latest_assistant_preview(inp: dict) -> str:
+    direct = inp.get("last_assistant_message")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    tp = inp.get("transcript_path")
+    if not tp or not os.path.isfile(tp):
+        return ""
+    try:
+        from jsonl_reply_extract import _assistant_texts
+        with open(tp, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 65536))
+            raw = fh.read().decode("utf-8", errors="replace")
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("type") == "assistant":
+                texts = [t.strip() for t in _assistant_texts(rec) if t and t.strip()]
+                if texts:
+                    return "\n\n".join(texts)
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
 
 
 def _read_stdin_json():
@@ -59,6 +91,10 @@ def main():
     route = turn_delivery_guard.read_route(state_dir, bot)
     if not isinstance(route, dict) or route.get("workline_gate") != session_work.GATE_CONTRACT:
         return
+    if route.get("kind") in a2a_anti_loop.GROUP_ROUTE_KINDS:
+        latest = _latest_assistant_preview(_inp)
+        if a2a_anti_loop.should_suppress_no_reply(latest, route):
+            return
     turn_key = str(route.get("turn_key") or "")
     reason = session_work.request_stop_repair(bot, turn_key, state_dir=state_dir)
     if not reason:

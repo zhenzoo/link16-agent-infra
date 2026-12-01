@@ -18,6 +18,7 @@ import time
 import uuid
 from pathlib import Path
 
+import a2a_anti_loop
 import session_work
 import card_tables
 from user_text import problems as text_problems
@@ -1421,8 +1422,12 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
                 key and any(receipt.get("final_turn_key") == key for receipt in answers.values())
             ):
                 continue
+        silent_no_reply = (
+            kind == "answer"
+            and a2a_anti_loop.should_suppress_no_reply(r.get("text"), r.get("route"))
+        )
         record_workline = None
-        if workline_gate and kind in {"answer", "progress", "ask"}:
+        if workline_gate and kind in {"answer", "progress", "ask"} and not silent_no_reply:
             record_workline = workline_gate(r)
             if record_workline is False:
                 raise RetrySend()
@@ -1451,13 +1456,14 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
                 if _route_key(doc.get("route")) == _route_key(route)
             ]
             text = _answer_with_docs(text, matched_docs)
-            if rejected(r, text):
+            if not silent_no_reply and rejected(r, text):
                 continue
             already = (state.get("answer_delivery", {}).get("answers", {}).get(_answer_id(r, text, route)) or {})
             if already.get("completed_at") is not None:
                 continue  # A replayed old final must not close the current turn's card.
-            await _flush_v2()
-            await _flush_progress()                       # 进度卡刷到最新·保序
+            if not silent_no_reply:
+                await _flush_v2()
+                await _flush_progress()                       # 进度卡刷到最新·保序
             full = state.get("steps") or []
             state["cur_mid"] = None                        # 进度卡封口·答案另起
             state["v2_mid"] = None

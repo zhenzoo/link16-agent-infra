@@ -18,7 +18,7 @@ PEER_STAMP_RE = re.compile(
 )
 _ENVELOPE_RE = re.compile(r"\[飞书 [^\]]*\]")
 _ENVELOPE_FIELD_RE = re.compile(
-    r"(?:^|\s)(from|to|route|dest|at|peer|mid|reply_to)=([^\]\s]+)"
+    r"(?:^|\s)(from|to|route|dest|at|peer|mid|reply_to|bot|bot_card)=([^\]\s]+)"
 )
 _BATCH_LEDGER_TAIL_BYTES = 512 * 1024
 _BATCH_WINDOW_SEC = 3600.0
@@ -34,7 +34,12 @@ def _parse_envelope(envelope):
         })
         return route, fields
     if kind == "p2a-ext" and fields.get("dest"):
-        return {"kind": kind, "dest": fields["dest"], "at": fields.get("at")}, fields
+        route = {"kind": kind, "dest": fields["dest"], "at": fields.get("at")}
+        if fields.get("bot") in {"1", "true", "True"}:
+            route["bot"] = True
+        if fields.get("bot_card") in {"1", "true", "True"}:
+            route["bot_card"] = True
+        return route, fields
     if kind == "p2a":
         return {"kind": "p2a"}, fields
     return None, fields
@@ -43,8 +48,10 @@ def _parse_envelope(envelope):
 def _route_priority(route):
     """Actionable human/peer requests outrank passive a2a reply_to receipts."""
     kind = (route or {}).get("kind") or "p2a"
-    if kind in {"p2a", "p2a-ext"}:
+    if kind == "p2a" or (kind == "p2a-ext" and not (route or {}).get("bot")):
         return 3
+    if kind == "p2a-ext" and (route or {}).get("bot"):
+        return 2
     if kind == "a2a" and not route.get("reply_to"):
         return 2
     return 1
@@ -110,8 +117,9 @@ def _record_matches_route(record, route):
     if kind == "p2a":
         return chat_type == "p2p"
     if kind == "p2a-ext":
-        return (chat_type == "group" and chat_id == str(route.get("dest") or "")
-                and not bool(sender.get("is_bot")))
+        if chat_type != "group" or chat_id != str(route.get("dest") or ""):
+            return False
+        return bool(sender.get("is_bot")) if route.get("bot") else not bool(sender.get("is_bot"))
     if kind == "a2a":
         return chat_type == "group" and chat_id == str(route.get("dest") or "")
     return False
@@ -188,10 +196,14 @@ def peer_route_from_message(text, *, dest, at, mid):
 
 def envelope_fields(route):
     public = public_route(route)
-    return " ".join(
-        f"{('route' if key == 'kind' else key)}={value}"
-        for key, value in public.items()
-    )
+    parts = []
+    for key, value in public.items():
+        if key in {"bot", "bot_card"}:
+            if value:
+                parts.append(f"{key}=1")
+            continue
+        parts.append(f"{('route' if key == 'kind' else key)}={value}")
+    return " ".join(parts)
 
 
 def route_from_prompt(prompt, *, state_dir=None, bot=None):
@@ -233,6 +245,9 @@ def public_route(route):
     for key in ("dest", "at", "peer", "mid", "reply_to", "tenant_key"):
         if route.get(key):
             result[key] = route[key]
+    for flag in ("bot", "bot_card"):
+        if route.get(flag) in {True, "1", "true", "True"}:
+            result[flag] = True
     return result
 
 

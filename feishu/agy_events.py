@@ -526,10 +526,10 @@ def build_answer_record(
         anchor = f"agy:{cid}:{user_step}"
 
     reason = str(termination_reason or "").strip().upper()
-    joined = "\n\n".join(final_parts).strip()
+    latest_text = final_parts[-1] if final_parts else ""
     err_info = None
-    if reason in {"", "NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "INJECTED_RESPONSE"} and joined:
-        answer_text = joined + "\n\n---\n✅ 已完成"
+    if reason in {"", "NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "INJECTED_RESPONSE"} and latest_text:
+        answer_text = latest_text + "\n\n---\n✅ 已完成"
     elif reason == "USER_CANCELED":
         answer_text = "⏹ Antigravity 本轮已取消。"
     elif reason == "ERROR":
@@ -555,6 +555,7 @@ def build_answer_record(
         "anchor": anchor,
         "answer_step": last_answer_step,
         "has_new_content": has_new_content,
+        "latest_text": latest_text,
         "text": answer_text,
         "ts": int(time.time()),
     }

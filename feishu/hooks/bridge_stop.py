@@ -309,12 +309,11 @@ def main():
     if turn_delivery_guard.peer_turn_closed(active_at_stop):
         _trace(f"EXIT bot={bot} peer 回合已产出 final，不沿用旧回址发送 Stop 续跑输出")
         return
-    if session_work.delivery_work(bot, {"route": active_at_stop or {}}, outdir) is False:
-        _trace(f"WAIT bot={bot} feishu-workline 仍 pending，本次 Stop 不产出 answer")
-        return
+    workline_blocked = session_work.delivery_work(bot, {"route": active_at_stop or {}}, outdir) is False
     # import 从【hook 自身的 orchestrator/】(永在 xhs 仓库)·不靠 CLAUDE_PROJECT_DIR：config bot cwd≠xhs 时
     # 它指错 → import 失败 → 下面 except 静默 return → 该 bot 回复全丢(2026-06-17 实证 config bot 形同失声)。
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import a2a_anti_loop  # noqa: E402
     try:
         from jsonl_reply_extract import _is_real_user_message, _assistant_texts  # 复用 SSOT 解析
     except Exception as _e:                       # noqa: BLE001
@@ -340,6 +339,34 @@ def main():
     if not cards:
         return                                    # 终结态无文本（只工具/思考收尾）或竞态超时 → 不发
 
+    try:
+        active_route = json.loads((outdir / f"bridge-turn-route-{bot}.json").read_text(encoding="utf-8"))
+        route = turn_delivery_guard.public_route(active_route)
+    except (OSError, ValueError, json.JSONDecodeError):
+        active_route = None
+        route = None
+
+    if len(cards) == 1 and a2a_anti_loop.should_suppress_no_reply(cards[0], route):
+        a2a_anti_loop.record_audit(
+            outdir,
+            bot,
+            event="no_reply_suppressed",
+            route=route,
+            reason="explicit_no_reply",
+            text=cards[0],
+            runtime="claude",
+        )
+        _write_cursor(outdir, bot, sid, r.get("consumed_line") or 0, tp)
+        turn_delivery_guard.compare_and_clear(
+            outdir, bot, (active_route or {}).get("turn_key")
+        )
+        _trace(f"SUPPRESS bot={bot} [NO_REPLY] 群静默结单 route={route}")
+        return
+
+    if workline_blocked:
+        _trace(f"WAIT bot={bot} feishu-workline 仍 pending，本次 Stop 不产出 answer")
+        return
+
     # 过程小结 footer 只附在【最后一张卡】(收尾卡)（复用 progress·像旧答案卡的「✅已完成·🔧·💭·🪙」行·失败不致命）
     try:
         from jsonl_reply_extract import progress, _fmt_k
@@ -357,15 +384,6 @@ def main():
     # 每张卡各写一条 answer 记录（drainer 按 _ans_key=hash(text) 内容去重·不同卡内容不同→各自成卡·保序）
     anchor = r.get("anchor_line")
     outbox = outdir / f"bridge-outbox-{bot}.jsonl"
-    # per-turn 路由(2026-06-28)：Stop 时读 turn-route 钉进 answer 记录——此刻 turn-route = 本轮路由
-    # （Claude 串行·下一轮 UserPromptSubmit 还没开火覆盖它）→ drainer 异步 drain answer 时按记录里钉死的 route
-    # 投递·不受下一轮覆盖（防 p2a 答案漏进 a2a 群）。progress 走 _reply_dest(turn 内·无竞态)·此处只管 answer。
-    try:
-        active_route = json.loads((outdir / f"bridge-turn-route-{bot}.json").read_text(encoding="utf-8"))
-        route = turn_delivery_guard.public_route(active_route)
-    except (OSError, ValueError, json.JSONDecodeError):
-        active_route = None
-        route = None
     try:
         outbox.parent.mkdir(exist_ok=True)
         with open(outbox, "a", encoding="utf-8") as f:
