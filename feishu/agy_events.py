@@ -66,8 +66,8 @@ _HARD_ERROR_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "model_or_endpoint_not_found",
         re.compile(
-            r"(?:requested\s+entity\s+was\s+not\s+found|model\s+not\s+found|"
-            r"\bnot_found\b|\b404\s+not\s+found\b|(?:code|status)\s*[:=]\s*404\b)",
+            r"(?:model\s+not\s+found|models/[^\s]+\s+(?:is\s+)?not\s+found|"
+            r"selected\s+model\s+[^\r\n]{0,80}not\s+available)",
             re.IGNORECASE,
         ),
         "模型或服务端接口不存在（404 NOT_FOUND）",
@@ -448,6 +448,25 @@ def latest_turn_error(transcript_path: str | Path | None) -> str:
     return ""
 
 
+_UPSTREAM_ENTITY_404_RE = re.compile(
+    r"(?:requested\s+entity\s+was\s+not\s+found|\bnot_found\b|"
+    r"\b404\s+not\s+found\b|(?:code|status)\s*[:=]\s*404\b)",
+    re.IGNORECASE,
+)
+
+
+def _has_prior_successful_response(transcript_path: str | Path | None) -> bool:
+    if not transcript_path:
+        return False
+    rows = _read_jsonl(Path(transcript_path))
+    for _line_no, rec in rows:
+        if rec.get("type") != "PLANNER_RESPONSE":
+            continue
+        if rec.get("status") == "DONE" or rec.get("content") or rec.get("tool_calls"):
+            return True
+    return False
+
+
 def classify_error(
     error_text: str | None = None,
     *,
@@ -482,6 +501,21 @@ def classify_error(
                 "code": code,
                 "summary": summary,
             }
+    if _UPSTREAM_ENTITY_404_RE.search(combined):
+        if _has_prior_successful_response(transcript_path):
+            return {
+                "kind": "transient_upstream_404",
+                "recoverable": True,
+                "code": "transient_entity_not_found_404",
+                "max_retries": 1,
+                "summary": "上游服务端中段瞬时 404（Requested entity was not found）",
+            }
+        return {
+            "kind": "hard_error",
+            "recoverable": False,
+            "code": "model_or_endpoint_not_found",
+            "summary": "模型或服务端接口不存在（404 NOT_FOUND）",
+        }
     for code, pattern, summary in _TRANSIENT_NETWORK_RULES:
         if pattern.search(combined):
             return {

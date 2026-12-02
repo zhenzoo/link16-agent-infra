@@ -272,6 +272,90 @@ class InjectBusyGuardTest(unittest.TestCase):
         claude_clear = "output:\n> quoted " + MARK + "\n──────❯ "
         self.assertFalse(fb._composer_holds_paste(claude_clear, MARK))
 
+    def test_agy_wrapped_divider_and_extended_mode_placeholders_remain_injectable(self):
+        wrapped_b5 = (
+            "────────────────────────────────────────────────────────────\n"
+            "> 历史旧消息\n"
+            "● Ran (python check.py)\n"
+            "  已完成。\n"
+            "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n"
+            "─\n"
+            ">\n"
+            "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n"
+            "─\n"
+            "? for shortcuts   auto · Gemini 4 Neon · xhig\n"
+            "h\n"
+        )
+        self.assertTrue(fb._agy_empty_composer(wrapped_b5))
+
+        task_bar_b4 = (
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "  ● [17:30:23] python docio_cli.py running\n"
+            "────────────────────────────────────────\n"
+            "  Press up to edit queued messages   auto · Gemini 4 Neon · xhigh · 1 task(s)\n"
+        )
+        self.assertTrue(fb._agy_empty_composer(task_bar_b4))
+
+        for placeholder in (
+            "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+            "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+        ):
+            scr = f"────────────────────────────────────────\n> {placeholder}\n────────────────────────────────────────\n? for shortcuts\n"
+            self.assertTrue(fb._agy_empty_composer(scr), msg=placeholder)
+
+    def test_agy_feedback_survey_overlay_is_auto_skipped_and_never_deadlocks_injection(self):
+        survey_screen = (
+            "────────────────────────────────────────────────────────────\n"
+            "> [桥转交] 上一条已提交的消息\n"
+            "● Ran (python session_work.py decide)\n"
+            "──────\n"
+            "⚠ NOT_FOUND (code 404): Requested entity was not found.\n"
+            "Error ID: ce56ef96-cf00-4d2e-8150-d662605261aa-723\n"
+            "\n"
+            " How's the CLI experience so far? Help us improve:\n"
+            " [1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+            "\n"
+            "? for shortcuts   auto · Gemini 4 Neon · xhigh\n"
+        )
+        recovered_empty = (
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts   auto · Gemini 4 Neon · xhigh\n"
+        )
+        self.assertTrue(fb._agy_feedback_survey_active(survey_screen))
+        self.assertFalse(fb._agy_empty_composer(survey_screen))
+
+        screens = [survey_screen, recovered_empty, recovered_empty]
+        calls = []
+        bot = {"name": "unit-agy", "agent": "agy"}
+        with mock.patch.object(fb, "wmux", side_effect=lambda *a: calls.append(a)), \
+             mock.patch.object(fb, "read_screen", side_effect=lambda *_a: screens.pop(0) if len(screens) > 1 else screens[0]), \
+             mock.patch("time.sleep"):
+            ok = fb._inject("pty", "ws", MARK, runtime_bot=bot)
+        self.assertTrue(ok)
+        self.assertEqual(calls[0], ("send", "pty", "0", "--allow-ws", "ws"))
+        self.assertEqual(calls[1][0], "paste")
+        self.assertEqual(calls[2][0], "enter")
+
+        revealed_draft = (
+            "────────────────────────────────────────\n"
+            "> 用户手打到一半的草稿\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts\n"
+        )
+        screens2 = [survey_screen, revealed_draft]
+        calls2 = []
+        with mock.patch.object(fb, "wmux", side_effect=lambda *a: calls2.append(a)), \
+             mock.patch.object(fb, "read_screen", side_effect=lambda *_a: screens2.pop(0) if len(screens2) > 1 else screens2[0]), \
+             mock.patch("time.sleep"):
+            with self.assertRaises(fb.bridge_inbox.InputSurfaceUnavailable) as cm:
+                fb._inject("pty", "ws", MARK, runtime_bot=bot)
+        self.assertEqual(calls2, [("send", "pty", "0", "--allow-ws", "ws")])
+        self.assertIn("已有未提交草稿", str(cm.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

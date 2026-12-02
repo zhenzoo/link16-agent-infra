@@ -2046,18 +2046,45 @@ def replace_session(bot, defaults, *, create=False):
         return result
 
 
-_AGY_PROMPT_RE = re.compile(r"(?m)^─{4,}[ \t]*\r?\n[ \t]*>(?:[ \t]|$)")
-_AGY_DIVIDER_RE = re.compile(r"(?m)^─{4,}[ \t]*$")
+_AGY_PROMPT_RE = re.compile(r"(?m)^─{4,}[ \t]*(?:\r?\n─+[ \t]*)*\r?\n[ \t]*>(?:[ \t]|$)")
+_AGY_DIVIDER_RE = re.compile(r"(?m)^─{4,}[ \t]*(?:\r?\n─+[ \t]*)*$")
 _AGY_EMPTY_PLACEHOLDER_RE = re.compile(
-    r"^(?:(?:Auto|Plan|Ask|Review|YOLO|Safe)\s+mode:\s+[^\r\n]+\(shift\+tab to cycle\)"
+    r"^(?:[A-Za-z][A-Za-z0-9\- ]{1,24}\s+mode:\s+[^\r\n]+\(shift\+tab to cycle\)"
     r"|Type (?:your|a) message\.\.\.|Ask anything\.\.\.)$",
     re.IGNORECASE,
 )
+_AGY_FEEDBACK_SURVEY_RE = re.compile(
+    r"(?:\[1\]\s*Good[^\r\n]*\[0\]\s*Skip|"
+    r"How(?:'s|\s+is)\s+the\s+CLI\s+experience\s+so\s+far\?|"
+    r"How\s+was\s+this\s+response\?)",
+    re.IGNORECASE,
+)
+_AGY_TURN_BODY_AFTER_DIVIDER_RE = re.compile(
+    r"(?m)^\s*(?:[○●▸]\s+(?:Thought|Ran|Explored|Edited)\b|⚠\s+)",
+)
+
+
+def _agy_feedback_survey_active(screen):
+    if not screen:
+        return False
+    lines = [ln for ln in screen.splitlines() if ln.strip()]
+    tail_block = "\n".join(lines[-12:])
+    match = None
+    for m in _AGY_FEEDBACK_SURVEY_RE.finditer(tail_block):
+        match = m
+    if not match:
+        return False
+    after = tail_block[match.end():]
+    live_prompt = _AGY_PROMPT_RE.search(after)
+    if live_prompt and _AGY_DIVIDER_RE.search(after[live_prompt.end():]):
+        return False
+    return True
 
 
 def _agy_composer_draft(screen):
-    """Return the visible draft inside Antigravity CLI's bordered `>` composer, or None if unreadable."""
     if not screen:
+        return None
+    if _agy_feedback_survey_active(screen):
         return None
     starts = list(_AGY_PROMPT_RE.finditer(screen))
     if not starts:
@@ -2066,13 +2093,29 @@ def _agy_composer_draft(screen):
     end_match = _AGY_DIVIDER_RE.search(tail)
     if not end_match:
         return None
+    after_divider = tail[end_match.end():]
+    if _AGY_TURN_BODY_AFTER_DIVIDER_RE.search(after_divider):
+        return None
     return tail[:end_match.start()].strip()
 
 
-def _agy_empty_composer(screen):
-    """True only when Antigravity CLI's live bordered `>` composer is visibly empty or shows a mode hint."""
+def _agy_surface_diagnosis(screen):
+    if _agy_feedback_survey_active(screen):
+        return False, "feedback_survey"
     draft = _agy_composer_draft(screen)
-    return draft == "" or bool(draft and _AGY_EMPTY_PLACEHOLDER_RE.fullmatch(draft))
+    if draft == "" or bool(draft and _AGY_EMPTY_PLACEHOLDER_RE.fullmatch(draft)):
+        return True, "empty"
+    if draft is None:
+        non_empty = [ln.strip() for ln in (screen or "").splitlines() if ln.strip()]
+        tail_line = non_empty[-1][:60] if non_empty else "空屏"
+        return False, f"未识别到输入框边界（末行：{tail_line}）"
+    snippet = re.sub(r"\s+", " ", draft)[:40]
+    return False, f"已有未提交草稿（前40字：{snippet}）"
+
+
+def _agy_empty_composer(screen):
+    empty, _reason = _agy_surface_diagnosis(screen)
+    return empty
 
 
 def _composer_holds_paste(screen, marker):
@@ -2156,14 +2199,24 @@ def _inject_unlocked(pty, workspace_id, marker, *, runtime_bot=None, require_nat
         if not empty:
             raise bridge_inbox.InputSurfaceUnavailable('输入框不是可核实的空稿；本次零写入')
     elif is_agy:
-        # Same zero-write guard for Antigravity CLI: never glue a new message
-        # onto an unsubmitted or truncated composer draft.
         try:
-            empty = _agy_empty_composer(read_screen(pty, None))
+            screen = read_screen(pty, None)
         except RuntimeError as exc:
             raise bridge_inbox.InputSurfaceUnavailable('输入框无法读取；本次零写入') from exc
+        empty, diag = _agy_surface_diagnosis(screen)
+        if not empty and diag == "feedback_survey":
+            wmux("send", pty, "0", *allow)
+            time.sleep(0.4)
+            try:
+                screen = read_screen(pty, None)
+            except RuntimeError as exc:
+                raise bridge_inbox.InputSurfaceUnavailable('输入框无法读取；本次零写入') from exc
+            empty, diag = _agy_surface_diagnosis(screen)
         if not empty:
-            raise bridge_inbox.InputSurfaceUnavailable('输入框已有未提交草稿或画面未就绪；本次零写入')
+            detail = "AGY 评分条遮挡输入框且自动 Skip 后仍未恢复" if diag == "feedback_survey" else diag
+            raise bridge_inbox.InputSurfaceUnavailable(
+                f'输入框已有未提交草稿或画面未就绪；本次零写入（{detail}）'
+            )
     wmux("paste", pty, marker, *allow,
          *(["--win32-input"] if win32_input else []))
     # ① 线性分档 settle（块数 = 字数÷100·向上取整）
@@ -4897,10 +4950,12 @@ def _run_bot(bot_name=None):
         asyncio.create_task(_recover_close_cards())
         control.publish('ready', inbox=durable_inbox.counts())
         blog(bname, '持久收件已就绪：落盘后确认接收；stop 立即生效，未完成的待办重启后续接。')
+        surface_alert_at = {}
         async def _dispatch(payload, received):
             control.publish('handling', message_id=payload['message']['message_id'])
             try:
                 await ch.dispatch_saved(payload, received, inbound_handler)
+                surface_alert_at.pop(bname, None)
             except bridge_inbox.NonRetryableHandoffError as exc:
                 await card_send(ch, payload['message']['chat_id'],
                                 f"❌ 启动失败：{exc}\n原消息已保存在收件队列，已停止自动重试；请排除故障后重新发送。", bname)
@@ -4908,10 +4963,26 @@ def _run_bot(bot_name=None):
             except Exception as exc:
                 row = durable_inbox.get(payload['message']['message_id']) or {}
                 if isinstance(exc, bridge_inbox.RetryableHandoffError):
-                    # A zero-write / verified cleared failure is recoverable.
-                    # consume() returns it to the durable queue.
-                    # Do not send the old alarming "terminal unconfirmed" card.
                     blog(bname, f"[{payload['message']['message_id'][-6:]}] 已确认未提交，原消息保留并自动重试")
+                    attempts = int(row.get('attempts') or 0)
+                    now_ts = time.time()
+                    if (isinstance(exc, bridge_inbox.InputSurfaceUnavailable)
+                            and attempts >= 4
+                            and (now_ts - surface_alert_at.get(bname, 0.0)) >= 900.0):
+                        sess = load_session(bname) or {}
+                        owner_tgt = load_owner(bname) or sess.get('open_id') or sess.get('chat_id')
+                        if owner_tgt:
+                            surface_alert_at[bname] = now_ts
+                            alert_text = (
+                                f"⚠️ **[{bname}] 终端输入框持续不可注入（第 {attempts} 次重试）**\n\n"
+                                f"- 原因：{str(exc)[:180]}\n"
+                                "- 状态：原消息已保存在收件队列，零丢失并将继续自动重试。\n"
+                                "- 处置：可发 `/screen` 查看现场或在终端处理后自动续投。"
+                            )
+                            try:
+                                await card_send(ch, owner_tgt, alert_text, bname)
+                            except Exception:  # noqa: BLE001
+                                pass
                     raise
                 if row.get('state') in {'submitting', 'awaiting_confirmation', 'uncertain'}:
                     if agent_runtime.uses_app_server(bot):

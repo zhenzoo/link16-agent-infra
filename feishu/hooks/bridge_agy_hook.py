@@ -511,6 +511,7 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
         step_for_retry = cur_user_step if isinstance(cur_user_step, int) else 0
         if err_info["recoverable"]:
             if agy_auto_continue.bridge_supports_auto_continue(sd, bot):
+                err_max_retries = int(err_info.get("max_retries") or agy_auto_continue.MAX_RETRIES)
                 decision = agy_auto_continue.on_transient_error(
                     sd,
                     bot,
@@ -523,6 +524,7 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
                     else None,
                     error_code=err_info["code"],
                     error_summary=err_info["summary"],
+                    max_retries=err_max_retries,
                 )
                 if decision["action"] in {"retry", "duplicate"}:
                     if cid:
@@ -537,8 +539,8 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
                     _emit({"decision": "stop"})
                     return
                 retry_summary = agy_auto_continue.format_exhausted_summary(
-                    attempts=int(decision.get("attempts") or agy_auto_continue.MAX_RETRIES),
-                    max_retries=int(decision.get("max_retries") or agy_auto_continue.MAX_RETRIES),
+                    attempts=int(decision.get("attempts") or err_max_retries),
+                    max_retries=int(decision.get("max_retries") or err_max_retries),
                     summary=err_info["summary"],
                 )
                 if isinstance(decision.get("route"), dict):

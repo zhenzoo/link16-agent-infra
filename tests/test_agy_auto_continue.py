@@ -11,6 +11,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "feishu"))
+sys.path.insert(0, str(ROOT / "feishu" / "hooks"))
 
 import agy_auto_continue  # noqa: E402
 import agy_events  # noqa: E402
@@ -601,6 +602,133 @@ class BridgeAutoContinueExecutorTests(unittest.TestCase):
                 sd, bot, {"conversationId": new_parent_cid, "transcriptPath": str(new_tp), "lastUserInput": "fresh prompt"},
                 "PreInvocation",
             ))
+
+
+class MidSession404RecoveryTests(unittest.TestCase):
+    REAL_1653_404_ERR = (
+        "transport error (NotFound, HTTP 404): Requested entity was not found.: "
+        "NOT_FOUND (code 404): Requested entity was not found."
+    )
+
+    def _run_hook(self, state_dir: Path, payload: dict, *, bot: str = "bot-b1") -> dict:
+        script = ROOT / "feishu" / "hooks" / "bridge_agy_hook.py"
+        env = os.environ.copy()
+        env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        env["FEISHU_BRIDGE_SESSION"] = bot
+        env["FEISHU_BRIDGE_OUTBOX_DIR"] = str(state_dir)
+        env["LINK16_WORK_LINE"] = "off"
+        done = subprocess.run(
+            [sys.executable, str(script)],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def _read_outbox(self, state_dir: Path, bot: str = "bot-b1") -> list[dict]:
+        p = state_dir / f"bridge-outbox-{bot}.jsonl"
+        if not p.is_file():
+            return []
+        return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    def test_classify_error_distinguishes_mid_session_404_from_cold_start_and_missing_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cold_tp = Path(tmp) / "cold.jsonl"
+            cold_tp.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "hi"},
+                    {"step_index": 1, "type": "ERROR_MESSAGE", "status": "DONE", "error": self.REAL_1653_404_ERR},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            cold_info = agy_events.classify_error(self.REAL_1653_404_ERR, transcript_path=cold_tp)
+            self.assertEqual(cold_info["kind"], "hard_error")
+            self.assertFalse(cold_info["recoverable"])
+            self.assertEqual(cold_info["code"], "model_or_endpoint_not_found")
+
+            mid_tp = Path(tmp) / "mid.jsonl"
+            mid_tp.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "turn 1"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "ok"},
+                    {"step_index": 717, "type": "USER_INPUT", "status": "DONE", "content": "turn 2"},
+                    {"step_index": 723, "type": "ERROR_MESSAGE", "status": "DONE", "error": self.REAL_1653_404_ERR},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            mid_info = agy_events.classify_error(self.REAL_1653_404_ERR, transcript_path=mid_tp)
+            self.assertEqual(mid_info["kind"], "transient_upstream_404")
+            self.assertTrue(mid_info["recoverable"])
+            self.assertEqual(mid_info["code"], "transient_entity_not_found_404")
+            self.assertEqual(mid_info["max_retries"], 1)
+
+            explicit_missing_model = agy_events.classify_error(
+                "404 NOT_FOUND: model not found: gemini-99", transcript_path=mid_tp,
+            )
+            self.assertEqual(explicit_missing_model["kind"], "hard_error")
+            self.assertFalse(explicit_missing_model["recoverable"])
+
+    def test_hook_mid_session_404_retries_once_and_exhausts_on_repeat_404(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sd = root / "state"
+            sd.mkdir()
+            tp = root / "transcript.jsonl"
+            agy_auto_continue.touch_bridge_capability(sd, "bot-b1")
+
+            rows = [
+                {"step_index": 1, "type": "USER_INPUT", "status": "DONE", "content": "prev"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "prev ok"},
+                {"step_index": 717, "type": "USER_INPUT", "status": "DONE",
+                 "content": "<USER_REQUEST>\n检查状态 [飞书 from=host to=bot-b1 via=DM route=p2a mid=om_1]\n</USER_REQUEST>"},
+                {"step_index": 723, "type": "ERROR_MESSAGE", "status": "DONE", "error": self.REAL_1653_404_ERR},
+            ]
+            tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+            self._run_hook(sd, {
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "conversationId": "cid-404",
+                "transcriptPath": str(tp),
+                "lastUserInput": "检查状态 [飞书 from=host to=bot-b1 via=DM route=p2a mid=om_1]",
+            })
+            out1 = self._run_hook(sd, {
+                "hookEventName": "Stop",
+                "conversationId": "cid-404",
+                "transcriptPath": str(tp),
+                "terminationReason": "ERROR",
+            })
+            self.assertEqual(out1, {"decision": "stop"})
+            self.assertEqual(self._read_outbox(sd), [])
+            st = agy_auto_continue.read_state(sd, "bot-b1")
+            self.assertIsNotNone(st)
+            self.assertEqual(st["attempts"], 1)
+            self.assertEqual(st["max_retries"], 1)
+
+            due = agy_auto_continue.claim_due_retry(sd, "bot-b1", now=time.time() + 10.0)
+            self.assertEqual(due["kind"], "due")
+            rows.extend([
+                {"step_index": 724, "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"},
+                {"step_index": 725, "type": "ERROR_MESSAGE", "status": "DONE", "error": self.REAL_1653_404_ERR},
+            ])
+            tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+            self._run_hook(sd, {
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "conversationId": "cid-404",
+                "transcriptPath": str(tp),
+                "lastUserInput": "继续",
+            })
+            self._run_hook(sd, {
+                "hookEventName": "Stop",
+                "conversationId": "cid-404",
+                "transcriptPath": str(tp),
+                "terminationReason": "ERROR",
+            })
+            outbox = self._read_outbox(sd)
+            self.assertEqual(len(outbox), 1)
+            self.assertIn("1/1 次仍未恢复", outbox[0]["text"])
+            self.assertIsNone(agy_auto_continue.read_state(sd, "bot-b1"))
 
 
 if __name__ == "__main__":

@@ -59,8 +59,9 @@ class BotControlTests(unittest.TestCase):
         done_screen = (
             "Thought for 6s\n"
             "已完成检查。\n"
-            "[1] Good  [2] Fine  [3] Bad  [0] Skip\n"
-            "> "
+            " How's the CLI experience so far? Help us improve:\n"
+            " [1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+            "? for shortcuts\n"
         )
         parsed_done = bot_control.parse_screen_reply(done_screen)
         self.assertEqual(parsed_done["session_state"], "idle")

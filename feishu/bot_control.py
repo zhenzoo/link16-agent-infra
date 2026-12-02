@@ -75,7 +75,9 @@ _LIVE_BUSY_RE = re.compile(
     re.IGNORECASE,
 )
 _FEEDBACK_BAR_RE = re.compile(
-    r"(?:\[1\]\s*Good.*(?:\[2\]\s*Fine|\[0\]\s*Skip)|How\s+was\s+this\s+response\?)",
+    r"(?:\[1\]\s*Good.*(?:\[2\]\s*Fine|\[0\]\s*Skip)|"
+    r"How(?:'s|\s+is)\s+the\s+CLI\s+experience\s+so\s+far\?|"
+    r"How\s+was\s+this\s+response\?)",
     re.IGNORECASE,
 )
 _TRANSIENT_NET_ERR_RE = re.compile(

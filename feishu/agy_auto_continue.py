@@ -246,7 +246,12 @@ def on_transient_error(
             cur.get("workline_gate") if same_incident else workline_gate
         )
 
-        if prev_attempts >= int(max_retries):
+        eff_max = (
+            min(int(cur.get("max_retries") or max_retries), int(max_retries))
+            if same_incident
+            else int(max_retries)
+        )
+        if prev_attempts >= eff_max:
             _remove_state_unlocked(sd, bot)
             _append_audit(
                 sd, bot, "exhausted",
@@ -254,7 +259,7 @@ def on_transient_error(
                 root_user_step=root_user_step,
                 user_step=user_step,
                 attempts=prev_attempts,
-                max_retries=int(max_retries),
+                max_retries=eff_max,
                 error_code=error_code,
                 error_summary=error_summary,
                 route_kind=(preserved_route or {}).get("kind"),
@@ -262,7 +267,7 @@ def on_transient_error(
             return {
                 "action": "exhausted",
                 "attempts": prev_attempts,
-                "max_retries": int(max_retries),
+                "max_retries": eff_max,
                 "route": preserved_route,
                 "error_summary": error_summary,
             }
@@ -278,7 +283,7 @@ def on_transient_error(
             "root_user_step": root_user_step,
             "last_error_user_step": int(user_step),
             "attempts": attempt,
-            "max_retries": int(max_retries),
+            "max_retries": eff_max,
             "status": "pending",
             "delay_sec": delay,
             "next_retry_at": now_ts + delay,
@@ -297,7 +302,7 @@ def on_transient_error(
             root_user_step=root_user_step,
             user_step=user_step,
             attempt=attempt,
-            max_retries=int(max_retries),
+            max_retries=eff_max,
             delay_sec=delay,
             error_code=error_code,
             error_summary=error_summary,
@@ -306,7 +311,7 @@ def on_transient_error(
         return {
             "action": "retry",
             "attempt": attempt,
-            "max_retries": int(max_retries),
+            "max_retries": eff_max,
             "delay_sec": delay,
             "next_retry_at": next_state["next_retry_at"],
             "route": preserved_route,
