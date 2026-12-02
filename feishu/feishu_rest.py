@@ -38,7 +38,10 @@ def tenant_token(app_id, secret):
     return d["tenant_access_token"]
 
 
-def send_msg(token, receive_id_type, receive_id, msg_type, content):
+def send_msg(token, receive_id_type, receive_id, msg_type, content, *, bot_name=None, route=None):
+    if msg_type == "text":
+        import owner_card_guard
+        owner_card_guard.assert_text_allowed(bot_name, receive_id, route=route)
     d = api("POST", f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={receive_id_type}",
             token=token, body={"receive_id": receive_id, "msg_type": msg_type,
                                "content": json.dumps(content, ensure_ascii=False)})

@@ -73,7 +73,7 @@ def _session_chat(bot):
     return None
 
 
-async def _go(app_id, app_secret, target, file_path, text):
+async def _go(app_id, app_secret, target, file_path, text, *, bot_name=None, default_dm=False):
     from lark_channel import FeishuChannel, OutboundFile, MediaSource  # noqa: E402
     ch = FeishuChannel(app_id=app_id, app_secret=app_secret)
     p = Path(file_path)
@@ -85,12 +85,24 @@ async def _go(app_id, app_secret, target, file_path, text):
         err = getattr(res, "error", None)
         file_err = f"code={getattr(err, 'code', None)} {getattr(err, 'hint', None)}" if err else "unknown"
     text_ok = None
-    if text:                                  # caption 不支持 → 文件后另发一条文字消息
-        try:
-            r2 = await ch.send(target, {"text": text})
-            text_ok = bool(getattr(r2, "success", False))
-        except Exception:  # noqa: BLE001
-            text_ok = False
+    if text:
+        import owner_card_guard
+        if owner_card_guard.is_owner_target(bot_name, target, default_dm=default_dm):
+            card_res = owner_card_guard.send_owner_card(
+                app_id,
+                app_secret,
+                target,
+                text,
+                bot_name=bot_name,
+                enforce_text_lint=True,
+            )
+            text_ok = bool(card_res["ok"])
+        else:
+            try:
+                r2 = await ch.send(target, {"text": text})
+                text_ok = bool(getattr(r2, "success", False))
+            except Exception:  # noqa: BLE001
+                text_ok = False
     return file_ok, file_err, text_ok
 
 
@@ -112,7 +124,9 @@ def main():
     if not target:
         raise SystemExit(f"❌ 没有可发目标（--to 没给，且 bridge-session-{a.bot}.json 无 chat_id·先在飞书 @ 它一次）")
     app_id, app_secret = _bot_creds(a.bot)
-    file_ok, file_err, text_ok = asyncio.run(_go(app_id, app_secret, target, a.file, a.text))
+    file_ok, file_err, text_ok = asyncio.run(
+        _go(app_id, app_secret, target, a.file, a.text, bot_name=a.bot, default_dm=not bool(a.to))
+    )
     out = {"file_ok": file_ok, "file_err": file_err, "text_ok": text_ok,
            "bot": a.bot, "to": target, "file": p.name, "size_bytes": p.stat().st_size}
     if a.json:

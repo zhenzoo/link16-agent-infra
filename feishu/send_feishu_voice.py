@@ -203,11 +203,23 @@ def main():
         send_msg(token, rit, target, "audio", {"file_key": file_key})
         text_ok = None
         if a.text:
-            try:
-                send_msg(token, rit, target, "text", {"text": a.text})
-                text_ok = True
-            except SystemExit:
-                text_ok = False
+            import owner_card_guard
+            if owner_card_guard.is_owner_target(a.bot, target, default_dm=not bool(a.to)):
+                card_res = owner_card_guard.send_owner_card(
+                    app_id,
+                    app_secret,
+                    target,
+                    a.text,
+                    bot_name=a.bot,
+                    enforce_text_lint=True,
+                )
+                text_ok = bool(card_res["ok"])
+            else:
+                try:
+                    send_msg(token, rit, target, "text", {"text": a.text})
+                    text_ok = True
+                except SystemExit:
+                    text_ok = False
     finally:
         if tmp and tmp.exists():
             try:

@@ -231,9 +231,19 @@ class ProviderMessageUuidTests(unittest.TestCase):
 
 class RoutedFinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self._prev_bridge_state = feishu_bridge.STATE_DIR
+        self._prev_guard_state = feishu_bridge.owner_card_guard.STATE_DIR
+        feishu_bridge.STATE_DIR = Path(self._tmp_dir.name)
+        feishu_bridge.owner_card_guard.STATE_DIR = Path(self._tmp_dir.name)
         self.bot = {"app_id": "app", "app_secret": "secret"}
         self.receipts = []
         self.route_to_dest = lambda route: (route.get("dest") or "oc_dm", route.get("at"))
+
+    def tearDown(self):
+        feishu_bridge.STATE_DIR = self._prev_bridge_state
+        feishu_bridge.owner_card_guard.STATE_DIR = self._prev_guard_state
+        self._tmp_dir.cleanup()
 
     async def test_route_kind_not_target_prefix_selects_format(self):
         interactive, texts = [], []
@@ -409,7 +419,8 @@ class RoutedFinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(progress["ok"])
         self.assertEqual(len(answer_calls), feishu_bridge.CARD_SEND_ATTEMPTS)
         self.assertEqual(len(progress_calls), 1)
-        self.assertEqual([row["fallback"] for row in self.receipts], ["text", "text"])
+        self.assertEqual([row["fallback"] for row in self.receipts], [None, None])
+        self.assertEqual([row["owner_card_only"] for row in self.receipts], [True, True])
         self.assertEqual([row["attempts"] for row in self.receipts], [feishu_bridge.CARD_SEND_ATTEMPTS, 1])
 
 

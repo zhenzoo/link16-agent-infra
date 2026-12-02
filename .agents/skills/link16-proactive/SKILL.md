@@ -51,10 +51,11 @@ description: Link16 主动工作台。按本人职责分派和追单，收执行
 | **Phase 2 审阅与委派** | 主号核目标机运行、额度和在途工作后沿原单分派。消息显示收件人、出处及拟回全文。业务和审批均使用 TASTE-010 四列。单据直达与「到费用报销页，再点草稿箱」按 SOP-151 各验实际落点。七天日轴跨周、跨月，已闭环事项按真实日期与原件去重补录，同日节点纵排、全称可读 | `python feishu/proactive_dispatch.py --help`、`python feishu/proactive_scanner.py --bot <bot> --days 7 --actions-json feishu/_state/proactive/<bot>/workbench.json --out-html <业务仓>/docs/proactive-triage-board.html --out-json feishu/_state/proactive/<bot>/latest.json` |
 | **Phase 3 确认执行** | 按具体授权分派原表更新与审批办理，执行者回读并报结果。主号按已核的本人账号、原件和实际会话执行获授权的投递 | `docs/SOP-150-proactive-agent-loop.md` §4、`feishu/proactive_message_review.py`、当前业务仓原件 |
 
-## 2. 不可违背的四条护栏
+## 2. 不可违背的护栏
 
 1. **按能力验权**：每次新机/新 bot 接入先跑 `--preflight-only`，核本人绑定、源数据与具体动作；某域缺口只影响对应动作，已授权来源继续。企业等级、本人授权和业务实测分别记载。
 2. **按租户能力选择通道。** 审批定义与开放范围按应用核实，网页通道按本机安装与登录态核实。缺插件或缺权时保留草稿。
 3. **对外发送与审批按本人授权。** 先预览拟写的原件、待发文案或单据，再按已确认范围处理和回读。主号在本人私聊汇报使用应用身份。
 4. **沿用原工作台。** 按来源项目和负责人展示成果。业务查看、执行和验收均交给原单执行者或另派的验收人。主号核对作者回填的原行、双端签回和同版预览，再向本人私聊发按项编号的交互卡片，点间空一行。业务类别与检查规则读 Link16 TASTE-010，操作读 SOP-150。称呼、来源和原单随私有业务登记。
 5. **0 号位严禁自做、派后冷启动必验屏、A2A 回源必达、AGY 瞬时抖动先原位续跑。** 登记在 `session_controls` 的 0 号位总控受四平台 `PreToolUse` 钩子（`feishu/zero_seat_guard.py` + `feishu/hooks/bridge_zero_seat_pretool.py`）硬约束：只做分派、转发、催办、验收汇总与工作台串行发布，严禁亲自查代码/查历史/改业务文件；向执行者（尤其跨机或 `/close`、`/account` 冷启动目标）派单后等待 20–30 秒，必须通过 `bot_control.py verify-start`、`proactive_dispatch.py verify-start` 或 `--verify-start` 补查 `/screen`，确认进入 `busy` 运行态且无 `400 FAILED_PRECONDITION`、`404 NOT_FOUND` 等首调报错，禁止把飞书送达当成已开跑；所有 A2A 派单与协作群回传受 `feishu/a2a_delivery_guard.py` 保护，注入失败、冷启退回空框自动 `@peer` 告警，协作群发送禁止缺真实 `<at>`；下游 `agy` 报瞬时网络中断时，桥先有界自动原位续跑（5s/15s、最多 2 次），0 号位若仍收到出错提示须先用 `bot_control.py inspect` 核对现场，属瞬时网络抖动先发 `继续` 续跑，严禁直接 `/close` 销毁上下文，仅在连续续跑失败或确认 OAuth/额度/崩溃等硬错误时才 `/close` 或上报主人。细则见 `docs/SOP-150-proactive-agent-loop.md` §1。
+6. **发给主人的消息强制走交互卡片，严禁纯文本与静默降级。** 任何发给主人或转发给主人的飞书消息（私聊汇报、看门狗告警、媒体/语音/文件附带文字及群内直接 `@主人`）均由 `feishu/owner_card_guard.py` 机械门禁覆盖：先过 `text_lint`，再渲染为 Card 2.0 交互卡片（`msg_type="interactive"`），建卡失败直接报错阻断并保留未送达记录，绝不静默降级为纯文本或输出裸 Markdown；A2A `--to-agent` 协作与 0 号位 `/account`、`/screen`、`/close` 控制命令仍保留纯文本通道。

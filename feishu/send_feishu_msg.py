@@ -105,8 +105,27 @@ def _tenant_token(app_id, app_secret):
     return d["tenant_access_token"]
 
 
-def send_msg(bot, target, text, ats, message_uuid=None):
-    """发纯文字(+@) → 返回 (ok, message_id|err)。ats=被@的 open_id 列表。"""
+def send_msg(bot, target, text, ats, message_uuid=None, *, a2a_text=False, default_dm=False):
+    """Send text for A2A/non-owner routes; force interactive cards for owner targets."""
+    import owner_card_guard
+    if not a2a_text:
+        verdict = owner_card_guard.classify_owner_target(
+            bot, target, ats=ats, default_dm=default_dm, state_dir=STATE_DIR,
+        )
+        if verdict["is_owner"]:
+            app_id, app_secret = _bot_creds(bot)
+            res = owner_card_guard.send_owner_card(
+                app_id,
+                app_secret,
+                target,
+                text or "",
+                bot_name=bot,
+                ats=ats,
+                message_uuid=message_uuid,
+                state_dir=STATE_DIR,
+                enforce_text_lint=True,
+            )
+            return bool(res["ok"]), res["message_id"] if res["ok"] else res["err"]
     app_id, app_secret = _bot_creds(bot)
     tok = _tenant_token(app_id, app_secret)
     prefix = "".join(f'<at user_id="{a}"></at> ' for a in (ats or []))
@@ -432,16 +451,16 @@ def send_agent_message(bot, peer, text, *, reply_to=None, in_chat=None,
         ok, info = send_webhook(xt["url"], stamped, ats)
         if ok and xt.get("mirror_chat_id"):
             try:
-                mirror_ok, mirror_info = send_msg(bot, xt["mirror_chat_id"], stamped, [])
+                mirror_ok, mirror_info = send_msg(bot, xt["mirror_chat_id"], stamped, [], a2a_text=True)
             except (Exception, SystemExit) as exc:
                 # Delivery is already confirmed; a mirror exception must not
                 # turn it into a retry and duplicate the destination message.
                 mirror_ok, mirror_info = False, str(exc)[:120]
             mirror = {"chat_id": xt["mirror_chat_id"], "ok": mirror_ok, "info": mirror_info}
     elif message_uuid:
-        ok, info = send_msg(bot, target, stamped, ats, message_uuid)
+        ok, info = send_msg(bot, target, stamped, ats, message_uuid, a2a_text=True)
     else:
-        ok, info = send_msg(bot, target, stamped, ats)
+        ok, info = send_msg(bot, target, stamped, ats, a2a_text=True)
     route = {"kind": "a2a-webhook" if xt else "a2a", "dest": target,
              "at": ats[-1] if ats else None, "peer": peer}
     if xt:
@@ -485,6 +504,8 @@ def main():
                     help="配合 --verify-start 的冷启动等待秒数（默认 25s）")
     ap.add_argument("--verify-timeout", dest="verify_timeout", type=float, default=60.0,
                     help="配合 --verify-start 的控制命令回执超时秒数（默认 60s）")
+    ap.add_argument("--dry-run", dest="dry_run", action="store_true",
+                    help="只预演路由、主人卡片门禁与最终 payload，不向飞书发出消息")
     a = ap.parse_args()
 
     if a.list_agents:
@@ -572,11 +593,16 @@ def main():
         except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
             raise SystemExit(f"收件人核验失败：{exc}") from exc
         ats.append(member)
+    default_dm = False
     if not target:
-        target = a.in_chat or _session_chat(a.bot)
+        if a.in_chat:
+            target = a.in_chat
+        else:
+            target = _session_chat(a.bot)
+            default_dm = bool(target)
     if not target:
         raise SystemExit(f"❌ 没有可发目标（给 --to/--to-agent/--in，或 bridge-session-{a.bot}.json 要有 chat_id）")
-    ats = list(dict.fromkeys(ats))  # 去重保序
+    ats = list(dict.fromkeys(ats))
 
     try:
         import a2a_delivery_guard
@@ -596,30 +622,68 @@ def main():
     except RuntimeError as exc:
         raise SystemExit(f"❌ {exc}") from exc
 
-    # a2a 标记盖章(2026-06-28)：发信方自己盖 [飞书_from_<我>_to_<对方>]——open_id 按 app 隔离·接收方反查不出
-    # 发信人，必须发信方盖。接收桥见已有此标记就不重复加(p2a 才补 host 标记·见 feishu_bridge on_message)。
+    import owner_card_guard
+    owner_verdict = owner_card_guard.classify_owner_target(
+        a.bot,
+        target,
+        ats=ats,
+        to_agent=a.to_agent,
+        default_dm=default_dm,
+        state_dir=STATE_DIR,
+    )
     send_text = peer_text(a.bot, a.to_agent, a.text, reply_to=a.reply_to) if a.to_agent else a.text
 
-    # 发完即返回：a2a 回信由【桥自动投进发起方会话】(见 ARCH-140 新模型)，不再守望/轮询/--wait。
     mirror = None
+    msg_type = "text"
+    via_label = "webhook" if xt else "app"
+    card_parts = None
+    card_payloads = None
     if a.to_agent:
-        from contextlib import nullcontext
-        ownership = (ownership_registry.author(a.bot, a.item, a.to_agent, a.task_id, ats[-1])
-                     if a.item else nullcontext())
+        if a.dry_run:
+            ok, info = True, None
+        else:
+            from contextlib import nullcontext
+            ownership = (ownership_registry.author(a.bot, a.item, a.to_agent, a.task_id, ats[-1])
+                         if a.item else nullcontext())
+            try:
+                with ownership:
+                    options = {}
+                    if source_mid:
+                        import uuid
+                        if any(r["route"].get("source_mid") == source_mid and r["route"].get("item") == a.item
+                               for r in bridge_outbound.read_records(STATE_DIR, a.bot)):
+                            raise ValueError("该段原文已有飞书派单回执，请沿原消息核对")
+                        options["message_uuid"] = str(uuid.uuid5(uuid.NAMESPACE_URL, f"link16:{a.bot}/{source_mid}/{a.item}"))
+                    sent = send_agent_message(a.bot, a.to_agent, a.text, reply_to=a.reply_to,
+                                              resolved={"target": target, "ats": ats, "xt": xt}, **options)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+            ok, info, mirror = sent["ok"], sent["message_id"] or sent["err"], sent["mirror"]
+    elif owner_verdict["is_owner"]:
+        msg_type = "interactive"
+        via_label = "interactive"
         try:
-            with ownership:
-                options = {}
-                if source_mid:
-                    import uuid
-                    if any(r["route"].get("source_mid") == source_mid and r["route"].get("item") == a.item
-                           for r in bridge_outbound.read_records(STATE_DIR, a.bot)):
-                        raise ValueError("该段原文已有飞书派单回执，请沿原消息核对")
-                    options["message_uuid"] = str(uuid.uuid5(uuid.NAMESPACE_URL, f"link16:{a.bot}/{source_mid}/{a.item}"))
-                sent = send_agent_message(a.bot, a.to_agent, a.text, reply_to=a.reply_to,
-                                          resolved={"target": target, "ats": ats, "xt": xt}, **options)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-        ok, info, mirror = sent["ok"], sent["message_id"] or sent["err"], sent["mirror"]
+            app_id, app_secret = ("dry-run", "dry-run") if a.dry_run else _bot_creds(a.bot)
+            card_res = owner_card_guard.send_owner_card(
+                app_id,
+                app_secret,
+                target,
+                send_text,
+                bot_name=a.bot,
+                ats=ats,
+                state_dir=STATE_DIR,
+                enforce_text_lint=True,
+                dry_run=a.dry_run,
+            )
+        except owner_card_guard.OwnerCardEnforcementError as exc:
+            raise SystemExit(f"❌ {exc}") from exc
+        ok = bool(card_res["ok"])
+        info = card_res["message_id"] if ok else card_res["err"]
+        card_parts = card_res.get("parts")
+        if a.dry_run:
+            card_payloads = card_res.get("payloads")
+    elif a.dry_run:
+        ok, info = True, None
     else:
         ok, info = send_msg(a.bot, target, send_text, ats)
     if xt:
@@ -627,6 +691,8 @@ def main():
                  "tenant_key": xt["tenant_key"]}
     elif a.to_agent:
         route = {"kind": "a2a", "dest": target, "at": ats[-1] if ats else None}
+    elif owner_verdict["is_owner"]:
+        route = {"kind": "p2a", "dest": target, "msg_type": "interactive"}
     else:
         route = {"kind": "direct", "dest": target}
     if a.to_agent:
@@ -642,21 +708,26 @@ def main():
         if a.reply_to:
             route["reply_to"] = a.reply_to
     history_recorded = False
-    if ok and info:
+    if not a.dry_run and ok and info:
         history_recorded = bridge_outbound.append_delivery(
             STATE_DIR, a.bot, origin="send_feishu_msg", route=route,
             target=target, text=a.text, message_id=info,
             proactive_override=a.proactive,
         )
-    out = {"ok": ok, "bot": a.bot, "to": target, "to_agent": a.to_agent, "at": ats,
-           "via": "webhook" if xt else "app", "mirror": mirror,
+    out = {"ok": ok, "dry_run": a.dry_run, "bot": a.bot, "to": target, "to_agent": a.to_agent, "at": ats,
+           "msg_type": msg_type, "via": via_label, "owner_card_enforced": owner_verdict["is_owner"],
+           "owner_reason": owner_verdict["reason"], "mirror": mirror,
            "message_id": info if ok else None, "err": None if ok else info,
            "proactive_override": a.proactive, "guard": guard,
            "history_recorded": history_recorded if ok else False}
+    if card_parts is not None:
+        out["parts"] = card_parts
+    if card_payloads is not None:
+        out["payloads"] = card_payloads
     if preflight:
         out["dispatch_check"] = preflight
     startup_verify = None
-    if ok and a.to_agent and a.verify_start and not a.reply_to:
+    if not a.dry_run and ok and a.to_agent and a.verify_start and not a.reply_to:
         from proactive_dispatch import verify_startup
         startup_verify = verify_startup(
             a.bot,
@@ -672,11 +743,13 @@ def main():
     else:
         tgt = f"{a.to_agent}（{target}）" if a.to_agent else target
         tgt += "（跨租户·群 webhook）" if xt else ""
-        print(f"{'✅ 已发' if ok else '❌ 失败'} → {tgt}"
+        mode = "（预演·未发送）" if a.dry_run else ""
+        tag = f" [msg_type={msg_type}]" if owner_verdict["is_owner"] or a.dry_run else ""
+        print(f"{'✅ 已发' if ok else '❌ 失败'}{mode}{tag} → {tgt}"
               + (f" @{len(ats)}个" if ats else "") + (f" · {info}" if not ok else ""))
         if mirror and not mirror["ok"]:
             print(f"⚠️ 已投进对方群，但抄送到本方群失败（{mirror['info']}）；对方已收到，不要重发。")
-        if ok and not history_recorded:
+        if not a.dry_run and ok and not history_recorded:
             print("⚠️ 消息已发出，但本地历史账本写入失败；不要重发，请修复账本后按 message_id 补记。")
         if startup_verify is not None:
             vmark = "✅" if startup_verify.get("running") else "⚠️"

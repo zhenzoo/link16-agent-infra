@@ -76,8 +76,19 @@ def _session(bot):
     return {}
 
 
-def _send_text(app_id, app_secret, target, text):
-    """发链接文字（裸 URL 单独一行·绝不进代码块·飞书才渲染成可点超链接）。"""
+def _send_text(app_id, app_secret, target, text, *, bot_name=None, default_dm=False):
+    """Send receipt message; owner targets always render as interactive cards."""
+    import owner_card_guard
+    if owner_card_guard.is_owner_target(bot_name, target, default_dm=default_dm):
+        res = owner_card_guard.send_owner_card(
+            app_id,
+            app_secret,
+            target,
+            text,
+            bot_name=bot_name,
+            enforce_text_lint=False,
+        )
+        return bool(res["ok"])
     token = tenant_token(app_id, app_secret)
     rit = "open_id" if target.startswith("ou_") else "chat_id"
     d = api("POST", f"{BASE}/im/v1/messages?receive_id_type={rit}", token=token,
@@ -237,8 +248,11 @@ def main():
         title, url=url, local_paths=paths, icon="🖼",
         label=f"飞书在线文档·{len(paths)} 个{kinds}·在线预览，无需保存原文件",
     )
+    if a.text:
+        from user_text import require_text
+        require_text(a.text)
     body = (a.text + "\n\n" + link_line) if a.text else link_line
-    sent = _send_text(app_id, app_secret, target, body)
+    sent = _send_text(app_id, app_secret, target, body, bot_name=a.bot, default_dm=not bool(a.to))
 
     out = {"sent": sent, "url": url, "token": res.get("token"), "items": res.get("items"),
            "granted": res.get("granted"), "grant_error": res.get("grant_error"),

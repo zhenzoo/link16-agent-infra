@@ -70,6 +70,11 @@ last_reviewed: 2026-12-02
 - **按验屏结果分级处置**：仅在 `verdict=running` 且无首调报错时转入常规追踪。命中 `fatal_error`（如 `400 FAILED_PRECONDITION` 代理地域拦截、`404 NOT_FOUND`、`Eligibility check failed`、认证失效或额度耗尽）时立即切号、修代理或排障后重派，不得空等。命中 `transient_network_error` 时按上方规则在原会话发 `继续` 原位续跑。仍为 `cold` 或无报错 `idle` 时，核对 `tail_summary` 与原单收发记录以区分极速完工或静默丢单。
 - **控制回执豁免与超时基线**：`feishu_bridge.py` 与 `a2a_anti_loop.py` 豁免 0 号位认证控制命令回执（`control_reply` 与 `peer-command:*`），防止 10 分钟内重复 `/account` 或连续验屏被防回环熔断吞掉；`bot_control.py` 单条控制命令默认超时为 60 秒并按大小写不敏感解析目标名。
 
+**发给主人的飞书消息强制走交互卡片（2026-12-02 主人拍板，覆盖四平台）。** 任何发给主人或转发给主人的飞书消息（包括主动私聊汇报、看门狗告警、媒体/语音/文件附带说明及群内直接 `@主人`）必须经过 `feishu/owner_card_guard.py` 强制校验与渲染，以飞书 Card 2.0 交互卡片（`msg_type="interactive"`）发出，严禁发出纯文本（`msg_type="text"`）或输出未解析的裸 Markdown：
+- **全出口自动转卡与文本门禁**：`send_feishu_msg.py`、`feishu_bridge.py`、`bridge_outbox.py`、`send_feishu_media.py`、`send_feishu_voice.py`、`send_feishu_file.py`、`proactive_report.py` 与底层 `feishu_rest.py` 统一接入 `owner_card_guard.py`。工具按 `bridge-owner-*.json`、`bridge-session-*.json`、私聊入站记录及 `.env` 识别主人身份；命中主人目标后，自动执行 `user_text.require_text` 文本检查、表格感知分卡与 `session_work` 工作行标题装配，再以 `msg_type="interactive"` 投递（`send_feishu_msg.py` 支持 `--dry-run --json` 预检载荷）。
+- **严禁建卡失败降级纯文本**：面向主人的 `card_send`、`guaranteed_send`、`_deliver_routed_new`、`_deliver_routed_plain` 与 `bridge_outbox` drainer 一律禁止建卡失败时静默降级为纯文本；底层 `_send_text_message` 与 `feishu_rest.send_msg` 拒绝向主人发出 `msg_type="text"`，建卡失败直接报错并保留未送达或重试状态，不把原始 Markdown 文本发进主人私聊。
+- **保留非主人纯文本与原生媒体出口**：A2A 群聊协作（`--to-agent` 或 `route.kind=a2a`）、0 号位远程控制命令（`/account`、`/screen`、`/close` 等）以及面向同事的普通群文本保持原纯文本通道；语音条（`audio`）与原文件附件（`file`）本体保持原消息类型，其发给主人的附带文字走交互卡片。
+
 实际操作统一走 `$feishu` 的高层组合入口 `python feishu/bot_control.py`（`status` 查资格与可控名单、`inspect` 一键查账号与截屏、`verify-start` 派后等待冷启验屏、`switch --account <profile> --close [--new] [--verify-start]` 批量换号、`run` 执行任意命令链），不再逐条手工发令等待。在目标机运行 `python feishu/agent_grant.py review --bot <主号> --target <执行者> --command "/account"` 可只读核验本机配置；未配置 `session_controls` 的旧安装仍兼容原有逐目标 `project_controls`。
 
 **派发多段原文。** 在本轮业务 JSON 填入本人私聊的 `source_mid` 和按原顺序排列的 `source_parts`。每段用 `text` 保留原文及换行，用 `items` 列出负责该段的业务编号，共用要求可对应多项。运行 `proactive_business_list.py arrange --round-json <本轮文件>` 后，预览和实际派单都会按事项读取登记。保留该文件至派单完成。主号将各段交给登记的作者，补写交付条件。运行 `proactive_business_list.py audit-sends --round-json <本轮文件>` 可核每项对应的正文、接收者和唯一飞书消息编号。平台接受、目标会话提交、作者交付分别沿原单追踪。附件沿原有文件交接流程另验。

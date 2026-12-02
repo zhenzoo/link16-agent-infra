@@ -1278,7 +1278,8 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
         for i in range(start, len(chunks)):
             result = await new_card(chunks[i], route=route, purpose=purpose)
             ok, _mid = _result(result)
-            if not ok:                                     # 发卡失败 → 退 send_plain·看它送达没
+            owner_route = (route is None) or (isinstance(route, dict) and (route.get("kind") or "p2a") == "p2a")
+            if not ok and not owner_route:
                 ok, _mid = _result(await send_plain(
                     chunks[i], route=route, purpose=purpose
                 ))
@@ -1379,7 +1380,8 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
                 fragment["rendered"], route=route, purpose="answer", fragment=meta,
             )
             ok, mid = _result(result)
-            if not ok:
+            owner_route = (route is None) or (isinstance(route, dict) and (route.get("kind") or "p2a") == "p2a")
+            if not ok and not owner_route:
                 result = await send_plain(
                     fragment["rendered"], route=route, purpose="answer", fragment=meta,
                 )

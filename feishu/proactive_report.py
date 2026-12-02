@@ -118,6 +118,8 @@ def report(bot, batch, body, send=False):
     body = body.strip()
     if not batch.strip() or len(batch) > 160 or not body or len(body) > bridge.CARD_SAFE_CHARS:
         raise ValueError(f"需要稳定批次号与 1–{bridge.CARD_SAFE_CHARS} 字的总结正文")
+    from user_text import require_text
+    require_text(body)
     owner, chat = owner_dm(bot)
     batch_key = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([bot, batch], ensure_ascii=False))
     marker = "r" + batch_key.hex[:19]

@@ -71,7 +71,7 @@ description: Link16 飞书/Lark 统一入口。覆盖全套能力：① 读取�
 | 查看/切换本机全局在线产物开关 | `python feishu/artifact_delivery.py status`；`set-online on|off` |
 | 给另一只 bot 派活或发具体新问题 | `python feishu/send_feishu_msg.py --bot <我> --to-agent <对方> --text "…" [--verify-start]`；peer 请求的正常最终结果由桥自动回，不另调工具补投；加 `--verify-start` 在冷启动等待后自动验屏 |
 | 0 号位远程查态、派后验屏、换号或开关其他 bot 会话（一键组合·支持多目标并发） | `python feishu/bot_control.py status`（查权限与可控名单）；`inspect --target <bot>`（一次查 `/account` + `/screen` 与首调报错）；`verify-start --target <bot> --wait 25 --json`（派后等待冷启动自动验屏）；`switch --target <bot> --account agy --close [--new] [--hello "…" --no-wait-hello --verify-start]`（批量换号并自动等回执）；`run --target <bot> --cmd "/close" --cmd "/account agy"`（任意命令链，失败即停）。操作细则见下方「0 号位远程会话控制」 |
-| 已获授权、且本轮没有自动回址的额外主人通知 | `python feishu/feishu_bridge.py send --bot <我> --to <已核主人DM> --text "…"`，复用互动卡片发送与回执；不使用面向A2A的纯文字 `send_feishu_msg.py` |
+| 已获授权、且本轮没有自动回址的额外主人通知 | `python feishu/proactive_report.py --bot <我> --batch <批次> --file <正文.md> [--send]` 或 `python feishu/feishu_bridge.py send --bot <我> --to <已核主人DM> --text "…"`；全链路（含 `send_feishu_msg.py`）由 `feishu/owner_card_guard.py` 强制过文本检查并转 Card 2.0 交互卡片（`msg_type="interactive"`），严禁向主人发出纯文本或降级纯文本；`send_feishu_msg.py` 支持 `--dry-run --json` 预检载荷 |
 | 查看可发送的 agent | `python feishu/send_feishu_msg.py --list-agents` |
 | 发图片、视频、音频、PDF 等媒体（默认唯一入口：在线文档） | `python feishu/send_feishu_media.py --bot <我> --media <路径> --title "…"` |
 | 新建媒体审阅文档并验证真实预览 | 上述入口加 `--publish-only --receipt <新的JSON> --verify-out <新目录>`；自动逐项检查真实页面，见 SOP-141 |
@@ -176,7 +176,7 @@ TC101S 的操作顺序、入口网址、父子粒度、全部16节点参数、�
 
 当前 turn 已有 `p2a`、`p2a-ext` 或 A2A 请求自动回址时，只输出正常最终答案。`send_feishu_msg.py` 在发送前拒绝向本轮自动回址/同一 peer 补投；不要绕过这道闸。怀疑漏发先查 `bridge_history.py`、receipt 和 outbox。真正额外的通知或同 peer 新请求才加 `--proactive`；收到 A2A 结果的轮次没有自动回信，显式新请求可正常发出。只有主人明确要求汇报、需拍板或故障需介入时才另通知主人。
 
-主动给主人汇报用上表 `feishu_bridge.py send --text` 卡片入口，A2A才用 `send_feishu_msg.py` 文字入口。发现纯文字先回读真实消息的 `msg_type` 并关联发送回执：手动文字工具不经过卡片，不能据此判断电脑或桥故障；卡片发送失败才按实际降级回执排查，不为了换格式重复投递同一内容。
+主动给主人汇报优先使用 `proactive_report.py` 或 `feishu_bridge.py send --text`；全仓所有面向主人的发送出口（含 `send_feishu_msg.py`、`feishu_bridge.py`、`bridge_outbox.py`、`send_feishu_media/voice/file.py`、`proactive_report.py` 与底层 `feishu_rest.py`）均已接入 `feishu/owner_card_guard.py`，命中主人目标时强制通过 `text_lint` 并渲染为飞书 Card 2.0 交互卡片（`msg_type="interactive"`），建卡或发送失败直接报错阻断，严禁静默降级为纯文本或输出裸 Markdown。面向其他智能体的 `--to-agent` A2A 协作与 0 号位 `/account`、`/screen`、`/close` 控制命令仍走纯文本通道。若在旧桥未重启环境下发现主人私聊出现纯文本，先回读真实消息 `msg_type` 与发送回执，核验对应机器是否已拉取最新代码并刷新运行中的桥进程，不为了换格式重复投递同一内容。
 
 最终答案过长可以拆成多张卡；“不重复”指同一 answer 的同一内容分片不得被手动、自动或重试链再次投递，不是强制每轮只能一张卡。不要把隐藏推理、命令全文或工具输入/输出塞进最终卡片；用户可见进度只走桥定义的安全摘要。
 

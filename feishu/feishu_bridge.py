@@ -119,6 +119,7 @@ import bridge_process
 import kimi_process
 import bridge_injection  # noqa: E402  (桥/cron/watchdog/注册监督器跨进程共享注入锁)
 import a2a_anti_loop  # noqa: E402
+import owner_card_guard  # noqa: E402
 import a2a_delivery_guard  # noqa: E402  (四平台 A2A 防漏收：注入失败/退回空框自动回源告警与回址保底)
 import agy_auto_continue  # noqa: E402  (Antigravity 瞬时网络抖动有界自动原位续跑)
 import bridge_inbound  # noqa: E402  (accepted inbound 先于 slash/session 持久化)
@@ -2396,11 +2397,13 @@ def _record_undelivered(text, name, reason=None, intended=None):
 
 
 async def guaranteed_send(channel, chat_id, text, name):
-    """必达发送一段文本：markdown（SDK 自动分条长文）→ 失败退纯文本（飞书 text 不解析 md·最稳）
-    → 再失败一律返回 'failed'：瞬时错交上层耐心重投【对的目标】，真失败如实记账。
-    2026-08-30 起【没有任何替代通道】—— 发不到就是发不到，绝不改投群/别的 bot（见 _record_undelivered）。
-    绝不抛。返回 'markdown'|'text'|'failed'。"""
+    """Send fallback text for non-owner channels; never send plain text to owner."""
     text = (text or "").strip() or "（空回复）"
+    if owner_card_guard.is_owner_target(name, chat_id, state_dir=STATE_DIR):
+        err = "目标为主人会话，guaranteed_send 禁止降级发送纯文本"
+        blog(name, f"🚫 {err}")
+        await asyncio.to_thread(_record_undelivered, text, name, err, chat_id)
+        return "failed"
     ok, err_md, _ = await _send_checked(channel, chat_id, {"markdown": text}, name, "markdown")
     if ok:
         return "markdown"
@@ -2756,28 +2759,66 @@ async def settle_inbound_handoffs(bot, inbox, channel):
 
 
 async def card_send(channel, target, text, name):
-    """发飞书【互动卡片】（2.0 schema markdown·**非流式**·裸 URL 自动包成可点链接），
-    卡片装不下(>CARD_SAFE_CHARS) 或失败 → 退 guaranteed_send 逐级降级（markdown→text·仍是同一条 DM）。
-    返回 'card'|'markdown'|'text'|'failed'。所有【主动推送】（send CLI / 短回复 / drainer DM 兜底）默认走这个。
-    2026-06-18：从 `channel.stream`（流式卡·`update_card_element_content` typewriter·背 ~10min 服务端强超时
-    200850/300309 → 长答案/慢 turn 静默截断）改成 `_ensure_card_snapshot` 一次性非流式卡
-    （= drainer `_new_card` 同款·v8.1.0 已证无 10min 死）。全桥发卡引擎至此统一为非流式。"""
-    text = _linkify((text or "").strip()) or "（空）"
-    if len(text) <= CARD_SAFE_CHARS:
+    """Send interactive 2.0 cards; owner targets never degrade to plain text."""
+    body = (text or "").strip() or "（空）"
+    owner_only = owner_card_guard.is_owner_target(name, target, state_dir=STATE_DIR)
+    rit = "chat_id" if str(target).startswith("oc_") else "open_id"
+    if owner_only:
         try:
-            rit = "chat_id" if str(target).startswith("oc_") else "open_id"
+            payloads = owner_card_guard.build_owner_card_payloads(
+                body,
+                bot_name=name,
+                state_dir=STATE_DIR,
+                enforce_text_lint=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            err = f"主人交互卡片渲染失败（禁止降级纯文本）：{str(exc)[:180]}"
+            blog(name, f"🚫 {err}")
+            await asyncio.to_thread(_record_undelivered, body, name, err, target)
+            return "failed"
+        for idx, payload in enumerate(payloads, 1):
+            sent_mid = None
+            last_err = None
+            for attempt in range(1, CARD_SEND_ATTEMPTS + 1):
+                try:
+                    sent_mid = await asyncio.wait_for(
+                        channel._ensure_card_snapshot(
+                            target,
+                            rit,
+                            snapshot=payload,
+                            reply_to=None,
+                            reply_in_thread=None,
+                        ),
+                        CARD_SEND_TIMEOUT,
+                    )
+                    if sent_mid:
+                        break
+                    last_err = "empty_message_id"
+                except Exception as exc:  # noqa: BLE001
+                    last_err = str(exc)[:120] or type(exc).__name__
+                if attempt < CARD_SEND_ATTEMPTS:
+                    await asyncio.sleep(CARD_SEND_RETRY_WAIT)
+            if not sent_mid:
+                err = f"主人交互卡片第 {idx}/{len(payloads)} 张发送失败（已禁止降级纯文本）：{last_err}"
+                blog(name, f"🚫 {err}")
+                await asyncio.to_thread(_record_undelivered, body, name, err, target)
+                return "failed"
+        return "card"
+    linked = _linkify(body) or "（空）"
+    if len(linked) <= CARD_SAFE_CHARS:
+        try:
             payload = {"schema": "2.0", "config": {"streaming_mode": False, "wide_screen_mode": True},
-                       "body": {"elements": [{"tag": "markdown", "content": text}]}}
-            session_work.apply_banner(payload, name, STATE_DIR)   # 短回复也带工作行（同一张卡的样子）
+                       "body": {"elements": [{"tag": "markdown", "content": linked}]}}
+            session_work.apply_banner(payload, name, STATE_DIR)
             mid = await asyncio.wait_for(
                 channel._ensure_card_snapshot(target, rit, snapshot=payload,
                                               reply_to=None, reply_in_thread=None),
                 CARD_SEND_TIMEOUT)
             if mid:
                 return "card"
-        except Exception as e:  # noqa: BLE001 — 卡片失败/超时不致命，下面退普通消息必达
+        except Exception as e:  # noqa: BLE001
             blog(name, f"卡片发送失败({str(e)[:120] or type(e).__name__})→ 退普通消息")
-    return await guaranteed_send(channel, target, text, name)
+    return await guaranteed_send(channel, target, linked, name)
 
 
 async def command_card(channel, target, text, name, *, message_id=None):
@@ -2843,11 +2884,30 @@ def _tenant_token(app_id, app_secret):
     return t
 
 
-def _send_text_message(app_id, app_secret, target, text, at_open_id=None, message_uuid=None):
+def _send_text_message(
+    app_id,
+    app_secret,
+    target,
+    text,
+    at_open_id=None,
+    message_uuid=None,
+    *,
+    bot_name=None,
+    route=None,
+    enforce_owner_guard=True,
+):
     """Send one text message and return its real message_id (or None)."""
     import urllib.request
+    if enforce_owner_guard:
+        owner_card_guard.assert_text_allowed(
+            bot_name,
+            target,
+            route=route,
+            ats=[at_open_id] if at_open_id else None,
+            state_dir=STATE_DIR,
+        )
     content = (f'<at user_id="{at_open_id}"></at> ' if at_open_id else "") + sanitize_outbound_links(text or "")
-    content = _seal_bare_urls(content)   # 机械闸：a2a 群纯文字也封口裸 URL（防 autolink 贪婪·2026-06-24）
+    content = _seal_bare_urls(content)
     tok = _tenant_token(app_id, app_secret)
     data = {"receive_id": target, "msg_type": "text",
             "content": json.dumps({"text": content}, ensure_ascii=False)}
@@ -2867,7 +2927,13 @@ def _send_text_message(app_id, app_secret, target, text, at_open_id=None, messag
 def _send_group_text(app_id, app_secret, chat_id, text, at_open_id=None, message_uuid=None):
     """A2A compatibility wrapper: peer bots must receive readable text."""
     return _send_text_message(
-        app_id, app_secret, chat_id, text, at_open_id, message_uuid,
+        app_id,
+        app_secret,
+        chat_id,
+        text,
+        at_open_id,
+        message_uuid,
+        route={"kind": "a2a", "dest": chat_id},
     )
 
 
@@ -3113,8 +3179,13 @@ async def _deliver_routed_new(bot, bot_name, text, route, purpose, fragment, rou
                                "err": str(exc)[:120], "len": len(text or "")})
             return {"ok": False, "message_id": None}
 
-    # 建卡抛异常（超时/网络抖动）才重试，且只重试答案/追问；进度卡照旧一发即过，别拖慢实时进度。
-    # 几次尝试共用同一个 uuid：万一第一次其实已送达只是回包超时，飞书按 uuid 去重，不会双发。
+    owner_only = owner_card_guard.is_owner_target(
+        bot_name,
+        target,
+        route=effective,
+        ats=[at] if at else None,
+        state_dir=STATE_DIR,
+    )
     attempts = CARD_SEND_ATTEMPTS if purpose != "progress" else 1
     if attempts > 1 and not message_uuid:
         message_uuid = str(uuid.uuid4())
@@ -3135,9 +3206,14 @@ async def _deliver_routed_new(bot, bot_name, text, route, purpose, fragment, rou
                 blog(bot_name, f"🃏 new_card 第{attempt}次失败({err})·{CARD_SEND_RETRY_WAIT}s 后重试")
                 await asyncio.sleep(CARD_SEND_RETRY_WAIT)
                 continue
-            blog(bot_name, f"🃏 new_card 失败({err})·已试 {attempts} 次 → 降纯文本")
+            if owner_only:
+                blog(bot_name, f"🚫 主人交互卡片 new_card 失败({err})·已试 {attempts} 次，禁止降级纯文本")
+            else:
+                blog(bot_name, f"🃏 new_card 失败({err})·已试 {attempts} 次 → 降纯文本")
             receipt(bot_name, {**base, "kind": "new_card", "requested": "interactive",
-                               "delivered": False, "via": None, "fallback": "text",
+                               "delivered": False, "via": None,
+                               "fallback": None if owner_only else "text",
+                               "owner_card_only": owner_only,
                                "attempts": attempt,
                                "err": str(exc)[:120] or type(exc).__name__, "len": len(text or "")})
             return {"ok": False, "message_id": None}
@@ -3150,7 +3226,8 @@ async def _deliver_routed_new(bot, bot_name, text, route, purpose, fragment, rou
         receipt(bot_name, {**base, "kind": "new_card", "requested": "interactive",
                            "delivered": ok, "via": "card" if ok else None, "mid": mid,
                            "history_recorded": history_recorded, "attempts": attempt,
-                           "fallback": None if ok else "text",
+                           "fallback": None if (ok or owner_only) else "text",
+                           "owner_card_only": owner_only,
                            "err": None if ok else "empty_message_id", "len": len(text or "")})
         return {"ok": ok, "message_id": mid}
 
@@ -3161,14 +3238,27 @@ async def _deliver_routed_plain(bot, bot_name, text, route, purpose, fragment, r
     if kind == "a2a" and effective.get("peer"):
         if effective.get("reply_to") or purpose == "progress":
             return await _deliver_peer_result(bot_name, text, effective, purpose, fragment)
-        # The first attempt already used the only peer transport. Do not POST a
-        # webhook twice as a "text fallback"; existing unacked outbox owns retry.
         return {"ok": False, "message_id": None}
     target, at = route_to_dest(effective)
     base = {"tid": "drain", "route": effective, "target": target, **_fragment_receipt(fragment)}
     if not target:
         receipt(bot_name, {**base, "kind": "send_plain", "delivered": False,
                            "via": None, "err": "no_target", "len": len(text or "")})
+        return {"ok": False, "message_id": None}
+    owner_verdict = owner_card_guard.classify_owner_target(
+        bot_name,
+        target,
+        route=effective,
+        ats=[at] if at else None,
+        state_dir=STATE_DIR,
+    )
+    if owner_verdict["is_owner"]:
+        blog(bot_name, f"🚫 已拦截向主人降级纯文本({owner_verdict['reason']}) target={target}")
+        receipt(bot_name, {**base, "kind": "send_plain", "requested": "interactive",
+                           "delivered": False, "via": None,
+                           "blocked_by": "owner_card_enforcement",
+                           "owner_reason": owner_verdict["reason"],
+                           "err": "owner_plain_text_forbidden", "len": len(text or "")})
         return {"ok": False, "message_id": None}
     if purpose != "progress" and kind in a2a_anti_loop.GROUP_ROUTE_KINDS:
         guard = a2a_anti_loop.check_outbound_bot_reply(
