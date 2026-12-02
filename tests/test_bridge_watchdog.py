@@ -1156,3 +1156,75 @@ def test_同一额度事故跨轮询跨告警类型也只通知一次(tmp_path, 
     assert w._alerts_load()["bot-x:quota_notice"]["last_notice_ok"] is True
     w.notify("bot-x", "no_target", "新的额度周期", incident="session-a|weekly-next")
     assert len(sent) == 2
+
+
+def test_handoff_额度判定_仅证实满额拦截_查不到或异常不卡死():
+    import feishu_bridge as fb
+    ok_row = {"profile": "agy", "runtime": "agy", "status": "ok",
+              "session_percent": 4, "weekly_percent": 82, "verdict": "紧张"}
+    full_row = {"profile": "agy", "runtime": "agy", "status": "ok",
+                "session_percent": 100, "weekly_percent": 82, "verdict": "满"}
+    unknown_row = {"profile": "agy", "runtime": "agy", "status": "unknown",
+                   "session_percent": None, "weekly_percent": None, "verdict": "问不到"}
+    assert fb._handoff_quota_decision("agy", ok_row) == ("allow", "")
+    assert fb._handoff_quota_decision("agy", full_row) == ("block_full", "")
+    dec_unknown, warn_unknown = fb._handoff_quota_decision("agy", unknown_row)
+    assert dec_unknown == "allow_unverified" and "agy" in warn_unknown
+    dec_none, warn_none = fb._handoff_quota_decision("agy", None)
+    assert dec_none == "allow_unverified" and "agy" in warn_none
+    dec_err, warn_err = fb._handoff_quota_decision("agy", None, error=TimeoutError("slow"))
+    assert dec_err == "allow_unverified" and "TimeoutError" in warn_err
+
+
+def test_handoff_注入对齐提示词走安全终端编码且查不到额度不拦截():
+    src = (HERE.parent / "feishu" / "feishu_bridge.py").read_text(encoding="utf-8")
+    i = src.index('if cmd in ("/handoff"')
+    body = src[i:src.index('if cmd == "/new"', i)]
+    assert "_handoff_quota_decision(" in body
+    assert 'quota_decision == "block_full"' in body
+    assert "_prepare_tui_text(" in body
+    assert body.index("build_align_prompt") < body.index("_prepare_tui_text(") < body.index("_inject")
+
+
+def test_agy_usage_json_各分组匹配与非法输入兜底(tmp_path):
+    (tmp_path / "antigravity-cli").mkdir()
+    payload = {
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "description": "Models within this group: Gemini 4 Neon, Orchestrator (Neon)",
+                        "buckets": [
+                            {"window": "weekly", "remaining_fraction": 0.2, "reset_time": "2026-12-08T06:04:30Z"},
+                            {"window": "5h", "remaining_fraction": 0.9, "reset_time": "2026-12-02T21:00:27Z"},
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "description": "Models within this group: Claude Opus 5.5",
+                        "buckets": [
+                            {"window": "weekly", "remaining_fraction": 0.02, "reset_time": "2026-12-08T06:04:30Z"},
+                            {"window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
+                        ],
+                    },
+                ]
+            },
+        },
+    }
+    res_claude = q._parse_agy_usage(payload, active_model="Claude Opus 5.5")
+    assert res_claude["status"] == "ok" and res_claude["active_group"] == "Claude and GPT models"
+    assert res_claude["weekly_percent"] == 98.0 and q._verdict(res_claude) == "满"
+    assert res_claude["session_reset"] == "—" and res_claude["session_reset_at"] is None
+    res_gemini = q._parse_agy_usage(payload, active_model="Gemini 4 Neon (XHigh)")
+    assert res_gemini["active_group"] == "Gemini Models"
+    assert res_gemini["weekly_percent"] == 80.0 and res_gemini["session_percent"] == 10.0
+    assert q._verdict(res_gemini) == "紧张"
+    res_unknown_model = q._parse_agy_usage(payload, active_model="")
+    assert res_unknown_model["active_group"] == "all-groups-max"
+    assert res_unknown_model["weekly_percent"] == 98.0 and q._verdict(res_unknown_model) == "满"
+    for bad in ({}, {"status": "ERROR"}, {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": []}}}):
+        parsed = q._parse_agy_usage(bad)
+        assert parsed["status"] == "unknown" and q._verdict(parsed) == "问不到"

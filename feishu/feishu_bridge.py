@@ -865,6 +865,25 @@ def _quota_percent(value):
         return "—"
 
 
+def _handoff_quota_decision(target_profile, target_row, error=None):
+    """Classify `/handoff` quota check: proven full blocks; unknown/error degrades without blocking."""
+    if error is not None:
+        return (
+            "allow_unverified",
+            f"⚠️ 未能核验 `{target_profile}` 的实时额度（{type(error).__name__}），"
+            f"未阻断交接，继续使用 `{target_profile}`。",
+        )
+    if agent_quota.is_usable(target_row):
+        return ("allow", "")
+    if isinstance(target_row, dict) and target_row.get("verdict") == "满":
+        return ("block_full", "")
+    return (
+        "allow_unverified",
+        f"⚠️ 暂未能核验 `{target_profile}` 的实时额度（已跳过额度拦截，"
+        f"继续使用 `{target_profile}` 交接）。",
+    )
+
+
 def _handoff_quota_block_message(target_profile, target_row, usable_rows, recommendation=None):
     """Render a secret-free handoff refusal with locally usable alternatives."""
     target_row = target_row if isinstance(target_row, dict) else {}
@@ -3860,17 +3879,19 @@ def _run_bot(bot_name=None):
                     ); return
                 # 主人显式指定的 target 只受 registry + doctor + 实时额度约束；
                 # auto_failover_target 只参与下方“推荐哪个”，绝不充当显式目标允许列表。
+                target_row = None
+                quota_error = None
                 try:
                     target_rows = await asyncio.to_thread(agent_quota.collect, [target_profile])
                     target_row = next(
                         (row for row in target_rows if row.get("profile") == target_profile), None
                     )
                 except Exception as _qe:                                # noqa: BLE001
-                    await reply(
-                        chat_id,
-                        f"⛔ profile `{target_profile}` 的实时额度核验失败，未关闭当前会话：{_qe}",
-                    ); return
-                if not agent_quota.is_usable(target_row):
+                    quota_error = _qe
+                quota_decision, quota_warning = _handoff_quota_decision(
+                    target_profile, target_row, error=quota_error
+                )
+                if not agent_quota.is_usable(target_row) and quota_decision == "block_full":
                     try:
                         other_names = [name for name in aliases if name != target_profile]
                         other_rows = await asyncio.to_thread(agent_quota.collect, other_names)
@@ -3898,7 +3919,7 @@ def _run_bot(bot_name=None):
                     except Exception as _qe:                            # noqa: BLE001
                         await reply(
                             chat_id,
-                            f"⛔ profile `{target_profile}` 的实时额度不可用；"
+                            f"⛔ profile `{target_profile}` 的实时额度已满；"
                             f"其它账号额度汇总失败，未关闭当前会话：{_qe}",
                         ); return
                     await reply(
@@ -3975,8 +3996,17 @@ def _run_bot(bot_name=None):
                     "handoff_chain": pack.get("transcript_chain") or [],
                     "handoff_chain_workspace_id": ws2,
                 })
-                marker = (bw.build_align_prompt(pack)
-                          + f"\n[飞书 from=host to={bot['name']} via=handoff · route=p2a]")
+                align_prompt = bw.build_align_prompt(pack)
+                handoff_mid = f"handoff:{pack.get('session_id') or 'new'}:{int(time.time())}"
+                handoff_text, handoff_file_reason = _prepare_tui_text(
+                    bot["name"], handoff_mid, align_prompt, runtime_bot=bot
+                )
+                handoff_sep = " " if handoff_file_reason or agent_runtime.uses_app_server(bot) else "\n"
+                env_sep = " " if handoff_file_reason or agent_runtime.uses_app_server(bot) else " · "
+                marker = (
+                    f"{handoff_text}{handoff_sep}"
+                    f"[飞书 from=host to={bot['name']} via=handoff{env_sep}route=p2a]"
+                )
                 ok = await asyncio.to_thread(_inject, pty2, ws2, marker, runtime_bot=bot)
                 _record_handoff_attempt(
                     bot["name"], pack, "complete" if ok else "injection-unconfirmed"
@@ -3986,7 +4016,8 @@ def _run_bot(bot_name=None):
                 await reply(chat_id, md=(
                     f"{'✅' if ok else '⚠️'} **{'已恢复交接并启动全新会话' if recovering else '已交接给全新会话'}**"
                     f"（账号 `{current_profile}` → `{agent_runtime.current_account(bot)}` · 目录 `{keep_dir}`）\n"
-                    f"· 上一轮 session `{pack.get('session_id')}` 的记录已交给它\n"
+                    + (f"· {quota_warning}\n" if quota_warning else "")
+                    + f"· 上一轮 session `{pack.get('session_id')}` 的记录已交给它\n"
                     f"· 已串联 {len(pack.get('transcript_chain') or [])} 个 session；每个最多最近 "
                     f"{bw.HANDOFF_PUBLIC_MESSAGES_PER_SESSION} 条公开消息\n"
                     f"· 在途工作线索 {_bgn} 条一并带过去了\n"

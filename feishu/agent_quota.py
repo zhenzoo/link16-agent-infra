@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""agent_quota.py — Claude Code / Codex / Kimi Code 实时额度统一入口。
+"""agent_quota.py — Claude Code / Codex / Kimi Code / Antigravity CLI 实时额度统一入口。
 
 为什么有这个（2026-08-20 · PLAN-930 S1）：
   会话撞 `You've hit your weekly limit` 时，要决定「换到哪个号」就必须先知道各号还剩多少。
@@ -21,6 +21,8 @@
              Bearer = <home>/auth.json 的 tokens.access_token（+ chatgpt-account-id 头）
   · kimi   → 当前 managed:kimi-code provider 的 /usages；401 时由原生 CLI 刷新登录。
              5h、7d、月套餐分别识别，未知窗口不当作空额度。
+  · agy    → 官方 Antigravity CLI `agy usage --json` 实时额度（不启模型回合、不弹浏览器）；
+             按 settings.json 当前模型匹配对应分组，未匹配时取各组较高已用比例。
 
 🌐 **线路：两条都试，别按机器写死**（2026-08-20 两台机实测结论【正好相反】）：
      TB24 直连 200 / 走代理 429（共享出口被限流）；TB25 直连 403（边缘拒绝）/ 走代理 200。
@@ -495,6 +497,212 @@ def _kimi_quota(home: Path):
     }
 
 
+def _find_agy_executable(home: Path):
+    """Locate the official Antigravity CLI binary without invoking shell update wrappers."""
+    candidates = []
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            candidates.append(Path(local_app) / "agy" / "bin" / "agy.exe")
+        candidates.append(home / "antigravity-cli" / "bin" / "agy.exe")
+    else:
+        candidates.append(home / "antigravity-cli" / "bin" / "agy")
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    if os.name == "nt":
+        found = shutil.which("agy.exe")
+        if found:
+            return found
+    return shutil.which("agy")
+
+
+def _agy_active_model(home: Path):
+    settings_path = home / "antigravity-cli" / "settings.json"
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("model"), str):
+            return data["model"].strip()
+    except (OSError, ValueError, TypeError):
+        pass
+    return ""
+
+
+def _agy_reset_fields(raw_reset):
+    epoch = _reset_epoch(raw_reset)
+    if epoch is None or epoch <= 0:
+        return "—", None
+    return _fmt_reset(epoch), epoch
+
+
+def _agy_group_matches_model(group, active_model):
+    if not active_model:
+        return False
+    base_model = re.sub(r"\s*\([^)]*\)\s*$", "", active_model).strip().casefold()
+    if not base_model:
+        return False
+    name = str(group.get("name") or "").casefold()
+    desc = str(group.get("description") or "").casefold()
+    if base_model in desc or base_model in name:
+        return True
+    if ("claude" in base_model or "gpt" in base_model or "opus" in base_model or "sonnet" in base_model):
+        return "claude" in name or "gpt" in name
+    if "gemini" in base_model or "orchestrator" in base_model:
+        return "gemini" in name
+    return False
+
+
+def _parse_agy_usage(payload, *, active_model=""):
+    if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
+        return {"status": "unknown", "note": "Antigravity CLI 实时额度返回状态非 SUCCESS"}
+    command = payload.get("command")
+    if not isinstance(command, dict) or command.get("name") != "usage":
+        return {"status": "unknown", "note": "Antigravity CLI 实时额度缺少 usage 数据"}
+    data = command.get("data")
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list) or not groups:
+        return {"status": "unknown", "note": "Antigravity CLI 实时额度未返回任何分组"}
+
+    parsed_groups = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        buckets = group.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        windows = {}
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                continue
+            window = str(bucket.get("window") or "").strip().lower()
+            if window not in {"5h", "weekly"}:
+                continue
+            remaining = bucket.get("remaining_fraction")
+            if (isinstance(remaining, bool) or not isinstance(remaining, (int, float))
+                    or not math.isfinite(remaining) or not 0.0 <= float(remaining) <= 1.0):
+                continue
+            used = round(max(0.0, min(100.0, (1.0 - float(remaining)) * 100.0)), 2)
+            reset_str, reset_at = _agy_reset_fields(bucket.get("reset_time"))
+            key = "session" if window == "5h" else "weekly"
+            if key not in windows or used > windows[key]["used_percent"]:
+                windows[key] = {
+                    "used_percent": used,
+                    "remaining_percent": round(float(remaining) * 100.0, 2),
+                    "reset": reset_str,
+                    "reset_at": reset_at,
+                }
+        if windows:
+            parsed_groups.append({
+                "name": str(group.get("name") or "unknown"),
+                "description": str(group.get("description") or ""),
+                "windows": windows,
+            })
+
+    if not parsed_groups:
+        return {"status": "unknown", "note": "Antigravity CLI 实时额度缺少有效的 5h/周窗口"}
+
+    matched = [g for g in parsed_groups if _agy_group_matches_model(g, active_model)]
+    if len(matched) == 1:
+        chosen_name = matched[0]["name"]
+        short = matched[0]["windows"].get("session")
+        week = matched[0]["windows"].get("weekly")
+    else:
+        chosen_name = "all-groups-max"
+        short_candidates = [g["windows"]["session"] for g in parsed_groups if "session" in g["windows"]]
+        week_candidates = [g["windows"]["weekly"] for g in parsed_groups if "weekly" in g["windows"]]
+        short = max(short_candidates, key=lambda b: b["used_percent"]) if short_candidates else None
+        week = max(week_candidates, key=lambda b: b["used_percent"]) if week_candidates else None
+
+    if short is None and week is None:
+        return {"status": "unknown", "note": "Antigravity CLI 实时额度缺少有效的 5h/周窗口"}
+
+    group_notes = []
+    group_summaries = []
+    for g in parsed_groups:
+        s_win = g["windows"].get("session")
+        w_win = g["windows"].get("weekly")
+        tag = "(主)" if g["name"] == chosen_name else ""
+        s_txt = f"5h已用{s_win['used_percent']:.0f}%" if s_win else "5h—"
+        w_txt = f"周已用{w_win['used_percent']:.0f}%" if w_win else "周—"
+        group_notes.append(f"{g['name']}{tag} {s_txt}/{w_txt}")
+        group_summaries.append({
+            "name": g["name"],
+            "active": g["name"] == chosen_name,
+            "session_percent": s_win["used_percent"] if s_win else None,
+            "weekly_percent": w_win["used_percent"] if w_win else None,
+            "session_reset": s_win["reset"] if s_win else "—",
+            "weekly_reset": w_win["reset"] if w_win else "—",
+        })
+
+    return {
+        "status": "ok",
+        "session_percent": short["used_percent"] if short else None,
+        "weekly_percent": week["used_percent"] if week else None,
+        "session_reset": short["reset"] if short else "—",
+        "session_reset_at": short["reset_at"] if short else None,
+        "weekly_reset": week["reset"] if week else "—",
+        "severity": "normal",
+        "route": "agy-cli",
+        "active_group": chosen_name,
+        "groups": group_summaries,
+        "note": "AGY 原生 usage · " + " · ".join(group_notes),
+    }
+
+
+def _agy_quota(home: Path):
+    """Query official Antigravity CLI live quota via `agy usage --json`."""
+    executable = _find_agy_executable(home)
+    if not executable:
+        return {"status": "unknown", "note": "未找到 Antigravity CLI (agy) 可执行文件"}
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith("FEISHU_BRIDGE_") or key == "LINK16_AGENT_PROFILE":
+            env.pop(key)
+    godebug = [p.strip() for p in str(env.get("GODEBUG") or "").split(",") if p.strip()]
+    if not any(p.startswith("http2client=") for p in godebug):
+        godebug.append("http2client=0")
+    env["GODEBUG"] = ",".join(godebug)
+    proxy = _proxy_url()
+    if proxy and not (env.get("HTTPS_PROXY") or env.get("https_proxy")):
+        env["HTTPS_PROXY"] = proxy
+        env["HTTP_PROXY"] = proxy
+    try:
+        done = subprocess.run(
+            [executable, "usage", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=TIMEOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        return {"status": "unknown", "note": f"Antigravity CLI `agy usage --json` 超时（>{TIMEOUT}s）"}
+    except OSError as exc:
+        return {"status": "unknown", "note": f"Antigravity CLI 启动失败：{type(exc).__name__}"}
+    if done.returncode != 0:
+        return {"status": "unknown", "note": f"Antigravity CLI `agy usage --json` 返回非零退出码（{done.returncode}）"}
+
+    raw = (done.stdout or "").strip()
+    payload = None
+    if raw:
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            for line in reversed(raw.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        payload = json.loads(line)
+                        break
+                    except ValueError:
+                        continue
+    if not isinstance(payload, dict):
+        return {"status": "unknown", "note": "Antigravity CLI `agy usage --json` 输出无法解析为 JSON"}
+    return _parse_agy_usage(payload, active_model=_agy_active_model(home))
+
+
 # ---------- 汇总 ----------
 
 def _verdict(row):
@@ -533,7 +741,7 @@ def collect(names=None):
         elif spec.runtime == "kimi":
             base.update(_kimi_quota(home))
         elif spec.runtime == "agy":
-            base.update({"status": "unknown", "note": "Antigravity CLI 暂无已验收的实时额度 API；不参与自动选号"})
+            base.update(_agy_quota(home))
         else:
             base.update({"status": "unknown", "note": f"不认识的 runtime {spec.runtime}"})
         base.setdefault("session_percent", None)
@@ -687,7 +895,7 @@ def main():
     ap.add_argument("--profile", nargs="*", help="只查这几个 profile")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--exclude", nargs="*", default=[], help="pick 时排除（通常是刚撞限流那个）")
-    ap.add_argument("--prefer-runtime", default=None, help="pick 时仅选该 runtime（claude/codex/kimi）")
+    ap.add_argument("--prefer-runtime", default=None, help="pick 时仅选该 runtime（claude/codex/kimi/agy）")
     args = ap.parse_args()
 
     rows = collect(args.profile)

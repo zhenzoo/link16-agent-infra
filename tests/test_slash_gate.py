@@ -705,3 +705,129 @@ class RosterProfileResolvesAfterLoadTest(unittest.TestCase):
                 except Exception as e:  # noqa: BLE001
                     bad.append(f"{b.get('name')}: {e}")
         self.assertEqual(bad, [], "这些 bot 解析不出 profile → 它们起不了会话")
+
+
+class HandoffQuotaBehaviorTests(unittest.IsolatedAsyncioTestCase):
+    def _build(self, *, quota_collect, runtime="agy", profile="agy"):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        state = Path(tmp.name)
+        transcript = state / "transcript_full.jsonl"
+        transcript.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hi"}) + "\n",
+            encoding="utf-8",
+        )
+        pack = {
+            "bot": "unit",
+            "at": "2026-12-03 00:10:00",
+            "reason": "主人手动 /handoff",
+            "old_profile": profile,
+            "transcript": str(transcript),
+            "session_id": "conv-old",
+            "cwd": str(state),
+            "transcript_runtime": runtime,
+            "transcript_chain": [
+                {"transcript": str(transcript), "session_id": "conv-old", "runtime": runtime, "profile": profile}
+            ],
+            "background": {"procs": [], "files": []},
+        }
+        fake_bw = SimpleNamespace(
+            HANDOFF_PUBLIC_MESSAGES_PER_SESSION=20,
+            snapshot_handoff=mock.Mock(return_value=dict(pack)),
+            persist_handoff_pack=mock.Mock(),
+            build_align_prompt=mock.Mock(return_value="第一行对齐\n第二行详情"),
+        )
+        fake_rt = mock.Mock()
+        fake_rt.current_account.return_value = profile
+        fake_rt.account_aliases.return_value = ["agy", "cxp"]
+        fake_rt.profile_doctor.return_value = {"ok": True, "errors": [], "login": {"status": "ok"}}
+        fake_rt.profile_spec.return_value = SimpleNamespace(runtime=runtime, name=profile)
+        fake_rt.runtime_name.return_value = runtime
+        fake_rt.uses_app_server.return_value = (runtime == "codex")
+
+        injected = []
+        env = dict(vars(feishu_bridge))
+        env.update(
+            asyncio=asyncio,
+            bot={"name": "unit", "profile": profile, "agent": runtime},
+            STATE_DIR=state,
+            reply=mock.AsyncMock(),
+            account_default={},
+            default_account=lambda: profile,
+            channel=mock.Mock(),
+            command_card=mock.AsyncMock(return_value="om_cmd"),
+            current_cwd=mock.Mock(return_value=str(state)),
+            default_cwd=lambda _: str(state),
+            load_session=mock.Mock(return_value={"workspace_id": "ws-old", "pty": "pty-old", "cwd": str(state)}),
+            _merge_session=mock.Mock(),
+            clear_codex_thread=mock.Mock(),
+            close_session_runtime=mock.Mock(),
+            ensure_session=mock.Mock(return_value=("ws-new", "pty-new", True, None)),
+            _inject=mock.Mock(side_effect=lambda pty, ws, marker, **kw: injected.append(marker) or True),
+            _record_handoff_attempt=mock.Mock(),
+            durable_inbox=mock.Mock(),
+            bridge_outbox=mock.Mock(),
+            agent_runtime=fake_rt,
+            agent_quota=SimpleNamespace(
+                collect=mock.Mock(side_effect=quota_collect),
+                is_usable=feishu_bridge.agent_quota.is_usable,
+                pick=mock.Mock(return_value=None),
+            ),
+            wmux_session=SimpleNamespace(pty_alive=mock.Mock(return_value=True), close=mock.Mock()),
+            startup_window={"start": 0, "end": 0},
+            close_confirm={"at": 0},
+            _gate_verdict=mock.Mock(return_value=(True, "主人")),
+            receipt=mock.Mock(),
+            blog=mock.Mock(),
+        )
+        handler = nested_bridge_function("handle_slash", env)
+        return handler, env, fake_bw, injected, state
+
+    async def test_bare_handoff_on_agy_succeeds_for_usable_unknown_and_error_quota(self):
+        cases = [
+            ("usable", lambda names: [{"profile": "agy", "runtime": "agy", "status": "ok", "session_percent": 4, "weekly_percent": 82, "verdict": "紧张"}], False),
+            ("unknown", lambda names: [{"profile": "agy", "runtime": "agy", "status": "unknown", "verdict": "问不到"}], True),
+            ("error", lambda names: (_ for _ in ()).throw(TimeoutError("usage timed out")), True),
+        ]
+        for label, collect_fn, expect_warn in cases:
+            with self.subTest(case=label):
+                handler, env, fake_bw, injected, state = self._build(quota_collect=collect_fn)
+                with mock.patch.dict(sys.modules, {"bridge_watchdog": fake_bw}), \
+                     mock.patch.object(feishu_bridge, "STATE_DIR", state), \
+                     mock.patch.object(feishu_bridge.sys, "platform", "win32"), \
+                     mock.patch.object(feishu_bridge.agent_runtime, "runtime_name", return_value="agy"), \
+                     mock.patch.object(feishu_bridge.agent_runtime, "uses_app_server", return_value=False):
+                    await handler("chat", "/handoff", sender="owner", arrived=time.time(), inbound_id="mid-1")
+                env["close_session_runtime"].assert_called_once()
+                env["ensure_session"].assert_called_once()
+                self.assertEqual(len(injected), 1)
+                self.assertEqual(len(injected[0].splitlines()), 1)
+                self.assertIn("[桥转交]", injected[0])
+                self.assertIn("via=handoff route=p2a]", injected[0])
+                final_md = env["reply"].await_args_list[-1].kwargs.get("md", "")
+                self.assertIn("已交接给全新会话", final_md)
+                if expect_warn:
+                    self.assertIn("未能核验", final_md)
+                else:
+                    self.assertNotIn("未能核验", final_md)
+
+    async def test_handoff_still_blocks_when_quota_is_proven_full(self):
+        def collect_fn(names):
+            rows = {
+                "agy": {"profile": "agy", "runtime": "agy", "status": "ok",
+                        "session_percent": 100, "weekly_percent": 100, "verdict": "满"},
+                "cxp": {"profile": "cxp", "runtime": "codex", "status": "ok",
+                        "session_percent": 5, "weekly_percent": 10, "verdict": "够用"},
+            }
+            return [rows[n] for n in names if n in rows]
+
+        handler, env, fake_bw, injected, state = self._build(quota_collect=collect_fn)
+        with mock.patch.dict(sys.modules, {"bridge_watchdog": fake_bw}), \
+             mock.patch.object(feishu_bridge, "STATE_DIR", state):
+            await handler("chat", "/handoff", sender="owner", arrived=time.time(), inbound_id="mid-2")
+        env["close_session_runtime"].assert_not_called()
+        env["ensure_session"].assert_not_called()
+        self.assertEqual(injected, [])
+        msg = env["reply"].await_args_list[-1].args[1]
+        self.assertIn("实时额度已满", msg)
+        self.assertIn("`cxp`", msg)

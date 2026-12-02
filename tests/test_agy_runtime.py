@@ -445,11 +445,52 @@ class AgyHookAndProfileTests(unittest.TestCase):
                     self.assertEqual(saved["model"], "Gemini 4 Neon (High)")
                     self.assertEqual(len(saved["trustedWorkspaces"]), 1)
 
-                # Quota is fail-closed unknown (never enters auto-failover pick).
-                with patch.object(runtime, "profile_specs", return_value=[fake_profile]):
+                sample_usage = json.dumps({
+                    "status": "SUCCESS",
+                    "command": {
+                        "name": "usage",
+                        "data": {
+                            "groups": [
+                                {
+                                    "name": "Gemini Models",
+                                    "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                                    "buckets": [
+                                        {"window": "weekly", "remaining_fraction": 0.18, "reset_time": "2026-12-08T06:04:30Z"},
+                                        {"window": "5h", "remaining_fraction": 0.96, "reset_time": "2026-12-02T21:00:27Z"},
+                                    ],
+                                },
+                                {
+                                    "name": "Claude and GPT models",
+                                    "description": "Models within this group: Claude Opus 5.5",
+                                    "buckets": [
+                                        {"window": "weekly", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
+                                        {"window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
+                                    ],
+                                },
+                            ],
+                        },
+                    },
+                })
+                done_ok = type("Done", (), {"returncode": 0, "stdout": sample_usage, "stderr": ""})()
+                with patch.object(runtime, "profile_specs", return_value=[fake_profile]), \
+                     patch.object(agent_quota, "_find_agy_executable", return_value="agy.exe"), \
+                     patch.object(agent_quota.subprocess, "run", return_value=done_ok):
+                    rows = agent_quota.collect(["agy"])
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["status"], "ok")
+                    self.assertEqual(rows[0]["active_group"], "Gemini Models")
+                    self.assertAlmostEqual(rows[0]["session_percent"], 4.0)
+                    self.assertAlmostEqual(rows[0]["weekly_percent"], 82.0)
+                    self.assertEqual(rows[0]["verdict"], "紧张")
+                    self.assertTrue(agent_quota.is_usable(rows[0]))
+                    self.assertEqual(rows[0]["groups"][1]["weekly_reset"], "—")
+
+                with patch.object(runtime, "profile_specs", return_value=[fake_profile]), \
+                     patch.object(agent_quota, "_find_agy_executable", return_value=None):
                     rows = agent_quota.collect(["agy"])
                     self.assertEqual(len(rows), 1)
                     self.assertEqual(rows[0]["status"], "unknown")
+                    self.assertEqual(rows[0]["verdict"], "问不到")
                     self.assertFalse(agent_quota.is_usable(rows[0]))
 
                 # Readiness matches real Antigravity CLI 1.5.14 idle composer and rejects modals/drafts.
