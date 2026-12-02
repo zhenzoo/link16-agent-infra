@@ -32,6 +32,9 @@ _FULLWIDTH_ASCII = str.maketrans(
     "()0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ:;.,",
 )
 _BLOCK_CONTAINERS = frozenset({"p", "li", "ul", "ol", "table", "pre", "blockquote"})
+_PRE_LINE_VALUES = frozenset({"pre", "pre-wrap", "pre-line", "break-spaces"})
+_COLLAPSE_WS_VALUES = frozenset({"normal", "nowrap", "initial"})
+_WHITE_SPACE_RE = re.compile(r"(?<![a-zA-Z0-9_-])white-space\s*:\s*([a-z-]+)", re.I)
 # Match ≥2 sequential inline numbered items packed into one paragraph or list item without line breaks.
 # Preserves circled digits ①-⑳ (not NFKC-folded) and excludes bare meta-mentions (e.g. "①②", "先试①，再试②", "第 1、2 行").
 _INLINE_LIST_PATTERNS = (
@@ -82,7 +85,147 @@ def text_of(node):
     return normalized(node.get_text(" ", strip=True))
 
 
-def _direct_prose_segments(block):
+def _white_space_preserves_newlines(declarations):
+    matches = _WHITE_SPACE_RE.findall(declarations or "")
+    if not matches:
+        return None
+    value = matches[-1].lower()
+    if value in _PRE_LINE_VALUES:
+        return True
+    if value in _COLLAPSE_WS_VALUES:
+        return False
+    return None
+
+
+def _split_css_selectors(prelude):
+    parts = []
+    buf = []
+    paren = 0
+    bracket = 0
+    quote = None
+    for ch in prelude:
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch == "(":
+            paren += 1
+            buf.append(ch)
+        elif ch == ")":
+            paren = max(0, paren - 1)
+            buf.append(ch)
+        elif ch == "[":
+            bracket += 1
+            buf.append(ch)
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+            buf.append(ch)
+        elif ch == "," and paren == 0 and bracket == 0:
+            selector = "".join(buf).strip()
+            if selector:
+                parts.append(selector)
+            buf.clear()
+        else:
+            buf.append(ch)
+    selector = "".join(buf).strip()
+    if selector:
+        parts.append(selector)
+    return parts
+
+
+def _iter_unconditional_css_rules(css_text):
+    cleaned = re.sub(r"/\*.*?\*/", "", css_text or "", flags=re.S)
+    n = len(cleaned)
+    i = 0
+    while i < n:
+        start = i
+        quote = None
+        while i < n and (quote or cleaned[i] not in "{;"):
+            ch = cleaned[i]
+            if quote:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            elif ch in ("'", '"'):
+                quote = ch
+            i += 1
+        if i >= n:
+            break
+        prelude = cleaned[start:i].strip()
+        if cleaned[i] == ";":
+            i += 1
+            continue
+        i += 1
+        body_start = i
+        depth = 1
+        quote = None
+        while i < n and depth > 0:
+            ch = cleaned[i]
+            if quote:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            elif ch in ("'", '"'):
+                quote = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        body = cleaned[body_start:i - 1]
+        if prelude and not prelude.startswith("@"):
+            yield prelude, body
+
+
+def _white_space_map(dom):
+    ws_map = {}
+    for style_tag in dom.find_all("style"):
+        if style_tag.find_parent("template") is not None:
+            continue
+        css_text = style_tag.get_text()
+        if "white-space" not in css_text.lower():
+            continue
+        for prelude, body in _iter_unconditional_css_rules(css_text):
+            preserves = _white_space_preserves_newlines(body)
+            if preserves is None:
+                continue
+            for selector in _split_css_selectors(prelude):
+                if "::" in selector:
+                    continue
+                try:
+                    matched = dom.select(selector)
+                except Exception:
+                    continue
+                for node in matched:
+                    ws_map[id(node)] = preserves
+    for node in dom.find_all(style=True):
+        preserves = _white_space_preserves_newlines(node.get("style"))
+        if preserves is not None:
+            ws_map[id(node)] = preserves
+    return ws_map
+
+
+def _preserves_newlines(block, ws_map):
+    if not ws_map:
+        return False
+    node = block
+    while node is not None:
+        key = id(node)
+        if key in ws_map:
+            return ws_map[key]
+        node = getattr(node, "parent", None)
+    return False
+
+
+def _direct_prose_segments(block, *, preserve_newlines=False):
     """Extract direct own prose segments of a ``<p>`` or ``<li>`` split by ``<br>``.
 
     Excludes nested lists/tables/code-blocks/quotes and replaces inline ``<code>``
@@ -96,7 +239,16 @@ def _direct_prose_segments(block):
         for child in node.children:
             name = getattr(child, "name", None)
             if name is None:
-                buf.append(str(child))
+                text = str(child)
+                if preserve_newlines and ("\n" in text or "\r" in text):
+                    parts = re.split(r"\r\n|\r|\n", text)
+                    buf.append(parts[0])
+                    for part in parts[1:]:
+                        segments.append("".join(buf))
+                        buf.clear()
+                        buf.append(part)
+                else:
+                    buf.append(text)
             elif name == "br":
                 segments.append("".join(buf))
                 buf.clear()
@@ -139,11 +291,11 @@ def _ol_item_number(block):
     return None
 
 
-def inline_numbered_list(block):
+def inline_numbered_list(block, *, preserve_newlines=False):
     """Return the matched inline-numbering pattern label if ``block`` packs ≥2 numbered items inline."""
     if block.name not in {"p", "li"}:
         return None
-    segments = _direct_prose_segments(block)
+    segments = _direct_prose_segments(block, preserve_newlines=preserve_newlines)
     for seg in segments:
         normed = seg.translate(_FULLWIDTH_ASCII)
         for label, pattern in _INLINE_LIST_PATTERNS:
@@ -272,6 +424,7 @@ def inspect(source, fmt="markdown", *, review=None, file_mode=False):
         source = re.sub(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)", "", source, count=1, flags=re.S)
         source = MarkdownIt("commonmark", {"html": True}).enable("table").render(source)
     dom = BeautifulSoup(source, "html.parser")
+    ws_map = _white_space_map(dom)
     for ignored in dom.select("script,style,template,head,pre,blockquote,[hidden]"):
         if ignored.parent is not None:
             ignored.replace_with(dom.new_tag("hr"))
@@ -356,7 +509,7 @@ def inspect(source, fmt="markdown", *, review=None, file_mode=False):
         if APPROVAL_LABEL.fullmatch(value) and not block.find("code"):
             add("STATUS.AMBIGUOUS", f"文本块{index}", "写原单能证明的具体状态，如草稿已保存、已提交或已到账。")
         if block.name in {"p", "li"}:
-            inline_kind = inline_numbered_list(block)
+            inline_kind = inline_numbered_list(block, preserve_newlines=_preserves_newlines(block, ws_map))
             if inline_kind:
                 pos_label = f"段落{index}" if block.name == "p" else f"列表项{index}"
                 add(

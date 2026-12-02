@@ -156,3 +156,29 @@ def test_cli_keeps_existing_file_and_emits_no_rejected_text(tmp_path):
         assert result.returncode == 1 and not result.stdout and b"TABLE.VALUE" in result.stderr
         assert dest.read_bytes() == good
     assert subprocess.check_output([*cli, "--emit"], input=good) == good
+
+
+@pytest.mark.parametrize("html_doc", [
+    "<style>.preview-text, .ap-meta { max-width: 82ch; white-space: pre-line; }</style>"
+    "<p class='preview-text'>方案设想：\n1. 报销事务：自动填表。\n2. 琐碎问答：同步文档。\n3. 会议跟进：管理待办。</p>",
+    "<p style='white-space: pre-wrap'>1. 拉取远端主干\n2. 执行回归单测</p>",
+    "<div style='white-space: pre-line'><p>① 主摄原片\n② 主摄代理</p></div>",
+])
+def test_html_pre_line_preserves_visual_line_breaks_for_list_inline(html_doc):
+    issues = inspect(html_doc, "html")
+    assert not any(x.startswith("LIST.INLINE ") for x in issues), (html_doc, issues)
+
+
+@pytest.mark.parametrize("bad_html", [
+    "<style>.preview-text { white-space: pre-line; }</style>"
+    "<p class='preview-text'>1. 报销事务：自动填表；2. 琐碎问答：同步文档。</p>",
+    "<p>1. 报销事务：自动填表。\n2. 琐碎问答：同步文档。</p>",
+    "<div style='white-space: pre-line'><p style='white-space: normal'>1. 报销事务\n2. 琐碎问答</p></div>",
+    "<style>@media print { .preview-text { white-space: pre-line; } }</style>"
+    "<p class='preview-text'>1. 报销事务\n2. 琐碎问答</p>",
+    "<template><style>.preview-text { white-space: pre-line; }</style></template>"
+    "<p class='preview-text'>1. 报销事务\n2. 琐碎问答</p>",
+])
+def test_html_list_inline_still_blocks_stacked_or_collapsed_items(bad_html):
+    issues = inspect(bad_html, "html")
+    assert any(x.startswith("LIST.INLINE ") for x in issues), (bad_html, issues)
