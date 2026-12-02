@@ -82,10 +82,15 @@ def project_rule(bot, peer):
     rules = bot.get("project_controls", {})
     if not isinstance(rules, dict):
         return {}
-    if peer not in rules:
-        return None
-    rule = rules[peer]
-    return rule if isinstance(rule, dict) else {}
+    if isinstance(peer, str) and peer in rules:
+        rule = rules[peer]
+        return rule if isinstance(rule, dict) else {}
+    if isinstance(peer, str):
+        folded = peer.casefold()
+        for key, value in rules.items():
+            if isinstance(key, str) and key.casefold() == folded:
+                return value if isinstance(value, dict) else {}
+    return None
 
 
 def _current_machine(registry_data):
@@ -190,7 +195,7 @@ def review_primary(policy, peer, app, chat, command):
 
 def review_control(bot, peer, app, chat, command):
     rule = project_rule(bot, peer)
-    if not rule or rule.get("target") != bot["name"]:
+    if not rule or str(rule.get("target") or "").casefold() != str(bot["name"]).casefold():
         return False, "目标机未给此项目主号登记该执行者"
     if (not isinstance(app, str) or not re.fullmatch(r"cli_[A-Za-z0-9]+", app)
             or app != rule.get("app_id") or not isinstance(chat, str)

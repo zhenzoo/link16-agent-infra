@@ -921,9 +921,13 @@ def _stale_slash_notice(cmd, created, lag):
 def _peer_slash_request(text, target):
     """Only a complete single-command request emitted by the normal peer transport."""
     if text.startswith("/"):
-        legacy = re.fullmatch(r"(/[^\r\n]+) \[飞书_from_([\w-]+)_to_" + re.escape(target) + r"\]", text)
+        legacy = re.fullmatch(
+            r"(/[^\r\n]+) \[飞书_from_([\w-]+)_to_(" + re.escape(target) + r")\]",
+            text,
+            flags=re.IGNORECASE,
+        )
         if legacy:
-            text = f"{legacy[2]} → {target}\n\n{text}"
+            text = f"{legacy[2]} → {legacy[3]}\n\n{text}"
     header, sep, body = text.partition("\n\n")
     if not sep or not body.startswith("/") or "\n" in body or "\r" in body:
         return None
@@ -1003,7 +1007,7 @@ def _gate_verdict(bot, sender, cmd, text=None, *, verified_peer=None, verified_a
         except ImportError:
             name_for_open_id = None
     who = verified_peer or (name_for_open_id(sender, default=None) if name_for_open_id and sender else None)
-    if who and who == bot["name"]:
+    if who and who.casefold() == str(bot["name"]).casefold():
         return True, "自己关自己（永远放行）"
     import agent_grant
     if agent_grant.primary_command(cmd):
@@ -2998,15 +3002,20 @@ async def _deliver_peer_result(bot_name, text, route, purpose, fragment):
         receipt(bot_name, {**base, "kind": "a2a_result_consumed", "delivered": False,
                            "suppressed": True, "reason": "peer_result_no_auto_reply"})
         return {"ok": True, "message_id": None, "suppressed": True}
-    guard = a2a_anti_loop.check_outbound_bot_reply(
-        STATE_DIR, bot_name, route, text, record_if_allowed=False,
+    is_control_reply = bool(
+        route.get("control_reply")
+        or str((fragment or {}).get("fragment_id") or "").startswith("peer-command:")
     )
-    if not guard["allow"]:
-        rkind = "group_no_reply" if guard["reason"] == "explicit_no_reply" else "a2a_loop_suppressed"
-        blog(bot_name, f"🛑 已拦截 A2A 回传({guard['reason']}) peer={route.get('peer')} dest={route.get('dest')}")
-        receipt(bot_name, {**base, "kind": rkind, "delivered": False,
-                           "suppressed": True, "reason": guard["reason"], "len": len(text or "")})
-        return {"ok": True, "message_id": None, "suppressed": True}
+    if not is_control_reply:
+        guard = a2a_anti_loop.check_outbound_bot_reply(
+            STATE_DIR, bot_name, route, text, record_if_allowed=False,
+        )
+        if not guard["allow"]:
+            rkind = "group_no_reply" if guard["reason"] == "explicit_no_reply" else "a2a_loop_suppressed"
+            blog(bot_name, f"🛑 已拦截 A2A 回传({guard['reason']}) peer={route.get('peer')} dest={route.get('dest')}")
+            receipt(bot_name, {**base, "kind": rkind, "delivered": False,
+                               "suppressed": True, "reason": guard["reason"], "len": len(text or "")})
+            return {"ok": True, "message_id": None, "suppressed": True}
     if not route.get("mid"):
         receipt(bot_name, {**base, "kind": "peer_result", "delivered": False,
                            "err": "missing_request_mid"})
@@ -3036,7 +3045,8 @@ async def _deliver_peer_result(bot_name, text, route, purpose, fragment):
         )
         if sent["ok"]:
             a2a_delivery_guard.mark_answered(STATE_DIR, bot_name, route["mid"])
-            a2a_anti_loop.record_outbound_bot_reply(STATE_DIR, bot_name, route, text)
+            if not is_control_reply:
+                a2a_anti_loop.record_outbound_bot_reply(STATE_DIR, bot_name, route, text)
         receipt(bot_name, {**base, "kind": "peer_result", "target": sent["to"],
                            "delivered": sent["ok"], "via": sent["via"],
                            "mid": sent["message_id"], "err": sent["err"],
@@ -4196,7 +4206,7 @@ def _run_bot(bot_name=None):
                                            reply=collect_result)
                     else:
                         results.append(f"未登记的跨 bot 控制命令：{cmd}")
-                    route = {"kind": "a2a", "peer": peer, "mid": msg.id, "dest": msg.chat_id}
+                    route = {"kind": "a2a", "peer": peer, "mid": msg.id, "dest": msg.chat_id, "control_reply": True}
                     if sender and re.fullmatch(r"ou_[A-Za-z0-9]+", sender):
                         route["at"] = sender
                         route["verified_at"] = True

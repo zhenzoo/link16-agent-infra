@@ -241,6 +241,197 @@ class BotControlTests(unittest.TestCase):
             self.assertIn("--coordination", cmd)
             self.assertEqual(cmd[cmd.index("--coordination") + 1], "control")
 
+    def test_parse_screen_reply_classifies_fatal_startup_errors_and_agy_busy(self):
+        geo_screen = (
+            "```\n"
+            "API Error: FAILED_PRECONDITION (code 400): User location is not supported for the API use\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "```"
+        )
+        geo = bot_control.parse_screen_reply(geo_screen)
+        self.assertEqual(geo["session_state"], "idle")
+        self.assertFalse(geo["is_busy"])
+        self.assertEqual(geo["fatal_error_code"], "region_or_precondition")
+        self.assertIn("FAILED_PRECONDITION", geo["fatal_error"])
+        self.assertIn("User location is not supported", geo["fatal_error_line"])
+        self.assertFalse(geo["transient_network_error"])
+
+        nf_screen = (
+            "⚠ Error: 404 NOT_FOUND: Requested entity was not found.\n"
+            "How was this response? [1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+            "> "
+        )
+        nf = bot_control.parse_screen_reply(nf_screen)
+        self.assertEqual(nf["session_state"], "idle")
+        self.assertFalse(nf["is_busy"])
+        self.assertEqual(nf["fatal_error_code"], "not_found")
+        self.assertIn("404", nf["fatal_error"])
+
+        elig_screen = (
+            'Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF\n'
+            "> "
+        )
+        elig = bot_control.parse_screen_reply(elig_screen)
+        self.assertEqual(elig["fatal_error_code"], "auth_or_eligibility")
+        self.assertFalse(elig["is_busy"])
+
+        agy_busy_screen = (
+            "```\n"
+            "● Explored 2 files\n"
+            "⣻  Running command... 3s\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "esc to cancel                                     auto · Gemini 4 Neon · xhigh\n"
+            "```"
+        )
+        agy_busy = bot_control.parse_screen_reply(agy_busy_screen)
+        self.assertEqual(agy_busy["session_state"], "busy")
+        self.assertTrue(agy_busy["is_busy"])
+        self.assertIsNone(agy_busy["fatal_error"])
+
+        code_diff_busy = (
+            "  120 +    \"FAILED_PRECONDITION\"\n"
+            "  121 +    \"404 NOT_FOUND\"\n"
+            "• Working (17s • esc to interrupt)\n"
+        )
+        diff_parsed = bot_control.parse_screen_reply(code_diff_busy)
+        self.assertEqual(diff_parsed["session_state"], "busy")
+        self.assertTrue(diff_parsed["is_busy"])
+        self.assertIsNone(diff_parsed["fatal_error"])
+
+    def test_case_variant_target_and_clock_skew_reply_matching(self):
+        self.assertEqual(
+            bot_control._expand_targets(["tx26-3D-model-3", "tx26-3d-model-3", "TX26-3D-MODEL-3"]),
+            ["tx26-3D-model-3"],
+        )
+        sent_at = 1796179068.0
+        api_rows = [{
+            "message_id": "om_reply_skew",
+            "ts": sent_at - 40.0,
+            "raw_text": (
+                "@_user_1 tx26-3d-model-3 → tb26-baseball\n\n"
+                "🔑 **当前账号** `cxp`（Codex）· **名册默认** `cxp`\n"
+                "**可切**：`cxp` · `agy` "
+                "[飞书_from_tx26-3d-model-3_to_tb26-baseball reply_to=om_req_case]"
+            ),
+        }]
+        with mock.patch.object(bot_control, "_tail_group_api", return_value=api_rows):
+            hit = bot_control._wait_reply(
+                "tb26-baseball", "om_req_case", 2.0, sent_at=sent_at, chat_id="oc_group",
+            )
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["reply_mid"], "om_reply_skew")
+        self.assertEqual(hit["reply_peer"], "tx26-3d-model-3")
+
+    def test_verify_startup_target_handles_busy_cold_retry_and_fatal_errors(self):
+        sleeps = []
+
+        def make_fake_run(replies):
+            queue = list(replies)
+
+            def fake_run(sender, target, commands, **kwargs):
+                steps = []
+                for cmd in commands:
+                    body = queue.pop(0)
+                    steps.append({"ok": True, "command": cmd, "status": "ok", "reply": body})
+                return {"ok": True, "target": target, "steps": steps, "elapsed_sec": 1.2}
+
+            return fake_run
+
+        with mock.patch.object(
+            bot_control,
+            "run_sequence",
+            side_effect=make_fake_run(["🛌 你现在没有会话", "Working (8s • esc to interrupt)\n› "]),
+        ):
+            res = bot_control.verify_startup_target(
+                "tb26-baseball",
+                "tx26-3D-model-3",
+                wait_sec=25.0,
+                retry_if_cold=1,
+                retry_interval_sec=10.0,
+                sleep_fn=sleeps.append,
+            )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["running"])
+        self.assertEqual(res["verdict"], "running")
+        self.assertEqual(res["session_state"], "busy")
+        self.assertTrue(res["is_busy"])
+        self.assertEqual(res["attempts"], 2)
+        self.assertEqual(sleeps, [25.0, 10.0])
+
+        sleeps.clear()
+        with mock.patch.object(
+            bot_control,
+            "run_sequence",
+            side_effect=make_fake_run([
+                "FAILED_PRECONDITION (code 400): User location is not supported for the API use\n> ",
+            ]),
+        ):
+            bad = bot_control.verify_startup_target(
+                "tb26-baseball",
+                "tx26-3D-model-3",
+                wait_sec=20.0,
+                retry_if_cold=1,
+                sleep_fn=sleeps.append,
+            )
+        self.assertFalse(bad["ok"])
+        self.assertFalse(bad["running"])
+        self.assertEqual(bad["verdict"], "fatal_error")
+        self.assertEqual(bad["fatal_error_code"], "region_or_precondition")
+        self.assertEqual(bad["attempts"], 1)
+        self.assertEqual(sleeps, [20.0])
+
+        with mock.patch.object(
+            bot_control,
+            "run_sequence",
+            side_effect=make_fake_run(["🛌 你现在没有会话", "🛌 你现在没有会话"]),
+        ):
+            cold = bot_control.verify_startup_target(
+                "tb26-baseball", "tx26-3D-model-3", wait_sec=0, retry_if_cold=1,
+                retry_interval_sec=0, sleep_fn=lambda _: None,
+            )
+        self.assertFalse(cold["ok"])
+        self.assertFalse(cold["running"])
+        self.assertEqual(cold["verdict"], "cold")
+        self.assertEqual(cold["attempts"], 2)
+
+    def test_switch_and_run_chain_verify_start_when_no_wait(self):
+        def fake_send(sender, target, text, *, proactive=False):
+            mid = f"om_req_{text[:4]}"
+            if text.startswith("/"):
+                self._append_inbound(
+                    sender,
+                    f"om_rep_{text[:4]}",
+                    f"@tb26 {target} → {sender}\n\n🔑 已选账号 `cxp` [飞书_from_{target}_to_{sender} reply_to={mid}]",
+                )
+            return {"ok": True, "command": text, "request_mid": mid}
+
+        fake_verify = {
+            "ok": True,
+            "running": True,
+            "verdict": "running",
+            "session_state": "busy",
+            "is_busy": True,
+            "action_hint": "running",
+        }
+        with mock.patch.object(bot_control, "_send_one", side_effect=fake_send), \
+             mock.patch.object(bot_control, "verify_startup_target", return_value=fake_verify) as m_verify:
+            res = bot_control.switch_target(
+                "tb26-baseball",
+                "tx26-3D-model-3",
+                "cxp",
+                hello="开始执行任务",
+                wait_hello=False,
+                verify_start=True,
+                verify_wait=22.0,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["startup_verify"]["verdict"], "running")
+        m_verify.assert_called_once()
+        self.assertEqual(m_verify.call_args.kwargs["wait_sec"], 22.0)
+
 
 if __name__ == "__main__":
     unittest.main()

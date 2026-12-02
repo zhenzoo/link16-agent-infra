@@ -479,6 +479,12 @@ def main():
                     help="只做停笔交接、收回执、发布已验版本、运行既定计算或平台控制")
     ap.add_argument("--allow-unmentioned", dest="allow_unmentioned", action="store_true",
                     help="明确允许在已登记协作群发无 @ 广播（默认拦截，防漏收）")
+    ap.add_argument("--verify-start", dest="verify_start", action="store_true",
+                    help="派单成功后等待冷启动并自动 /screen 验屏，确认目标已进入运行态且无首调报错")
+    ap.add_argument("--verify-wait", dest="verify_wait", type=float, default=25.0,
+                    help="配合 --verify-start 的冷启动等待秒数（默认 25s）")
+    ap.add_argument("--verify-timeout", dest="verify_timeout", type=float, default=60.0,
+                    help="配合 --verify-start 的控制命令回执超时秒数（默认 60s）")
     a = ap.parse_args()
 
     if a.list_agents:
@@ -649,6 +655,18 @@ def main():
            "history_recorded": history_recorded if ok else False}
     if preflight:
         out["dispatch_check"] = preflight
+    startup_verify = None
+    if ok and a.to_agent and a.verify_start and not a.reply_to:
+        from proactive_dispatch import verify_startup
+        startup_verify = verify_startup(
+            a.bot,
+            a.to_agent,
+            wait_sec=a.verify_wait,
+            cmd_timeout=a.verify_timeout,
+            task_id=a.task_id,
+        )
+        out["startup_verify"] = startup_verify
+        out["startup_verified"] = bool(startup_verify.get("running"))
     if a.json:
         print(json.dumps(out, ensure_ascii=False))
     else:
@@ -660,7 +678,16 @@ def main():
             print(f"⚠️ 已投进对方群，但抄送到本方群失败（{mirror['info']}）；对方已收到，不要重发。")
         if ok and not history_recorded:
             print("⚠️ 消息已发出，但本地历史账本写入失败；不要重发，请修复账本后按 message_id 补记。")
-    sys.exit(0 if ok else 1)
+        if startup_verify is not None:
+            vmark = "✅" if startup_verify.get("running") else "⚠️"
+            verdict = startup_verify.get("verdict")
+            detail = startup_verify.get("fatal_error") or startup_verify.get("reason") or startup_verify.get("action_hint") or ""
+            print(f"{vmark} 派后验屏：{verdict}（会话={startup_verify.get('session_state')}）· {detail}")
+    if not ok:
+        sys.exit(1)
+    if startup_verify is not None and not startup_verify.get("running"):
+        sys.exit(2)
+    sys.exit(0)
 
 
 if __name__ == "__main__":

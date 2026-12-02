@@ -453,6 +453,86 @@ class TestBridgeAndOutboxDefenseInDepth(unittest.TestCase):
             self.assertTrue(frag["acked"])
             self.assertTrue(frag["suppressed"])
 
+    def test_zero_seat_control_replies_never_suppressed_by_duplicate_or_burst_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            bot = "tx26-3d-model-3"
+            chat_id = "oc_60ea7301c01bb4427bd924a83b2cfb73"
+            account_body = (
+                "🔑 **当前账号** `cxp`（Codex）· **名册默认** `cxp`\n"
+                "**可切**：`ccp` · `cxp` · `agy`"
+            )
+            sent_payloads = []
+
+            def fake_send_agent(bot_name, peer, text, **kwargs):
+                sent_payloads.append((bot_name, peer, text, kwargs.get("reply_to")))
+                return {
+                    "ok": True,
+                    "to": chat_id,
+                    "message_id": f"om_ctrl_rep_{len(sent_payloads)}",
+                    "via": "app",
+                    "err": None,
+                    "mirror": None,
+                    "route": {"kind": "a2a", "dest": chat_id, "peer": peer, "reply_to": kwargs.get("reply_to")},
+                }
+
+            with mock.patch.object(feishu_bridge, "STATE_DIR", sd), \
+                 mock.patch.object(feishu_bridge, "_verified_same_tenant_reply_route", return_value=None), \
+                 mock.patch.object(feishu_bridge, "_record_automatic_outbound", return_value=True), \
+                 mock.patch.object(feishu_bridge, "blog"), \
+                 mock.patch.object(feishu_bridge, "receipt"), \
+                 mock.patch("send_feishu_msg.send_agent_message", side_effect=fake_send_agent):
+                for idx in range(6):
+                    req_mid = f"om_acc_req_{idx}"
+                    route = {
+                        "kind": "a2a",
+                        "peer": "tb26-baseball",
+                        "mid": req_mid,
+                        "dest": chat_id,
+                        "control_reply": True,
+                    }
+                    fragment = {"fragment_id": f"peer-command:{bot}:{req_mid}"}
+                    res = asyncio.run(
+                        feishu_bridge._deliver_peer_result(bot, account_body, route, "answer", fragment)
+                    )
+                    self.assertTrue(res["ok"])
+                    self.assertFalse(res.get("suppressed"))
+                    self.assertIsNotNone(res["message_id"])
+
+                legacy_route = {
+                    "kind": "a2a",
+                    "peer": "tb26-baseball",
+                    "mid": "om_legacy_ctrl",
+                    "dest": chat_id,
+                }
+                legacy_res = asyncio.run(
+                    feishu_bridge._deliver_peer_result(
+                        bot,
+                        account_body,
+                        legacy_route,
+                        "answer",
+                        {"fragment_id": f"peer-command:{bot}:om_legacy_ctrl"},
+                    )
+                )
+                self.assertTrue(legacy_res["ok"])
+                self.assertFalse(legacy_res.get("suppressed"))
+
+            self.assertEqual(len(sent_payloads), 7)
+            self.assertFalse(a2a_anti_loop.state_path(sd, bot).exists())
+
+            normal_route = {"kind": "a2a", "peer": "tb26-baseball", "mid": "om_task_1", "dest": chat_id}
+            normal_text = "普通业务任务回执正文，核验结论与产物路径已附在下方。"
+            self.assertTrue(a2a_anti_loop.check_outbound_bot_reply(sd, bot, normal_route, normal_text, now=1000.0)["allow"])
+            dup_res = a2a_anti_loop.check_outbound_bot_reply(sd, bot, normal_route, normal_text, now=1563.0)
+            self.assertFalse(dup_res["allow"])
+            self.assertEqual(dup_res["reason"], "duplicate_bot_reply_loop_guard")
+
+    def test_peer_slash_request_accepts_case_variants(self):
+        std = "tb26-baseball → tx26-3D-model-3\n\n/account [飞书_from_tb26-baseball_to_tx26-3D-model-3]"
+        self.assertEqual(feishu_bridge._peer_slash_request(std, "tx26-3d-model-3"), ("tb26-baseball", "/account"))
+        legacy = "/screen [飞书_from_tb26-baseball_to_tx26-3D-model-3]"
+        self.assertEqual(feishu_bridge._peer_slash_request(legacy, "tx26-3d-model-3"), ("tb26-baseball", "/screen"))
+
 
 if __name__ == "__main__":
     unittest.main()

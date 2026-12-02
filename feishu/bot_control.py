@@ -30,9 +30,13 @@ import turn_delivery_guard
 STATE_DIR = HERE / "_state"
 SEND_SCRIPT = HERE / "send_feishu_msg.py"
 
-DEFAULT_CMD_TIMEOUT = 35.0
+DEFAULT_CMD_TIMEOUT = 60.0
 DEFAULT_NEW_TIMEOUT = 120.0
 DEFAULT_HELLO_TIMEOUT = 90.0
+DEFAULT_POST_DISPATCH_WAIT = 25.0
+DEFAULT_VERIFY_RETRY_COLD = 1
+DEFAULT_VERIFY_RETRY_WAIT = 10.0
+CLOCK_SKEW_TOLERANCE_SEC = 120.0
 POLL_INTERVAL = 0.4
 API_CACHE_TTL = 0.8
 TOKEN_CACHE_TTL = 1800.0
@@ -62,10 +66,12 @@ _BUSY_MARKERS = (
     "⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷",
     "Working (",
     "esc to interrupt",
+    "esc to cancel",
 )
 
 _LIVE_BUSY_RE = re.compile(
-    r"(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]|esc\s+to\s+interrupt|Working\s*\(|Running\s+command\.{2,})",
+    r"(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]|esc\s+to\s+(?:interrupt|cancel)|"
+    r"ctrl\+c\s+to\s+interrupt|Working\s*\(|Running\s+command\.{2,})",
     re.IGNORECASE,
 )
 _FEEDBACK_BAR_RE = re.compile(
@@ -73,8 +79,73 @@ _FEEDBACK_BAR_RE = re.compile(
     re.IGNORECASE,
 )
 _TRANSIENT_NET_ERR_RE = re.compile(
-    r"there\s+was\s+a\s+network\s+issue\s+connecting\s+to\s+the\s+server",
+    r"(?:there\s+was\s+a\s+network\s+issue\s+connecting\s+to\s+the\s+server|"
+    r"tls\s+handshake\s+timeout)",
     re.IGNORECASE,
+)
+_BORDER_LINE_RE = re.compile(r"^[\s─━═\-=_│|]+$")
+_NON_ERROR_ECHO_RE = re.compile(
+    r"^(?:\s*\d+\s*[+\-│|]\s|\s*[›>❯]\s|\s*[●•]\s*(?:Ran|Explored)\b)|"
+    r"\[桥转交\]|bridge-inbox-|session_work\.py",
+    re.IGNORECASE,
+)
+_STARTUP_FAILURE_RE = re.compile(r"(?:上次启动失败|启动失败[：:])")
+_FATAL_SCREEN_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "region_or_precondition",
+        re.compile(
+            r"(?:FAILED_PRECONDITION|User\s+location\s+is\s+not\s+supported|"
+            r"location\s+is\s+not\s+supported)",
+            re.IGNORECASE,
+        ),
+        "代理地域不受支持或服务端前置条件受阻（400 FAILED_PRECONDITION）",
+    ),
+    (
+        "not_found",
+        re.compile(
+            r"(?:Requested\s+entity\s+was\s+not\s+found|model\s+not\s+found|"
+            r"\bNOT_FOUND\b|\b404\s+NOT_FOUND\b|(?:status|code|http|error)\s*[:=]\s*404\b)",
+            re.IGNORECASE,
+        ),
+        "模型或服务端接口不存在（404 NOT_FOUND）",
+    ),
+    (
+        "auth_or_eligibility",
+        re.compile(
+            r"(?:Eligibility\s+check\s+failed|authentication_error|invalid_grant|"
+            r"Sign\s+in\s+with\s+Google|OAuth\s+token\s+expired|not\s+logged\s+in|"
+            r"\bUNAUTHENTICATED\b|401\s+Unauthorized|403\s+Forbidden|\bPERMISSION_DENIED\b)",
+            re.IGNORECASE,
+        ),
+        "认证、登录态或资格校验失败",
+    ),
+    (
+        "quota_or_rate_limit",
+        re.compile(
+            r"(?:RESOURCE_EXHAUSTED|Quota\s+exceeded|insufficient\s+quota|"
+            r"rate_limit_error|Too\s+Many\s+Requests|\b429\b)",
+            re.IGNORECASE,
+        ),
+        "额度耗尽或限流受限",
+    ),
+    (
+        "bad_request_or_policy",
+        re.compile(
+            r"(?:INVALID_ARGUMENT|400\s+Bad\s+Request|policy\s+violation|"
+            r"safety\s+block|context_length_exceeded|maximum\s+context\s+length)",
+            re.IGNORECASE,
+        ),
+        "请求参数、策略或上下文超限（400）",
+    ),
+    (
+        "startup_or_runtime_error",
+        re.compile(
+            r"(?:API\s+Error\b|stream\s+disconnected|ECONNREFUSED|"
+            r"connection\s+refused|\bpanic:|Segmentation\s+fault|上次启动失败|启动失败[：:])",
+            re.IGNORECASE,
+        ),
+        "启动或首调接口报错",
+    ),
 )
 
 
@@ -199,19 +270,40 @@ def _tail_group_api(sender: str, chat_id: str, page_size: int = 40) -> list[dict
     return rows
 
 
+def _resolve_target_meta(target: str) -> dict:
+    meta = {"requested": target, "canonical": target, "send_key": None, "machine": None}
+    try:
+        row = registry.find(target)
+    except Exception:  # noqa: BLE001
+        row = None
+    if isinstance(row, dict):
+        meta["canonical"] = row.get("name") or target
+        meta["send_key"] = row.get("send_key")
+        meta["machine"] = row.get("machine")
+    return meta
+
+
+def _extract_reply_peer(raw: str) -> str | None:
+    matches = list(turn_delivery_guard.PEER_STAMP_RE.finditer(raw or ""))
+    if matches:
+        return matches[-1].group(1)
+    return None
+
+
 def _match_reply(rows: list[dict], marker: str, sent_at: float) -> dict | None:
     for row in rows:
         raw = str(row.get("raw_text") or "")
         if marker not in raw:
             continue
         ts = float(row.get("ts") or 0.0)
-        if sent_at and ts and ts + 5.0 < sent_at:
+        if sent_at and ts and ts + CLOCK_SKEW_TOLERANCE_SEC < sent_at:
             continue
         body = _strip_envelope(raw)
         if _is_ack_reply(body):
             continue
         return {
             "reply_mid": row.get("message_id"),
+            "reply_peer": _extract_reply_peer(raw),
             "ts": ts,
             "body": body,
             "raw_text": raw,
@@ -328,10 +420,13 @@ def run_sequence(sender: str, target: str, commands: list[str], *,
                  cmd_timeout: float = DEFAULT_CMD_TIMEOUT,
                  new_timeout: float = DEFAULT_NEW_TIMEOUT,
                  hello_timeout: float = DEFAULT_HELLO_TIMEOUT,
-                 wait_last_non_slash: bool = True) -> dict:
+                 wait_last_non_slash: bool = True,
+                 verify_start: bool = False,
+                 verify_wait: float = DEFAULT_POST_DISPATCH_WAIT) -> dict:
     """Execute commands sequentially against one target; stop immediately on send/timeout/refusal."""
     steps = []
     started = time.time()
+    sent_unwaited_task = False
     for idx, text in enumerate(commands):
         is_last = idx == len(commands) - 1
         is_slash = text.lstrip().startswith("/")
@@ -343,6 +438,7 @@ def run_sequence(sender: str, target: str, commands: list[str], *,
                     "steps": steps, "elapsed_sec": round(time.time() - started, 2)}
         if not is_slash and is_last and not wait_last_non_slash:
             steps.append({**sent, "status": "sent_no_wait", "elapsed_sec": round(time.time() - t0, 2)})
+            sent_unwaited_task = True
             continue
         timeout = _timeout_for(text, cmd_timeout, new_timeout, hello_timeout)
         reply = _wait_reply(sender, sent["request_mid"], timeout, sent_at=t0, chat_id=sent.get("to"))
@@ -350,13 +446,15 @@ def run_sequence(sender: str, target: str, commands: list[str], *,
         if not reply:
             steps.append({**sent, "status": "timeout", "timeout_sec": timeout, "elapsed_sec": elapsed})
             return {"ok": False, "target": target, "failed_step": text,
-                    "reason": f"等待回执超时（{int(timeout)}s）", "steps": steps,
+                    "reason": f"等待回执超时（{int(timeout)}s，request_mid={sent['request_mid']}）",
+                    "steps": steps,
                     "elapsed_sec": round(time.time() - started, 2)}
         failed = is_slash and _is_error_reply(reply["body"])
         step = {
             **sent,
             "status": "rejected" if failed else "ok",
             "reply_mid": reply["reply_mid"],
+            "reply_peer": reply.get("reply_peer"),
             "reply": reply["body"],
             "elapsed_sec": elapsed,
         }
@@ -364,7 +462,19 @@ def run_sequence(sender: str, target: str, commands: list[str], *,
         if failed:
             return {"ok": False, "target": target, "failed_step": text, "reason": reply["body"],
                     "steps": steps, "elapsed_sec": round(time.time() - started, 2)}
-    return {"ok": True, "target": target, "steps": steps, "elapsed_sec": round(time.time() - started, 2)}
+    out = {"ok": True, "target": target, "steps": steps, "elapsed_sec": round(time.time() - started, 2)}
+    if verify_start and sent_unwaited_task:
+        startup = verify_startup_target(
+            sender, target, wait_sec=verify_wait,
+            proactive=proactive, cmd_timeout=cmd_timeout,
+        )
+        out["startup_verify"] = startup
+        out["elapsed_sec"] = round(time.time() - started, 2)
+        if not startup["ok"]:
+            out["ok"] = False
+            out["failed_step"] = "verify-start"
+            out["reason"] = startup.get("fatal_error") or startup.get("reason") or startup["action_hint"]
+    return out
 
 
 def parse_account_reply(body: str) -> dict:
@@ -379,14 +489,36 @@ def parse_account_reply(body: str) -> dict:
     }
 
 
+def _tail_summary(lines: list[str], max_lines: int = 8, max_chars: int = 400) -> str:
+    kept = [ln.strip() for ln in lines if ln.strip() and not _BORDER_LINE_RE.match(ln)]
+    summary = "\n".join(kept[-max_lines:])
+    if len(summary) > max_chars:
+        return summary[-max_chars:]
+    return summary
+
+
+def _match_fatal_screen_line(line: str) -> tuple[str, str] | None:
+    if _NON_ERROR_ECHO_RE.search(line) or _TRANSIENT_NET_ERR_RE.search(line):
+        return None
+    for code, pattern, label in _FATAL_SCREEN_RULES:
+        if pattern.search(line):
+            return code, label
+    return None
+
+
 def parse_screen_reply(body: str) -> dict:
     text = (body or "").strip()
     if "现在没有会话" in text:
         return {
             "session_state": "cold",
-            "tail": text,
+            "is_busy": False,
+            "fatal_error": None,
+            "fatal_error_code": None,
+            "fatal_error_line": None,
             "transient_network_error": False,
             "feedback_prompt": False,
+            "tail_summary": text[:400],
+            "tail": text,
         }
     clean = _strip_envelope(text)
     raw_lines = [
@@ -394,10 +526,15 @@ def parse_screen_reply(body: str) -> dict:
         if ln.strip() and not ln.strip().startswith("```")
     ]
     tail_lines = raw_lines[-30:]
+    tail_summary = _tail_summary(tail_lines)
 
     last_live_busy_idx = -1
     last_feedback_idx = -1
     last_net_err_idx = -1
+    last_fatal_idx = -1
+    last_fatal_code: str | None = None
+    last_fatal_label: str | None = None
+    last_fatal_line: str | None = None
     for idx, line in enumerate(tail_lines):
         if _LIVE_BUSY_RE.search(line):
             last_live_busy_idx = idx
@@ -405,27 +542,96 @@ def parse_screen_reply(body: str) -> dict:
             last_feedback_idx = idx
         if _TRANSIENT_NET_ERR_RE.search(line):
             last_net_err_idx = idx
+        fatal_hit = _match_fatal_screen_line(line)
+        if fatal_hit:
+            last_fatal_idx = idx
+            last_fatal_code, last_fatal_label = fatal_hit
+            last_fatal_line = line.strip()[:200]
 
-    last_turn_end_idx = max(last_feedback_idx, last_net_err_idx)
+    last_turn_end_idx = max(last_feedback_idx, last_net_err_idx, last_fatal_idx)
     if last_live_busy_idx > last_turn_end_idx:
         return {
             "session_state": "busy",
-            "tail": text[-600:],
+            "is_busy": True,
+            "fatal_error": None,
+            "fatal_error_code": None,
+            "fatal_error_line": None,
             "transient_network_error": False,
             "feedback_prompt": False,
+            "tail_summary": tail_summary,
+            "tail": text[-600:],
+        }
+    has_fatal = last_fatal_idx >= 0
+    is_startup_failure = bool(_STARTUP_FAILURE_RE.search(clean))
+    return {
+        "session_state": "cold" if is_startup_failure else "idle",
+        "is_busy": False,
+        "fatal_error": last_fatal_label if has_fatal else None,
+        "fatal_error_code": last_fatal_code if has_fatal else None,
+        "fatal_error_line": last_fatal_line if has_fatal else None,
+        "transient_network_error": last_net_err_idx >= 0 and last_fatal_idx < last_net_err_idx,
+        "feedback_prompt": last_feedback_idx >= 0,
+        "tail_summary": tail_summary,
+        "tail": text[-600:],
+    }
+
+
+def classify_startup_screen(screen: dict, *, activity_state: str | None = None) -> dict:
+    fatal_error = screen.get("fatal_error")
+    fatal_code = screen.get("fatal_error_code")
+    transient = bool(screen.get("transient_network_error"))
+    state = str(screen.get("session_state") or "unknown")
+    if fatal_error:
+        return {
+            "ok": False,
+            "running": False,
+            "verdict": "fatal_error",
+            "action_hint": (
+                f"首调命中致命报错（{fatal_error}）；"
+                "勿死等，立即按错误类型切号、修代理或排障后重派"
+            ),
+            "fatal_error_code": fatal_code,
+        }
+    if transient:
+        return {
+            "ok": False,
+            "running": False,
+            "verdict": "transient_network_error",
+            "action_hint": "命中瞬时网络抖动，按 SOP-150 在原会话发「继续」原位续跑，勿直接 /close",
+        }
+    if state == "busy" or (activity_state == "active" and state != "cold"):
+        return {
+            "ok": True,
+            "running": True,
+            "verdict": "running",
+            "action_hint": "目标会话已进入运行态（busy），可按计划追踪回执",
+        }
+    if state == "cold":
+        return {
+            "ok": False,
+            "running": False,
+            "verdict": "cold",
+            "action_hint": "冷启动等待后仍无运行会话，任务未真正开跑，需查目标桥入站与启动日志",
         }
     return {
-        "session_state": "idle",
-        "tail": text[-600:],
-        "transient_network_error": last_net_err_idx >= 0,
-        "feedback_prompt": last_feedback_idx >= 0,
+        "ok": False,
+        "running": False,
+        "verdict": "idle",
+        "action_hint": "会话当前为 idle（可能已极速完工，或未接住任务退回空框）；请对照尾屏摘要与原单回执确认",
     }
 
 
 def inspect_target(sender: str, target: str, *, proactive: bool = False,
                    cmd_timeout: float = DEFAULT_CMD_TIMEOUT) -> dict:
+    meta = _resolve_target_meta(target)
     res = run_sequence(sender, target, ["/account", "/screen"], proactive=proactive, cmd_timeout=cmd_timeout)
-    out = {"ok": res["ok"], "target": target, "elapsed_sec": res["elapsed_sec"], "steps": res["steps"]}
+    out = {
+        "ok": res["ok"],
+        "target": target,
+        "resolved_target": meta["canonical"],
+        "elapsed_sec": res["elapsed_sec"],
+        "steps": res["steps"],
+    }
     if not res["ok"]:
         out["failed_step"] = res.get("failed_step")
         out["reason"] = res.get("reason")
@@ -437,12 +643,95 @@ def inspect_target(sender: str, target: str, *, proactive: bool = False,
     return out
 
 
+def verify_startup_target(
+    sender: str,
+    target: str,
+    *,
+    wait_sec: float = DEFAULT_POST_DISPATCH_WAIT,
+    retry_if_cold: int = DEFAULT_VERIFY_RETRY_COLD,
+    retry_interval_sec: float = DEFAULT_VERIFY_RETRY_WAIT,
+    include_account: bool = False,
+    proactive: bool = False,
+    cmd_timeout: float = DEFAULT_CMD_TIMEOUT,
+    sleep_fn=time.sleep,
+) -> dict:
+    meta = _resolve_target_meta(target)
+    started = time.time()
+    wait_total = max(0.0, float(wait_sec))
+    if wait_total > 0:
+        sleep_fn(wait_total)
+    max_attempts = 1 + max(0, int(retry_if_cold))
+    all_steps: list[dict] = []
+    acc: dict = {}
+    scr: dict = {}
+    attempts = 0
+    for attempt in range(1, max_attempts + 1):
+        attempts = attempt
+        cmds = ["/account", "/screen"] if (include_account and attempt == 1) else ["/screen"]
+        res = run_sequence(sender, target, cmds, proactive=proactive, cmd_timeout=cmd_timeout)
+        all_steps.extend(res.get("steps") or [])
+        if not res["ok"]:
+            return {
+                "ok": False,
+                "running": False,
+                "verdict": "probe_failed",
+                "target": target,
+                "resolved_target": meta["canonical"],
+                "session_state": "unknown",
+                "is_busy": False,
+                "fatal_error": None,
+                "fatal_error_code": None,
+                "fatal_error_line": None,
+                "transient_network_error": False,
+                "feedback_prompt": False,
+                "tail_summary": "",
+                "tail": "",
+                "failed_step": res.get("failed_step"),
+                "reason": res.get("reason"),
+                "action_hint": "验屏控制命令未返回回执，检查目标是否仍在冷启动或目标桥状态",
+                "wait_sec": wait_total,
+                "attempts": attempts,
+                "elapsed_sec": round(time.time() - started, 2),
+                "steps": all_steps,
+            }
+        if include_account and attempt == 1:
+            acc = parse_account_reply(res["steps"][0]["reply"])
+            scr = parse_screen_reply(res["steps"][1]["reply"])
+        else:
+            scr = parse_screen_reply(res["steps"][-1]["reply"])
+        if scr["session_state"] == "cold" and not scr.get("fatal_error") and attempt < max_attempts:
+            if retry_interval_sec > 0:
+                sleep_fn(float(retry_interval_sec))
+            continue
+        break
+
+    verdict_info = classify_startup_screen(scr)
+    out = {
+        "ok": verdict_info["ok"],
+        "running": verdict_info["running"],
+        "verdict": verdict_info["verdict"],
+        "target": target,
+        "resolved_target": meta["canonical"],
+        "action_hint": verdict_info["action_hint"],
+        "wait_sec": wait_total,
+        "attempts": attempts,
+        "elapsed_sec": round(time.time() - started, 2),
+        "steps": all_steps,
+    }
+    if acc:
+        out.update(acc)
+    out.update(scr)
+    return out
+
+
 def switch_target(sender: str, target: str, account: str, *,
                   close_first: bool = False,
                   create_new: bool = False,
                   hello: str | None = None,
                   wait_hello: bool = True,
                   if_idle: bool = False,
+                  verify_start: bool = False,
+                  verify_wait: float = DEFAULT_POST_DISPATCH_WAIT,
                   proactive: bool = False,
                   cmd_timeout: float = DEFAULT_CMD_TIMEOUT,
                   new_timeout: float = DEFAULT_NEW_TIMEOUT,
@@ -466,7 +755,7 @@ def switch_target(sender: str, target: str, account: str, *,
         commands.append("/new")
     if hello:
         commands.append(hello)
-    return run_sequence(
+    res = run_sequence(
         sender, target, commands,
         proactive=proactive,
         cmd_timeout=cmd_timeout,
@@ -474,14 +763,28 @@ def switch_target(sender: str, target: str, account: str, *,
         hello_timeout=hello_timeout,
         wait_last_non_slash=wait_hello,
     )
+    if res["ok"] and verify_start and hello and not wait_hello:
+        startup = verify_startup_target(
+            sender, target, wait_sec=verify_wait,
+            proactive=proactive, cmd_timeout=cmd_timeout,
+        )
+        res["startup_verify"] = startup
+        if not startup["ok"]:
+            res["ok"] = False
+            res["failed_step"] = "verify-start"
+            res["reason"] = startup.get("fatal_error") or startup.get("reason") or startup["action_hint"]
+    return res
 
 
 def _expand_targets(raw_targets: list[str]) -> list[str]:
     targets = []
+    seen = set()
     for item in raw_targets:
         for part in str(item or "").split(","):
             name = part.strip()
-            if name and name not in targets:
+            folded = name.casefold()
+            if name and folded not in seen:
+                seen.add(folded)
                 targets.append(name)
     if not targets:
         raise ValueError("至少需要一个 --target")
@@ -548,9 +851,23 @@ def _print_results(results: list[dict], as_json: bool) -> int:
         for r in results:
             mark = "✅" if r.get("ok") else "❌"
             extra = ""
-            if "current_account" in r:
+            if "verdict" in r:
+                extra = f" · 判定={r.get('verdict')} · 会话={r.get('session_state')}"
+                if r.get("current_account"):
+                    extra += f" · 账号={r.get('current_account')}"
+                if r.get("fatal_error"):
+                    extra += f" · 🚨首调报错={r.get('fatal_error')}"
+                elif r.get("transient_network_error"):
+                    extra += " · ⚠️瞬时网络抖动（可原位发「继续」）"
+                elif r.get("reason"):
+                    extra += f" · {r.get('reason')}"
+                elif r.get("action_hint"):
+                    extra += f" · {r.get('action_hint')}"
+            elif "current_account" in r:
                 extra = f" · 账号={r.get('current_account')} · 会话={r.get('session_state')}"
-                if r.get("transient_network_error"):
+                if r.get("fatal_error"):
+                    extra += f" · 🚨首调报错={r.get('fatal_error')}"
+                elif r.get("transient_network_error"):
                     extra += " · ⚠️瞬时网络抖动（可原位发「继续」）"
             elif not r.get("ok"):
                 extra = f" · 卡在 {r.get('failed_step')}: {r.get('reason')}"
@@ -563,7 +880,7 @@ def _print_results(results: list[dict], as_json: bool) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="0 号位高层会话控制组合 CLI（查现场 / 一键换号 / 命令链）")
+    ap = argparse.ArgumentParser(description="0 号位高层会话控制组合 CLI（查现场 / 派后验屏 / 一键换号 / 命令链）")
     ap.add_argument("--bot", default=None, help="发送方 0 号位 bot（默认读 FEISHU_BRIDGE_SESSION）")
     ap.add_argument("--proactive", action="store_true", help="强制传 --proactive 绕过同 peer 活跃回合闸")
     ap.add_argument("--json", action="store_true", help="输出结构化 JSON")
@@ -580,6 +897,17 @@ def main() -> int:
     ins.add_argument("--proactive", action="store_true")
     ins.add_argument("--json", action="store_true")
 
+    vs = sub.add_parser("verify-start", help="派单后等待冷启动并自动 /screen 验屏，确认已进入运行态且无首调致命报错")
+    vs.add_argument("--bot", default=None)
+    vs.add_argument("--target", action="append", required=True, help="目标 bot（可多次或逗号分隔）")
+    vs.add_argument("--wait", type=float, default=DEFAULT_POST_DISPATCH_WAIT, help="派后冷启动等待秒数（默认 25s）")
+    vs.add_argument("--retry-cold", type=int, default=DEFAULT_VERIFY_RETRY_COLD, help="若仍为 cold 时的额外补查次数（默认 1）")
+    vs.add_argument("--retry-wait", type=float, default=DEFAULT_VERIFY_RETRY_WAIT, help="cold 补查间隔秒数（默认 10s）")
+    vs.add_argument("--with-account", action="store_true", help="首次验屏前同时查一次 /account")
+    vs.add_argument("--timeout", type=float, default=DEFAULT_CMD_TIMEOUT)
+    vs.add_argument("--proactive", action="store_true")
+    vs.add_argument("--json", action="store_true")
+
     sw = sub.add_parser("switch", help="一键换号（可选先 /close、后 /new 与打招呼，支持多目标并发）")
     sw.add_argument("--bot", default=None)
     sw.add_argument("--target", action="append", required=True, help="目标 bot（可多次或逗号分隔）")
@@ -588,6 +916,8 @@ def main() -> int:
     sw.add_argument("--new", action="store_true", help="切号后立刻发 /new 冷启空会话（不传则懒启动）")
     sw.add_argument("--hello", default=None, help="切号/建会话后追加一条问候或首条任务文本")
     sw.add_argument("--no-wait-hello", action="store_true", help="发完 --hello 即返回，不等待对端终答")
+    sw.add_argument("--verify-start", action="store_true", help="配合 --hello --no-wait-hello，等待冷启动后自动 /screen 验屏")
+    sw.add_argument("--verify-wait", type=float, default=DEFAULT_POST_DISPATCH_WAIT, help="派后冷启动等待秒数（默认 25s）")
     sw.add_argument("--if-idle", action="store_true", help="先 /screen 确认空闲才切，正在跑任务则中止")
     sw.add_argument("--timeout", type=float, default=DEFAULT_CMD_TIMEOUT)
     sw.add_argument("--new-timeout", type=float, default=DEFAULT_NEW_TIMEOUT)
@@ -603,6 +933,8 @@ def main() -> int:
     rn.add_argument("--new-timeout", type=float, default=DEFAULT_NEW_TIMEOUT)
     rn.add_argument("--hello-timeout", type=float, default=DEFAULT_HELLO_TIMEOUT)
     rn.add_argument("--no-wait-last", action="store_true", help="最后一条非斜杠消息发出后不等待回执")
+    rn.add_argument("--verify-start", action="store_true", help="配合 --no-wait-last，等待冷启动后自动 /screen 验屏")
+    rn.add_argument("--verify-wait", type=float, default=DEFAULT_POST_DISPATCH_WAIT, help="派后冷启动等待秒数（默认 25s）")
     rn.add_argument("--proactive", action="store_true")
     rn.add_argument("--json", action="store_true")
 
@@ -615,12 +947,24 @@ def main() -> int:
         results = _run_many(targets, lambda t: inspect_target(
             sender, t, proactive=args.proactive, cmd_timeout=args.timeout))
         return _print_results(results, args.json)
+    if args.action == "verify-start":
+        results = _run_many(targets, lambda t: verify_startup_target(
+            sender, t,
+            wait_sec=args.wait,
+            retry_if_cold=args.retry_cold,
+            retry_interval_sec=args.retry_wait,
+            include_account=args.with_account,
+            proactive=args.proactive,
+            cmd_timeout=args.timeout))
+        return _print_results(results, args.json)
     if args.action == "switch":
         results = _run_many(targets, lambda t: switch_target(
             sender, t, args.account,
             close_first=args.close, create_new=args.new,
             hello=args.hello, wait_hello=not args.no_wait_hello,
-            if_idle=args.if_idle, proactive=args.proactive,
+            if_idle=args.if_idle,
+            verify_start=args.verify_start, verify_wait=args.verify_wait,
+            proactive=args.proactive,
             cmd_timeout=args.timeout, new_timeout=args.new_timeout,
             hello_timeout=args.hello_timeout))
         return _print_results(results, args.json)
@@ -629,7 +973,8 @@ def main() -> int:
             sender, t, args.cmd, proactive=args.proactive,
             cmd_timeout=args.timeout, new_timeout=args.new_timeout,
             hello_timeout=args.hello_timeout,
-            wait_last_non_slash=not args.no_wait_last))
+            wait_last_non_slash=not args.no_wait_last,
+            verify_start=args.verify_start, verify_wait=args.verify_wait))
         return _print_results(results, args.json)
     return 2
 

@@ -44,6 +44,8 @@ MAX_PENDING_RECORDS = 64
 # Fatal startup / first-step error banners observed across Claude, Codex, Kimi,
 # and Antigravity CLI when a turn aborts back to an empty prompt without Stop.
 FATAL_SCREEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("region_or_precondition", re.compile(r"(?:FAILED_PRECONDITION|User location is not supported|location is not supported)[^\r\n]*", re.IGNORECASE)),
+    ("not_found_error", re.compile(r"(?:NOT_FOUND|Requested entity was not found|model not found|\b404\s+NOT_FOUND\b)[^\r\n]*", re.IGNORECASE)),
     ("oauth_or_eligibility_eof", re.compile(r"Eligibility check failed[^\r\n]*", re.IGNORECASE)),
     ("auth_error", re.compile(r"(?:authentication_error|invalid_grant|Sign in with Google|OAuth token expired|401 Unauthorized)[^\r\n]*", re.IGNORECASE)),
     ("api_or_stream_error", re.compile(r"(?:API Error|stream disconnected|unexpected EOF|ECONNREFUSED|connection refused|rate_limit_error|Quota exceeded)[^\r\n]*", re.IGNORECASE)),

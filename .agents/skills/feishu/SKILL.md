@@ -69,8 +69,8 @@ description: Link16 飞书/Lark 统一入口。覆盖全套能力：① 读取�
 |---|---|
 | 给飞书在线链接反查本地 HTML | `python feishu/online_local_html.py "<URL>"`：只读匹配项目 `meta.json` / `*.meta.json` 中的精确在线 URL，区分交互评审页与在线文档正文快照，回读存在的 HTML 与映射来源；无显式映射时如实报告，不按文件名猜 |
 | 查看/切换本机全局在线产物开关 | `python feishu/artifact_delivery.py status`；`set-online on|off` |
-| 给另一只 bot 派活或发具体新问题 | `python feishu/send_feishu_msg.py --bot <我> --to-agent <对方> --text "…"`；peer 请求的正常最终结果由桥自动回，不另调工具补投 |
-| 0 号位远程查态、换号或开关其他 bot 会话（一键组合·支持多目标并发） | `python feishu/bot_control.py status`（查权限与可控名单）；`inspect --target <bot>`（一次查 `/account` + `/screen`）；`switch --target <bot> --account agy --close [--new] [--hello "…"]`（批量换号并自动等回执）；`run --target <bot> --cmd "/close" --cmd "/account agy"`（任意命令链，失败即停）。详见下方「0 号位远程会话控制」 |
+| 给另一只 bot 派活或发具体新问题 | `python feishu/send_feishu_msg.py --bot <我> --to-agent <对方> --text "…" [--verify-start]`；peer 请求的正常最终结果由桥自动回，不另调工具补投；加 `--verify-start` 在冷启动等待后自动验屏 |
+| 0 号位远程查态、派后验屏、换号或开关其他 bot 会话（一键组合·支持多目标并发） | `python feishu/bot_control.py status`（查权限与可控名单）；`inspect --target <bot>`（一次查 `/account` + `/screen` 与首调报错）；`verify-start --target <bot> --wait 25 --json`（派后等待冷启动自动验屏）；`switch --target <bot> --account agy --close [--new] [--hello "…" --no-wait-hello --verify-start]`（批量换号并自动等回执）；`run --target <bot> --cmd "/close" --cmd "/account agy"`（任意命令链，失败即停）。操作细则见下方「0 号位远程会话控制」 |
 | 已获授权、且本轮没有自动回址的额外主人通知 | `python feishu/feishu_bridge.py send --bot <我> --to <已核主人DM> --text "…"`，复用互动卡片发送与回执；不使用面向A2A的纯文字 `send_feishu_msg.py` |
 | 查看可发送的 agent | `python feishu/send_feishu_msg.py --list-agents` |
 | 发图片、视频、音频、PDF 等媒体（默认唯一入口：在线文档） | `python feishu/send_feishu_media.py --bot <我> --media <路径> --title "…"` |
@@ -112,9 +112,10 @@ description: Link16 飞书/Lark 统一入口。覆盖全套能力：① 读取�
 
 - **资格与范围真源**：跨机同步名册 `~/.claude-personal/link16/agent-registry.json` 的 `session_controls`（按 `bot`、`app_id`、`chat_id`、`machines` 长期绑定，不写 Windows 注册表）。新会话先跑 `python feishu/bot_control.py status` 即可确认自己是否是 0 号位及可控哪些机器上的执行者；接收桥逐条向飞书 API 回查发件 `app_id` 与协作群，放行 `/account`（查当前与切号 `/account <已登记账号>`）、`/screen`、`/close`、`/new`、`/stop`、`/clear`、`/handoff [profile]`。
 - **优先走高层组合 CLI，不手工发一条等一条**：
-  1. **一键查现场**：`python feishu/bot_control.py inspect --target <bot1> --target <bot2>`——自动串行 `/account` 与 `/screen`，一次返回当前账号、名册默认、会话冷启/空闲/忙碌状态与屏尾（切号前不确定对方是否在跑任务时可加 `--if-idle` 防误杀）。
-  2. **一键换号（支持多目标并发）**：`python feishu/bot_control.py switch --target <bot1,bot2> --account agy --close`——脚本内部并发覆盖多目标、单目标内串行发令并监听本地入站回执，遇拒收或报错立刻停止。后续若紧跟正常派单，无需加 `--new`（直接发任务消息即可按新账号冷启）；需要立刻起空会话才加 `--new`，需要顺便打招呼加 `--hello "…"`。
-  3. **任意命令链**：`python feishu/bot_control.py run --target <bot> --cmd "/close" --cmd "/account agy" --cmd "/new"`。
+  1. **一键查现场**：`python feishu/bot_control.py inspect --target <bot1> --target <bot2> --json`——自动串行 `/account` 与 `/screen`，一次返回当前账号、名册默认、会话冷启/空闲/忙碌状态、首调致命报错（`fatal_error` / `fatal_error_code`）与屏尾摘要（`tail_summary`）；目标名大小写不敏感，单条控制命令默认超时 60 秒，切号前不确定对方是否在跑任务时可加 `--if-idle` 防误杀。
+  2. **派后冷启动验屏**：`python feishu/bot_control.py verify-start --target <bot> --wait 25 --json`（或本机/跨机通用的 `python feishu/proactive_dispatch.py verify-start --bot <主号> --peer <bot> --wait 25`）——派单后（尤其跨机或刚 `/close`、`/account` 冷启动目标）等待约 20–30 秒自动查 `/screen`（冷态自动补查一次），结构化返回 `verdict`（`running` / `fatal_error` / `transient_network_error` / `cold` / `idle` / `probe_failed`）、`session_state`、`is_busy`、首调致命报错（如 `400 FAILED_PRECONDITION` 地域拦截、`404 NOT_FOUND`、`Eligibility check failed`、认证或额度错误）与 `tail_summary`，杜绝把消息送达误当任务已开跑。
+  3. **一键换号（支持多目标并发）**：`python feishu/bot_control.py switch --target <bot1,bot2> --account agy --close`——脚本内部并发覆盖多目标、单目标内串行发令并监听本地入站回执，遇拒收或报错立刻停止。后续若紧跟正常派单，无需加 `--new`（直接发任务消息即可按新账号冷启）；需要立刻起空会话才加 `--new`，顺便发首条任务并自动验屏可加 `--hello "…" --no-wait-hello --verify-start`。
+  4. **任意命令链**：`python feishu/bot_control.py run --target <bot> --cmd "/close" --cmd "/account agy" --cmd "/new"`（最后一条为非斜杠任务时支持 `--no-wait-last --verify-start`）。
 
 ### 网页转发原卡
 

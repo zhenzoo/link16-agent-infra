@@ -170,6 +170,8 @@ def _peer_key(route: dict | None) -> tuple[str, str] | None:
     peer_id = str(route.get("peer") or route.get("at") or "").strip()
     if not chat_id or not peer_id:
         return None
+    if peer_id.isascii() and not peer_id.lower().startswith("ou_"):
+        peer_id = peer_id.casefold()
     return chat_id, peer_id
 
 
@@ -287,6 +289,8 @@ def check_outbound_bot_reply(
     now: float | None = None,
     record_if_allowed: bool = True,
 ) -> dict:
+    if isinstance(route, dict) and route.get("control_reply"):
+        return {"allow": True, "reason": "control_reply_exempt"}
     ts = float(time.time() if now is None else now)
     if should_suppress_no_reply(text, route):
         record_audit(
@@ -391,7 +395,7 @@ def record_outbound_bot_reply(
     *,
     now: float | None = None,
 ) -> None:
-    if not isinstance(route, dict) or route.get("kind") not in GROUP_ROUTE_KINDS:
+    if not isinstance(route, dict) or route.get("control_reply") or route.get("kind") not in GROUP_ROUTE_KINDS:
         return
     peer_tuple = _peer_key(route)
     if not peer_tuple:

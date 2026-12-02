@@ -1,7 +1,8 @@
 """Check a business worker before assigning work, and trace that exact A2A request.
 
 check --peer BOT --size long|short [--sender SENDER]
-send --bot SENDER --peer BOT --item PRODUCT --task-id KEY --size long --prompt-file FILE --artifact docs/report.html
+send --bot SENDER --peer BOT --item PRODUCT --task-id KEY --size long --prompt-file FILE --artifact docs/report.html [--verify-start]
+verify-start --bot SENDER --peer BOT [--wait 25] [--retry-cold 1] [--task-id KEY]
 status --bot SENDER --peer BOT --request-mid MID [--peer-open-id ORIGINAL_AT] [--artifact docs/report.html]
 
 The ordinary A2A CLI retains responsibility for identity, route and delivery.
@@ -578,7 +579,158 @@ def dispatch_prompt(sender, task_id, prompt, artifacts):
     return product_brief(f"[Proactive {identifier(task_id)}]\n" + prompt + "\n\n" + instruction, artifacts)
 
 
-def send(sender, peer, task_id, size, prompt_file, artifacts, prior_mid=None, *, item=None, round_json=None):
+def _read_local_screen(peer):
+    import wmux_session
+    from feishu_bridge import _startup_failure_markdown, read_screen
+    pin = read_object(STATE / f"bridge-session-{peer}.json")
+    pty = pin.get("pty")
+    if pty and wmux_session.pty_alive(pty):
+        return "```\n" + read_screen(pty, 40)[-1500:] + "\n```"
+    failed = _startup_failure_markdown(peer)
+    if failed:
+        return failed
+    return "🛌 你现在没有会话"
+
+
+def verify_startup(
+    sender,
+    peer,
+    *,
+    wait_sec=25.0,
+    retry_if_cold=1,
+    retry_interval_sec=10.0,
+    include_account=False,
+    cmd_timeout=60.0,
+    task_id=None,
+    sleep_fn=time.sleep,
+):
+    import bot_control
+    target, bot, issue = target_identity(peer)
+    started = time.time()
+    wait_total = max(0.0, float(wait_sec))
+    if issue == REMOTE_VERIFY_REASON:
+        machine = target.get("machine")
+        if not sender or not _sender_controls_machine(sender, machine):
+            return dict(
+                ready=False,
+                ok=False,
+                running=False,
+                verdict="unverified",
+                probe="remote-control",
+                target=target,
+                session_state="unknown",
+                is_busy=False,
+                fatal_error=None,
+                fatal_error_code=None,
+                fatal_error_line=None,
+                transient_network_error=False,
+                feedback_prompt=False,
+                tail_summary="",
+                reason=f"待目标机核验；发送方 {sender or '未指定'} 未在 session_controls 覆盖目标机 {machine or '未知'}",
+            )
+        remote = bot_control.verify_startup_target(
+            sender,
+            target["peer"],
+            wait_sec=wait_total,
+            retry_if_cold=retry_if_cold,
+            retry_interval_sec=retry_interval_sec,
+            include_account=include_account,
+            cmd_timeout=cmd_timeout,
+            sleep_fn=sleep_fn,
+        )
+        result = dict(
+            remote,
+            ready=bool(remote.get("running")),
+            probe="remote-control",
+            target=target,
+        )
+    elif issue:
+        return dict(
+            ready=False,
+            ok=False,
+            running=False,
+            verdict="unverified",
+            probe="local-screen",
+            target=target,
+            session_state="unknown",
+            is_busy=False,
+            fatal_error=None,
+            fatal_error_code=None,
+            fatal_error_line=None,
+            transient_network_error=False,
+            feedback_prompt=False,
+            tail_summary="",
+            reason=issue,
+        )
+    else:
+        if wait_total > 0:
+            sleep_fn(wait_total)
+        max_attempts = 1 + max(0, int(retry_if_cold))
+        attempts = 0
+        view = {}
+        scr = {}
+        for attempt in range(1, max_attempts + 1):
+            attempts = attempt
+            view = session_view(bot, target)
+            raw_screen = _read_local_screen(target["peer"])
+            scr = bot_control.parse_screen_reply(raw_screen or "")
+            if (
+                scr["session_state"] == "cold"
+                and view.get("state") != "active"
+                and not scr.get("fatal_error")
+                and attempt < max_attempts
+            ):
+                if retry_interval_sec > 0:
+                    sleep_fn(float(retry_interval_sec))
+                continue
+            break
+        verdict_info = bot_control.classify_startup_screen(scr, activity_state=view.get("state"))
+        effective_busy = bool(scr.get("is_busy") or verdict_info["running"])
+        effective_state = "busy" if effective_busy and scr.get("session_state") != "busy" else scr.get("session_state")
+        result = dict(
+            scr,
+            session_state=effective_state,
+            is_busy=effective_busy,
+            ready=bool(verdict_info["running"]),
+            ok=bool(verdict_info["ok"]),
+            running=bool(verdict_info["running"]),
+            verdict=verdict_info["verdict"],
+            action_hint=verdict_info["action_hint"],
+            probe="local-screen",
+            target=target,
+            session=view,
+            wait_sec=wait_total,
+            attempts=attempts,
+            elapsed_sec=round(time.time() - started, 2),
+        )
+
+    if task_id and sender:
+        path = task_path(sender, task_id)
+        if path.is_file():
+            saved = read_object(path)
+            if isinstance(saved, dict) and saved:
+                compact = {k: v for k, v in result.items() if k != "steps"}
+                saved["startup_verify"] = compact
+                bridge_injection.atomic_write_json(path, saved)
+    return result
+
+
+def send(
+    sender,
+    peer,
+    task_id,
+    size,
+    prompt_file,
+    artifacts,
+    prior_mid=None,
+    *,
+    item=None,
+    round_json=None,
+    verify_start=False,
+    verify_wait=25.0,
+    verify_retry_cold=1,
+    verify_timeout=60.0,
+):
     bridge_env.assert_sender_identity(sender)
     path = task_path(sender, task_id)
     if not item:
@@ -692,9 +844,27 @@ def send(sender, peer, task_id, size, prompt_file, artifacts, prior_mid=None, *,
             if code:
                 saved["attempt"]["provider_error_code"] = code.group(1)
         bridge_injection.atomic_write_json(path, saved)
-        return dict(ready=bool(mid), request_mid=mid, target=target, task_id=task_id,
-                    state="已向目标发送" if mid else "发送结果待核，已保留防重复记录",
-                    evidence=saved.get("delivery") or saved.get("attempt"))
+        result = dict(ready=bool(mid), request_mid=mid, target=target, task_id=task_id,
+                      state="已向目标发送" if mid else "发送结果待核，已保留防重复记录",
+                      evidence=saved.get("delivery") or saved.get("attempt"))
+        if mid and verify_start:
+            startup = verify_startup(
+                sender,
+                peer,
+                wait_sec=verify_wait,
+                retry_if_cold=verify_retry_cold,
+                cmd_timeout=verify_timeout,
+                task_id=task_id,
+            )
+            result["startup_verify"] = startup
+            result["startup_verified"] = bool(startup.get("running"))
+            if startup.get("running"):
+                result["state"] = "已向目标发送并验屏确认开跑"
+            else:
+                result["ready"] = False
+                result["state"] = f"已向目标发送，但冷启动验屏未确认开跑（{startup.get('verdict')}）"
+                result["reason"] = startup.get("fatal_error") or startup.get("reason") or startup.get("action_hint")
+        return result
 
 
 def active_overview(peers=None):
@@ -740,6 +910,15 @@ def main():
     preview.add_argument("--artifact", action="append", default=[])
     preview.add_argument("--peer", type=identifier)
     preview.add_argument("--round-json", type=Path)
+    verify = sub.add_parser("verify-start", help="派单后等待冷启动并验屏确认目标已进入运行态且无首调报错")
+    verify.add_argument("--bot", default=os.environ.get("FEISHU_BRIDGE_SESSION"), type=identifier)
+    verify.add_argument("--peer", required=True, type=identifier)
+    verify.add_argument("--task-id", default=None, type=identifier)
+    verify.add_argument("--wait", type=float, default=25.0, help="冷启动等待秒数（默认 25s）")
+    verify.add_argument("--retry-cold", type=int, default=1, help="仍为 cold 时补查次数（默认 1）")
+    verify.add_argument("--retry-wait", type=float, default=10.0, help="cold 补查间隔秒数（默认 10s）")
+    verify.add_argument("--with-account", action="store_true", help="远端验屏时同步查 /account")
+    verify.add_argument("--timeout", type=float, default=60.0, help="单条控制命令回执超时秒数（默认 60s）")
     for command in ("check", "status", "send"):
         cmd = sub.add_parser(command)
         cmd.add_argument("--peer", required=True, type=identifier)
@@ -757,6 +936,10 @@ def main():
             cmd.add_argument("--prompt-file")
             cmd.add_argument("--round-json", type=Path)
             cmd.add_argument("--next-check", help="首次追踪时刻，含时区；省略时短单10分钟、长单30分钟查一次")
+            cmd.add_argument("--verify-start", action="store_true", help="派单后等待冷启动并自动验屏确认目标已进入运行态")
+            cmd.add_argument("--verify-wait", type=float, default=25.0, help="派后冷启动等待秒数（默认 25s）")
+            cmd.add_argument("--verify-retry-cold", type=int, default=1, help="仍为 cold 时补查次数（默认 1）")
+            cmd.add_argument("--verify-timeout", type=float, default=60.0, help="验屏控制命令回执超时秒数（默认 60s）")
         if command != "check":
             cmd.add_argument("--request-mid")
         if command == "status":
@@ -779,13 +962,38 @@ def main():
             result = active_overview()
         elif args.command == "check":
             result = check(args.peer, args.size, sender=args.sender)
+        elif args.command == "verify-start":
+            sender = identifier(args.bot) if args.bot else None
+            result = verify_startup(
+                sender,
+                args.peer,
+                wait_sec=args.wait,
+                retry_if_cold=args.retry_cold,
+                retry_interval_sec=args.retry_wait,
+                include_account=args.with_account,
+                cmd_timeout=args.timeout,
+                task_id=args.task_id,
+            )
         elif args.command == "send":
             from proactive_followup import Followup, timestamp
             sender = identifier(args.bot)
             interval = 600 if args.size == "short" else 1800
             due = timestamp(args.next_check) if args.next_check else time.time() + interval
-            result = send(sender, args.peer, args.task_id, args.size, args.prompt_file, args.artifact,
-                          args.request_mid, item=args.item, round_json=args.round_json)
+            result = send(
+                sender,
+                args.peer,
+                args.task_id,
+                args.size,
+                args.prompt_file,
+                args.artifact,
+                args.request_mid,
+                item=args.item,
+                round_json=args.round_json,
+                verify_start=args.verify_start,
+                verify_wait=args.verify_wait,
+                verify_retry_cold=args.verify_retry_cold,
+                verify_timeout=args.verify_timeout,
+            )
             saved = read_object(task_path(sender, args.task_id))
             if saved.get("request_mid") and result.get("request_mid") == saved["request_mid"] and result.get("ready") is not False:
                 tracker = Followup(sender)

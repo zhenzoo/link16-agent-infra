@@ -58,12 +58,24 @@ class AgyErrorClassificationTests(unittest.TestCase):
             "429 Too Many Requests: RESOURCE_EXHAUSTED quota exceeded",
             "invalid_prompt: policy violation detected",
             "panic: runtime error: invalid memory address",
+            "FAILED_PRECONDITION (code 400): User location is not supported for the API use",
+            "404 NOT_FOUND: Requested entity was not found",
         ]
         for sample in samples:
             with self.subTest(sample=sample):
                 info = agy_events.classify_error(sample)
                 self.assertEqual(info["kind"], "hard_error")
                 self.assertFalse(info["recoverable"])
+
+        geo_info = agy_events.classify_error(
+            "FAILED_PRECONDITION (code 400): User location is not supported for the API use"
+        )
+        self.assertEqual(geo_info["code"], "region_or_precondition")
+        self.assertIn("400 FAILED_PRECONDITION", geo_info["summary"])
+
+        nf_info = agy_events.classify_error("404 NOT_FOUND: Requested entity was not found")
+        self.assertEqual(nf_info["code"], "model_or_endpoint_not_found")
+        self.assertIn("404 NOT_FOUND", nf_info["summary"])
 
     def test_unknown_or_empty_error_fails_closed_and_never_leaks_raw_text(self):
         self.assertFalse(agy_events.classify_error("")["recoverable"])

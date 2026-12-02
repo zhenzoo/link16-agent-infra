@@ -621,3 +621,92 @@ def test_remote_managed_target_check_via_session_controls(monkeypatch):
     assert d.check("tb25-worker", "short", sender="tb26-baseball")["ready"] is False
     assert d.check("tx26-unverified", "short", sender="tb26-baseball")["ready"] is False
     assert len(inspect_calls) == count_before
+
+
+def test_verify_startup_remote_and_local_and_send_integration(local, monkeypatch):
+    import bot_control
+    _, ledger, root = local
+    prompt = root / "prompt.txt"
+    prompt.write_text("run task", encoding="utf-8")
+
+    monkeypatch.setattr(d, "_read_local_screen", lambda _peer: "Working (12s • esc to interrupt)\n› ")
+    seen_waits = []
+    ok_local = d.verify_startup("manager", "worker", wait_sec=24.0, sleep_fn=seen_waits.append)
+    assert ok_local["ready"] is True and ok_local["running"] is True
+    assert ok_local["verdict"] == "running" and ok_local["is_busy"] is True
+    assert seen_waits == [24.0]
+
+    monkeypatch.setattr(
+        d,
+        "_read_local_screen",
+        lambda _peer: "⚠ Error: 404 NOT_FOUND: Requested entity was not found.\n> ",
+    )
+    bad_local = d.verify_startup("manager", "worker", wait_sec=0.0, sleep_fn=lambda _: None)
+    assert bad_local["ready"] is False and bad_local["running"] is False
+    assert bad_local["verdict"] == "fatal_error" and bad_local["fatal_error_code"] == "not_found"
+
+    def fake_send_cli(args, **kwargs):
+        ledger["manager"] = [dict(outgoing(), text=args[args.index("--text") + 1])]
+        return SimpleNamespace(stdout=json.dumps({"ok": True, "message_id": "om_sent_v1"}), returncode=0)
+
+    monkeypatch.setattr(d.subprocess, "run", fake_send_cli)
+    res_fail_verify = d.send(
+        "manager",
+        "worker",
+        "task-verify-fail",
+        "short",
+        prompt,
+        [],
+        item="item-v1",
+        verify_start=True,
+        verify_wait=0.0,
+    )
+    assert res_fail_verify["request_mid"] == "om_sent_v1"
+    assert res_fail_verify["ready"] is False
+    assert res_fail_verify["startup_verified"] is False
+    assert res_fail_verify["startup_verify"]["fatal_error_code"] == "not_found"
+    saved = d.read_object(d.task_path("manager", "task-verify-fail"))
+    assert saved["request_mid"] == "om_sent_v1"
+    assert saved["startup_verify"]["verdict"] == "fatal_error"
+
+    reg_data = {
+        "machines": {"tb26": {"hostname": "THIS"}, "tx26": {"hostname": "REMOTE-TX26"}},
+        "agents": [{"name": "tx26-3D-model-3", "machine": "tx26", "verified": True}],
+        "session_controls": [
+            {"bot": "tb26-baseball", "app_id": "cli_p", "chat_id": "oc_g", "machines": ["tb26", "tx26"]}
+        ],
+    }
+    monkeypatch.setattr(d.registry, "load_registry", lambda: reg_data)
+    monkeypatch.setattr(d.socket, "gethostname", lambda: "THIS")
+    monkeypatch.setattr(
+        d,
+        "target_identity",
+        lambda peer: (
+            {"peer": "tx26-3D-model-3", "machine": "tx26", "hostname": "REMOTE-TX26", "observed_on": "THIS"},
+            None,
+            d.REMOTE_VERIFY_REASON,
+        ),
+    )
+    monkeypatch.setattr(
+        bot_control,
+        "verify_startup_target",
+        lambda sender, target, **kw: {
+            "ok": True,
+            "running": True,
+            "verdict": "running",
+            "session_state": "busy",
+            "is_busy": True,
+            "fatal_error": None,
+            "fatal_error_code": None,
+            "fatal_error_line": None,
+            "transient_network_error": False,
+            "feedback_prompt": False,
+            "tail_summary": "Working (10s)",
+            "target": target,
+        },
+    )
+    remote_ok = d.verify_startup("tb26-baseball", "tx26-3d-model-3", wait_sec=0.0)
+    assert remote_ok["ready"] is True and remote_ok["running"] is True
+    assert remote_ok["probe"] == "remote-control"
+    remote_denied = d.verify_startup("tb26-link16", "tx26-3d-model-3", wait_sec=0.0)
+    assert remote_denied["ready"] is False and remote_denied["verdict"] == "unverified"

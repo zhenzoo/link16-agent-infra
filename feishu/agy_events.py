@@ -55,6 +55,24 @@ _HARD_ERROR_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "额度耗尽或限流受限",
     ),
     (
+        "region_or_precondition",
+        re.compile(
+            r"(?:failed_precondition|user\s+location\s+is\s+not\s+supported|"
+            r"location\s+is\s+not\s+supported)",
+            re.IGNORECASE,
+        ),
+        "代理地域不受支持或服务端前置条件受阻（400 FAILED_PRECONDITION）",
+    ),
+    (
+        "model_or_endpoint_not_found",
+        re.compile(
+            r"(?:requested\s+entity\s+was\s+not\s+found|model\s+not\s+found|"
+            r"\bnot_found\b|\b404\s+not\s+found\b|(?:code|status)\s*[:=]\s*404\b)",
+            re.IGNORECASE,
+        ),
+        "模型或服务端接口不存在（404 NOT_FOUND）",
+    ),
+    (
         "policy_or_budget",
         re.compile(
             r"(?:invalid_argument|invalid_prompt|policy\s+violation|safety\s+block|"

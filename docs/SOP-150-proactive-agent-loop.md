@@ -18,7 +18,7 @@ read_when:
   - 在任何电脑上为某只 Link16 智能体开启 24h Proactive 主动模式
   - 定时任务触发 Proactive 巡检与工作台刷新
   - 主人确认工作台中的表格拟填项或待发草稿，准备执行落表或以主人身份外发
-last_reviewed: 2026-12-01
+last_reviewed: 2026-12-02
 ---
 
 # SOP-150 · Link16 Proactive Agent 24h 主动闭环
@@ -58,14 +58,19 @@ last_reviewed: 2026-12-01
 
 **双机群聊 A2A 防回环与 `[NO_REPLY]` 静默结单（2026-12-01，覆盖四平台）。** 群聊收到其他 bot 发来的无 `[飞书_from_X_to_Y]` 交互卡片时，桥按飞书发件身份识别 `is_bot` 并在信封写入 `bot=1`（卡片加 `bot_card=1`），不再误标为真人 `p2a-ext`。全链路由 `feishu/a2a_anti_loop.py` 提供三层保护并落盘审计（`feishu/_state/bridge-a2a-antiloop-audit-<bot>.jsonl`）：
 - **显式静默结单**：智能体在 `a2a` / `p2a-ext` 群回合消化完回执且无需回群时，最终只输出 `[NO_REPLY]`（或 `NO_REPLY`、单行 `[NO_REPLY]（简短原因）`）。Claude Code、Codex（Stop 与 app-server）、Kimi Code、Antigravity CLI 四平台钩子/观察器与 `bridge_outbox.py` / `feishu_bridge.py` 均直接静默结单、推进游标并清空活动路由，不发群卡片也不附 `@`；主人私聊 `p2a` 绝不静默，包含正文的普通回复也不误拦。
-- **bot↔bot 互回熔断**：桥侧针对同群同一 bot 对拦截纯礼貌/停止回执短句、10 分钟内重复正文、交互卡片连续互回超 2 次及 5 分钟内非派单短突发超 4 次，同时豁免全部真人 `p2a-ext`、主人 `p2a` 与正常多步派单，群内真人发言即重置计数。
+- **bot↔bot 互回熔断**：桥侧针对同群同一 bot 对拦截纯礼貌/停止回执短句、10 分钟内重复正文、交互卡片连续互回超 2 次及 5 分钟内非派单短突发超 4 次，同时豁免 0 号位认证控制命令回执、全部真人 `p2a-ext`、主人 `p2a` 与正常多步派单，群内真人发言即重置计数。
 - **Stop 文本检查防死锁**：`feishu/agy_events.py` 与 `feishu/hooks/bridge_agy_hook.py` 只提取并检查当前回合最新一段可改写的无工具最终回复，不再拼接前序不可变历史段落导致 `PROSE.REPEAT` 死锁，并对同一回合同一错误签名的 `text-lint` 阻断设置 2 次上限。
 
 **Antigravity 瞬时网络抖动自动原位续跑与 0 号位兜底纪律（2026-12-01 主人拍板）。** Antigravity CLI（`agy`）上游偶发瞬时连接抖动（终端显示 `There was a network issue connecting to the server, please try again.`，或 transcript 末条 `ERROR_MESSAGE` 为 `streamGenerateContent` 的 `TLS handshake timeout` / `EOF` / `502`–`504`）时，会话上下文仍完整保留：
 - **底层有界自动续跑**：`feishu/agy_events.py` 先拦截不可重试的硬错误（OAuth 过期、资格校验 `Eligibility check failed`、`401`/`403`、额度耗尽/`429`、策略或上下文超限、进程崩溃），只对已识别的瞬时网络抖动放行。桥进程启用 `feishu/agy_auto_continue.py` 后，按 5 秒、15 秒退避最多自动原位注入 `继续` 2 次并保留原回传路由，写入 `feishu/_state/bridge-agy-net-retry-audit-<bot>.jsonl`；仅在 2 次续跑仍未恢复、会话不可注入或命中硬错误时，才发出 `⚠️ Antigravity 本轮执行出错（……），未完成。` 并注明是否已尝试自动续跑。人工 `/stop`、`/close`、`/new`、`/clear`、`/account` 或手动发送 `继续` 立即取消待发定时器，避免重复注入。
 - **0 号位兜底处置**：若 0 号位收到下游 `agy` 执行者回传 `⚠️ Antigravity 本轮执行出错`（例如旧桥尚未重启或 2 次自动续跑仍失败），0 号位先运行 `python feishu/bot_control.py inspect --target <执行者> --json` 核对现场。只要 `transient_network_error` 为 `true` 或尾屏为瞬时网络报错加 `[1] Good [2] Fine [3] Bad [0] Skip` 评分条，就在原会话直接发 `继续` 原位续跑，**严禁直接 `/close` 销毁未损上下文，也不得未经原位续跑就打扰主人**。仅在连续原位续跑仍失败，或现场确认为 OAuth 登录失效、额度耗尽、进程崩溃等硬错误时，才按原规则 `/close` 重开或上报主人。
 
-实际操作统一走 `$feishu` 的高层组合入口 `python feishu/bot_control.py`（`status` 查资格与可控名单、`inspect` 一键查账号与截屏、`switch --account <profile> --close [--new]` 批量换号、`run` 执行任意命令链），不再逐条手工发令等待。在目标机运行 `python feishu/agent_grant.py review --bot <主号> --target <执行者> --command "/account"` 可只读核验本机配置；未配置 `session_controls` 的旧安装仍兼容原有逐目标 `project_controls`。
+**派单后冷启动补验 `/screen` 闭环（2026-12-02 主人拍板，覆盖四平台）。** 向 Claude Code、Codex、Kimi Code 或 Antigravity CLI 执行者派单后，尤其是跨机目标或刚执行 `/close`、`/account` 的冷启动目标，不得把飞书送达回执当作任务已经开跑：
+- **冷启后自动验屏**：派单后等待 20–30 秒，运行 `python feishu/bot_control.py verify-start --target <执行者> --wait 25 --json` 或 `python feishu/proactive_dispatch.py verify-start --bot <主号> --peer <执行者> --wait 25`；也可在派单命令直接追加 `--verify-start`（`proactive_dispatch.py send`、`send_feishu_msg.py`、`bot_control.py switch --hello ... --no-wait-hello` 与 `run --no-wait-last` 均已支持）。工具等待后自动补查 `/screen` 并在冷态复查一次，结构化返回 `session_state`、`is_busy`、`fatal_error`、`fatal_error_code`、`transient_network_error`、`verdict` 与 `tail_summary`。
+- **按验屏结果分级处置**：仅在 `verdict=running` 且无首调报错时转入常规追踪。命中 `fatal_error`（如 `400 FAILED_PRECONDITION` 代理地域拦截、`404 NOT_FOUND`、`Eligibility check failed`、认证失效或额度耗尽）时立即切号、修代理或排障后重派，不得空等。命中 `transient_network_error` 时按上方规则在原会话发 `继续` 原位续跑。仍为 `cold` 或无报错 `idle` 时，核对 `tail_summary` 与原单收发记录以区分极速完工或静默丢单。
+- **控制回执豁免与超时基线**：`feishu_bridge.py` 与 `a2a_anti_loop.py` 豁免 0 号位认证控制命令回执（`control_reply` 与 `peer-command:*`），防止 10 分钟内重复 `/account` 或连续验屏被防回环熔断吞掉；`bot_control.py` 单条控制命令默认超时为 60 秒并按大小写不敏感解析目标名。
+
+实际操作统一走 `$feishu` 的高层组合入口 `python feishu/bot_control.py`（`status` 查资格与可控名单、`inspect` 一键查账号与截屏、`verify-start` 派后等待冷启验屏、`switch --account <profile> --close [--new] [--verify-start]` 批量换号、`run` 执行任意命令链），不再逐条手工发令等待。在目标机运行 `python feishu/agent_grant.py review --bot <主号> --target <执行者> --command "/account"` 可只读核验本机配置；未配置 `session_controls` 的旧安装仍兼容原有逐目标 `project_controls`。
 
 **派发多段原文。** 在本轮业务 JSON 填入本人私聊的 `source_mid` 和按原顺序排列的 `source_parts`。每段用 `text` 保留原文及换行，用 `items` 列出负责该段的业务编号，共用要求可对应多项。运行 `proactive_business_list.py arrange --round-json <本轮文件>` 后，预览和实际派单都会按事项读取登记。保留该文件至派单完成。主号将各段交给登记的作者，补写交付条件。运行 `proactive_business_list.py audit-sends --round-json <本轮文件>` 可核每项对应的正文、接收者和唯一飞书消息编号。平台接受、目标会话提交、作者交付分别沿原单追踪。附件沿原有文件交接流程另验。
 
@@ -111,7 +116,7 @@ python feishu/proactive_scanner.py --bot <bot> --preflight-only
 
 1. 主号先找到已有正文与 writer，核基线提交或将本项干净存档。派单前按物品或业务结果登记稳定 item。同件的设计、原稿、图/GIF、接回原页、验收及获准的消息由一人完成。不同物品并行；调用其他机器只借运算。产品发布者负责原样上架。转交先收旧作者的停笔、封存和未做项，解除旧安排后统一交新作者。用 registry 和本应用共享群实际成员确认目标。A2A 委派给原始出处、业务背景、已定与待定、原文件/范本、可写边界、实物验收与回执对象；保存请求 mid。接收、执行、产物到手、实际验收各有凭证。网络结果不明先核对原请求及对端记录，再决定是否补投。
 
-   本机派前运行 `python feishu/proactive_dispatch.py check --peer <worker> --size long`，核实际线程、当前模型、在途工作及服务端返回的窗口。仅已知冷启配置的注明冷启；共享账号的并发工作共用额度。通过后用 `send --bot <主号> --peer <worker> --task-id <稳定任务号> --size long --prompt-file <私有委派书> --artifact <成果相对路径>`。跟进用同一程序的 `status --bot <主号> --peer <worker> --task-id <任务号>`，历史单可直接传 `--request-mid <原请求>`。超出约定回执时间先查在途记录、错误和产物；由受权执行者保全恢复点，在允许继续时只接续未交部分。能从当前租户直达登记执行者时，由主号直接发问题并记录原请求；远端自行核实运行条件和接手状态。需要目标机控制权限（如换会话或切账号）时才找该机已认证控制端。
+   本机派前运行 `python feishu/proactive_dispatch.py check --peer <worker> --size long`，核实际线程、当前模型、在途工作及服务端返回的窗口。仅已知冷启配置的注明冷启；共享账号的并发工作共用额度。通过后用 `send --bot <主号> --peer <worker> --task-id <稳定任务号> --size long --prompt-file <私有委派书> --artifact <成果相对路径> --verify-start`，或在派单后 20–30 秒运行 `verify-start` 确认目标进入运行态且无首调报错。跟进用同一程序的 `status --bot <主号> --peer <worker> --task-id <任务号>`，历史单可直接传 `--request-mid <原请求>`。超出约定回执时间先查在途记录、错误和产物；由受权执行者保全恢复点，在允许继续时只接续未交部分。能从当前租户直达登记执行者时，由主号直接发问题并记录原请求；远端自行核实运行条件和接手状态。需要目标机控制权限（如换会话或切账号）时才找该机已认证控制端。
 2. **先呈原貌预览，绝不先擅自外发**：
    - 准备更新共享表时按实际列字母、行号、命名链接、现值和拟填值预演，放入对应业务主号的 `feishu/_state/proactive/<bot>/workbench.json`。已获授权规整原文时只更新目标格，先复读比对原值，再写后逐格确认。
    - 凡准备以主人身份发往同事/群聊的回复，写成精准飞书气泡草稿放入 `workbench.json`（含目标群、`@对象`、完整正文、一句话依据、原消息 `applink` 跳转）。
