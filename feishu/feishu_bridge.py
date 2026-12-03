@@ -72,6 +72,7 @@ CARD_SAFE_CHARS = 3000            # 答案单卡安全容量：≤ 此值 card_s
 #   普通换行原文直发；含 TAB 或超长文本才在 on_message 上游落盘转 Read，TUI 只接收单行短指令。
 SEND_MAX_CHARS = 16000   # marker 作 node 命令行参传递的天花板(~Windows CreateProcess 32767 留余量·send/paste 共用·与截断无关)
 AGY_INLINE_MAX_CHARS = 4000
+CODEX_INLINE_MAX_CHARS = 4000
 # 注入投递保证（§2.12b · 2026-07-16）：paste 后别盲等 0.3s 就 enter——settle 按字数线性伸缩 + 回车后读屏闭环校验重按。
 INJECT_SETTLE_BASE = 0.2         # settle 基线秒（短消息 1 块 ≈ 这个值·闭环兜底→可略激进）
 INJECT_SETTLE_PER_CHUNK = 0.03   # 每 100 字块 + 这么多秒（长文本 TUI 消化更久·线性给）
@@ -1088,8 +1089,8 @@ def _prepare_tui_text(bot_name, message_id, text, *, runtime_bot=None):
         reason = "超长·内联会撑爆命令行上限"
     elif (sys.platform == 'win32' and runtime_bot
           and agent_runtime.uses_app_server(runtime_bot)
-          and ('\n' in text or '\r' in text or len(text) > 512)):
-        reason = "多行或长消息按编号保存，直接提交原文引用"
+          and _cmdline_units(text) > CODEX_INLINE_MAX_CHARS):
+        reason = "超长消息按编号保存，直接提交原文引用"
     elif (sys.platform == 'win32' and runtime_bot
           and agent_runtime.runtime_name(runtime_bot) == 'agy'
           and _cmdline_units(text) > AGY_INLINE_MAX_CHARS):

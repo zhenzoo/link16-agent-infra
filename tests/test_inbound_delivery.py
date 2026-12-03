@@ -267,6 +267,23 @@ def test_multiline_handoff_preserves_blank_lines_and_requires_whole_prompt(scene
         assert fb.wmux.call_count == 1
 
 
+def test_confirm_inbound_recovers_owned_folded_paste_and_rejects_mismatch(scene):
+    hidden = '多行正文段落\n' * 180
+    marker = '首行确认\n' + hidden + '[飞书 from=host to=target via=DM route=p2a mid=om_fold]'
+    scene.inbox.receive({'message': {'message_id': 'om_fold', 'chat_id': 'chat'}})
+    scene.inbox.claim()
+    scene.inbox.boundary('om_fold', prompt=marker, session='thread', handoff=scene.binding)
+    scene.inbox.finish('om_fold')
+    fb.bridge_activity.read_activity.return_value = {'state': 'idle'}
+    folded_count = len(marker) - 1
+    fb.read_screen.return_value = f'› 首[Pasted Content {folded_count - 1} chars]\n\n  GPT-6 · project'
+    delivery.confirm_inbound(fb, scene.bot, scene.inbox.get('om_fold'))
+    fb.wmux.assert_not_called()
+    fb.read_screen.return_value = f'› 首[Pasted Content {folded_count} chars]\n\n  GPT-6 · project'
+    delivery.confirm_inbound(fb, scene.bot, scene.inbox.get('om_fold'))
+    fb.wmux.assert_called_once_with('enter', 'pty', '--allow-ws', 'ws')
+
+
 @pytest.mark.parametrize('screen', ['', 'unreadable', '› partial\n\nstatus', '› someone else\n\nstatus'])
 def test_partial_changed_and_unreadable_drafts_never_receive_enter_or_success(scene, screen):
     fb.read_screen.return_value = screen

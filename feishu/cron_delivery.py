@@ -209,8 +209,9 @@ def confirm_inbound(fb, bot, row):
             return waiting('Codex 正在压缩上下文，尚未确认接收本条消息')
         if state not in {'idle', 'active'}:
             return waiting('原生会话状态不可确认，未补交')
-        if not (draft_matches(screen, marker) or
-                quoted_draft_matches(marker, _draft(screen) or '', bot['name'], row['id'], screen=True)):
+        if not (draft_matches(screen, marker)
+                or quoted_draft_matches(marker, _draft(screen) or '', bot['name'], row['id'], screen=True)
+                or initial_paste_visible(screen, marker)):
             if last_key:
                 return False
             return waiting('无法从画面核实完整原草稿，未重贴或补按键')

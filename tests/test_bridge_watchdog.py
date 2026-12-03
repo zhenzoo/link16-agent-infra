@@ -1228,3 +1228,66 @@ def test_agy_usage_json_各分组匹配与非法输入兜底(tmp_path):
     for bad in ({}, {"status": "ERROR"}, {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": []}}}):
         parsed = q._parse_agy_usage(bad)
         assert parsed["status"] == "unknown" and q._verdict(parsed) == "问不到"
+
+
+def test_handoff有界上下文_四平台还原桥转交原文且限制在state目录内(tmp_path, monkeypatch):
+    state_dir = tmp_path / "_state"
+    state_dir.mkdir()
+    monkeypatch.setattr(w, "STATE_DIR", state_dir)
+
+    inbox_a = state_dir / "bridge-inbox-bot-aaaa1111.txt"
+    inbox_a.write_text("第一段主人真实原话\n包含多行决定", encoding="utf-8")
+    inbox_b = state_dir / "bridge-inbox-bot-bbbb2222.txt"
+    inbox_b.write_text("第二段合批原话", encoding="utf-8")
+    inbox_legacy = state_dir / "bridge-inbox-bot-legacy3333.txt"
+    inbox_legacy.write_text("旧版桥转交原话", encoding="utf-8")
+    outside_secret = tmp_path / "secret.txt"
+    outside_secret.write_text("TOP_SECRET_OUTSIDE", encoding="utf-8")
+    non_inbox_in_state = state_dir / "bridge-session-bot.json"
+    non_inbox_in_state.write_text("SESSION_SECRET", encoding="utf-8")
+
+    ptr_a = f"[桥转交] 请先读取 UTF-8 文件 {inbox_a.as_posix()} 中的完整用户原文（15 字），按原文处理本条消息。 [飞书 from=host route=p2a]"
+    ptr_batch = (
+        f"[桥转交] 请先读取 UTF-8 文件 {inbox_a.as_posix()} 中的完整用户原文（15 字），按原文处理本条消息。 [飞书 from=host mid=m1]\n"
+        f"[桥转交] 请先读取 UTF-8 文件 {inbox_b.as_posix()} 中的完整用户原文（7 字），按原文处理本条消息。 [飞书 from=host mid=m2]"
+    )
+    ptr_legacy = (
+        f"[桥转交·含制表符 TAB] 已 byte-exact 存到：{inbox_legacy.as_posix()}"
+        "——请 Read 它拿完整原文（约 7 字）。首行：旧版… [飞书 from=host route=p2a]"
+    )
+    ptr_missing = f"[桥转交] 请先读取 UTF-8 文件 {(state_dir / 'bridge-inbox-bot-missing.txt').as_posix()} 中的完整用户原文（5 字），按原文处理本条消息。"
+    ptr_outside = f"[桥转交] 请先读取 UTF-8 文件 {outside_secret.as_posix()} 中的完整用户原文（5 字），按原文处理本条消息。"
+    ptr_non_inbox = f"[桥转交] 请先读取 UTF-8 文件 {non_inbox_in_state.as_posix()} 中的完整用户原文（5 字），按原文处理本条消息。"
+
+    claude = _jsonl(tmp_path / "claude.jsonl", [
+        {"type": "user", "message": {"content": [{"type": "text", "text": ptr_legacy}]}},
+    ])
+    codex = _jsonl(tmp_path / "codex.jsonl", [
+        {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                               "content": [{"type": "input_text", "text": ptr_batch}]}},
+    ])
+    kimi = _jsonl(tmp_path / "kimi.jsonl", [
+        {"type": "turn.prompt", "agentId": "main", "input": [{"type": "text", "text": ptr_a}]},
+    ])
+    agy = _jsonl(tmp_path / "agy.jsonl", [
+        {"step_index": 0, "type": "USER_INPUT", "content": f"<USER_REQUEST>\n{ptr_a}\n</USER_REQUEST>"},
+        {"step_index": 1, "type": "USER_INPUT", "content": f"<USER_REQUEST>\n{ptr_missing}\n</USER_REQUEST>"},
+        {"step_index": 2, "type": "USER_INPUT", "content": f"<USER_REQUEST>\n{ptr_outside}\n</USER_REQUEST>"},
+        {"step_index": 3, "type": "USER_INPUT", "content": f"<USER_REQUEST>\n{ptr_non_inbox}\n</USER_REQUEST>"},
+    ])
+
+    text_1, _ = w.render_handoff_context([
+        {"transcript": str(claude), "runtime": "claude", "profile": "ccp", "session_id": "c"},
+        {"transcript": str(codex), "runtime": "codex", "profile": "cxp", "session_id": "x"},
+        {"transcript": str(kimi), "runtime": "kimi", "profile": "kp", "session_id": "k"},
+    ])
+    text_2, _ = w.render_handoff_context([
+        {"transcript": str(agy), "runtime": "agy", "profile": "agy", "session_id": "a"},
+    ])
+    assert "旧版桥转交原话" in text_1 and "[飞书 from=host route=p2a]" in text_1
+    assert "第一段主人真实原话\n包含多行决定" in text_1 and "第二段合批原话" in text_1
+    assert "[桥转交]" not in text_1
+    assert "第一段主人真实原话\n包含多行决定" in text_2
+    assert "bridge-inbox-bot-missing.txt" in text_2
+    assert "TOP_SECRET_OUTSIDE" not in text_2
+    assert "SESSION_SECRET" not in text_2

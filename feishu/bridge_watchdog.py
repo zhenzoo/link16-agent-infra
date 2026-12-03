@@ -1203,6 +1203,42 @@ _NON_CONVERSATION_USER_PREFIXES = (
     "<local-command", "<bash-",
 )
 
+_BRIDGE_INBOX_POINTER_RE = re.compile(
+    r"\[桥转交\]\s*请先读取\s*UTF-8\s*文件\s*(?P<path>[^\s]+?)\s*中的完整用户原文（\d+\s*字），按原文处理本条消息。"
+    r"|\[桥转交·[^\]\r\n]*\]\s*已\s*byte-exact\s*存到：(?P<legacy_path>[^\s—（]+)(?:[^\r\n]*?(?=\s+\[飞书\s|\r?\n|$))"
+)
+
+
+def _read_bridge_inbox_file(raw_path, state_dir=None):
+    base = Path(state_dir or STATE_DIR).resolve()
+    try:
+        candidate = Path(str(raw_path or "").strip()).resolve()
+    except OSError:
+        return None
+    if not candidate.name.startswith("bridge-inbox-") or candidate.suffix.lower() != ".txt":
+        return None
+    try:
+        candidate.relative_to(base)
+    except ValueError:
+        return None
+    try:
+        content = candidate.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return content or None
+
+
+def _expand_bridge_inbox_pointers(text, state_dir=None):
+    if not text or "[桥转交" not in text:
+        return text
+
+    def _replace(match):
+        raw_path = match.group("path") or match.group("legacy_path")
+        expanded = _read_bridge_inbox_file(raw_path, state_dir=state_dir)
+        return expanded if expanded is not None else match.group(0)
+
+    return _BRIDGE_INBOX_POINTER_RE.sub(_replace, text)
+
 
 def _text_blocks(content, kinds):
     if isinstance(content, str):
@@ -1270,14 +1306,20 @@ def _public_transcript_messages(path, runtime):
                     continue
             elif runtime == "agy":
                 import agy_events
-                return [
-                    row for row in agy_events.public_transcript_messages(path)
-                    if not (row["role"] == "user" and row["text"].lstrip().startswith(_NON_CONVERSATION_USER_PREFIXES))
-                ]
+                rows = []
+                for row in agy_events.public_transcript_messages(path):
+                    if row["role"] == "user" and row["text"].lstrip().startswith(_NON_CONVERSATION_USER_PREFIXES):
+                        continue
+                    if row["role"] == "user":
+                        row = {**row, "text": _expand_bridge_inbox_pointers(row["text"])}
+                    rows.append(row)
+                return rows
             if not text:
                 continue
             if role == "user" and text.lstrip().startswith(_NON_CONVERSATION_USER_PREFIXES):
                 continue
+            if role == "user":
+                text = _expand_bridge_inbox_pointers(text)
             messages.append({"line": line_number, "role": role, "text": text})
     return messages
 

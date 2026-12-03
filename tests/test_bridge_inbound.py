@@ -140,12 +140,18 @@ class TuiTextHandoffTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "没有截断提交"):
                 feishu_bridge._prepare_tui_text("unit", "om_full", "1. 一\t2. 二")
 
-    def test_windows_codex_queues_one_line_and_keeps_each_original_immutable(self):
+    def test_windows_codex_keeps_multiline_inline_up_to_limit_and_offloads_oversized_immutably(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(feishu_bridge, 'STATE_DIR', Path(tmp)), \
                 mock.patch.object(feishu_bridge.sys, 'platform', 'win32'), \
                 mock.patch.object(feishu_bridge.agent_runtime, 'uses_app_server', return_value=True):
-            originals = {}
             for body in ['保留原文😀' * 210, '一行\r\n' * 15, '> 引用\n\n原话\n> 第二段']:
+                self.assertEqual(
+                    feishu_bridge._prepare_tui_text('unit', 'om_inline', body, runtime_bot={'profile': 'cxp'}),
+                    (body, ''),
+                )
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            originals = {}
+            for body in ['保留原文😀' * 700, '多行长文\r\n' * 750, '> 引用\n\n' + '原话段落\n' * 900]:
                 pointer, reason = feishu_bridge._prepare_tui_text(
                     'unit', 'om_original', body, runtime_bot={'profile': 'cxp'})
                 self.assertTrue(reason)
