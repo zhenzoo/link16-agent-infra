@@ -10,7 +10,7 @@ description: Link16 表格与 PRD 评审改动标注规范（SOP-153）及轻量
 ## 1. 交付前必做四步
 
 1. **HTML 原位标注（严禁静默裸改）**：
-   - 在顶部加入 `<section id="changes-YYYYMMDD" class="review-banner">`：写明日期/依据、三色图例 `.diff-legend` 及指向正文唯一 `id` 的 `<a href="#anchor">` 变动清单。
+   - 在顶部保留**唯一** `<section id="changes-YYYYMMDD" class="review-banner">`：写明日期/依据、三色图例 `.diff-legend` 及指向正文唯一 `id` 的 `<a href="#anchor">` 变动清单（禁止残留多份旧 `.review-banner`；正文所有改动标注须被顶部索引双向覆盖，禁止嵌套 `.cell-diff`/`.diff-inline-box`）。
    - **修改格**：`td.cell-diff`（或格内局部 `.diff-inline-box`）内同时放 `.diff-old`（`<span class="diff-tag">原</span>` + 原文）与 `.diff-new`（`<span class="diff-tag">新</span>` + 新文，暖黄高亮 `background:#fff3c4` + 左侧 `#c97a00` 竖条）。
    - **新增行**：`tr.diff-row-add`（绿底 `#e6f7ec` + `.diff-badge-add`）。
    - **删减行**：`tr.diff-row-del`（红底 `#ffecec` + `.diff-badge-del` + `.diff-del-text` 删除线原文 + `.diff-del-note` 原因/去向）。
@@ -21,14 +21,17 @@ description: Link16 表格与 PRD 评审改动标注规范（SOP-153）及轻量
    - **序号逐条换行**：凡有序号或并列要点，每个序号项必须单独换行（二级列表或独立段落），禁止在同一段落或单个 bullet 内用 `①②③`、`(1)(2)`、`1) 2)`、`1. 2.` 连写堆成大段（`check.py chat` 默认联动 `LIST.INLINE` 拦截）。
 3. **运行 Formal Verification Lint（未过禁交）**：
    ```powershell
-   # 校验本地评审标注 HTML（同步执行 TABLE.CELL_ANNOTATION 单元格禁注释校验）
-   python <skill-dir>/check.py html <path/to/review.html> --require
+   # 校验本地评审标注 HTML（含唯一横幅、防嵌套、双向索引覆盖、可选 --baseline 基线静默裸改比对与禁注释）
+   python <skill-dir>/check.py html <path/to/review.html> --require [--baseline <old.html|HEAD>]
+
+   # 拍板清黄后刷线上前洁净门禁（拦截任何残留横幅、.diff-* 节点、<mark> 或暖黄高亮样式）
+   python <skill-dir>/check.py clean-check <path/to/final.html>
 
    # 单独扫描任意 HTML 或 Markdown 规格表格单元格是否混入注释/解释语
    python <skill-dir>/check.py cells <path/to/spec.html|spec.md>
 
-   # 校验对话逐条对照单（默认联动 LIST.INLINE，加 --with-text-lint 跑齐全部文字规则）
-   python <skill-dir>/check.py chat <path/to/reply_draft.md> --with-text-lint
+   # 校验对话逐条对照单（自动识别混合汇报「改动对照」分区，或传 --section <标题关键词>；加 --with-text-lint 跑齐全部文字规则）
+   python <skill-dir>/check.py chat <path/to/reply_draft.md> [--section 改动对照] --with-text-lint
    ```
    （在 Link16 仓库内也可直接运行 `python feishu/table_review_lint.py ...`；退出码 `0` 才可交付。）
-4. **拍板后闭环清理**：主人确认并同步线上后，按 `SOP-153 §4` 清理本轮黄/绿/红标注与 `.review-banner` 恢复干净定稿，将历史摘要沉入 `<section id="changes-YYYYMMDD">变更记录</section>`。
+4. **拍板后闭环清理**：主人确认后按 `SOP-153 §4` 清理本轮黄/绿/红标注与 `.review-banner` 恢复干净定稿，将历史摘要沉入 `<section id="changes-YYYYMMDD">变更记录</section>`，**同步线上前必跑 `check.py clean-check` 通过（退出码 `0`）**。

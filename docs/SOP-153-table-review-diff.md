@@ -17,7 +17,7 @@ read_when:
   - 修改 PRD、硬件规格书、设备状态总表、Roadmap、验收表等慎重表格文档并提交评审
   - 主人明确要求任意文档「用这种样式」做评审改动标注与逐条对照
   - 需要把已拍板的一轮评审标注清理回干净定稿
-last_reviewed: 2026-12-01
+last_reviewed: 2026-12-03
 related:
   - SOP-150
   - SPEC-010
@@ -106,27 +106,31 @@ tr.diff-row-del>td:first-child{box-shadow:inset 3px 0 #d93025}
    - 新增行（`tr.diff-row-add`）去掉绿底类与 `.diff-badge-add`，转为普通正文行；
    - 删减行（`tr.diff-row-del`）从正文表移除；
    - 将本轮已确认改动摘要记入 `<section id="changes-YYYYMMDD">变更记录</section>`。
-3. **下一轮会议重新起标**：新一轮评审只标新一轮改动，绝不把多轮黄绿红叠加在同一单元格里。
+   - 清理完毕、同步线上前必须运行 `python feishu/table_review_lint.py clean-check <path/to/final.html>`（退出码 `0`）确认零残留横幅、`.diff-*` 节点与暖黄高亮样式。
+3. **下一轮会议重新起标**：新一轮评审只标新一轮改动，严禁保留多份旧 `.review-banner` 或把多轮 `.cell-diff`/`.diff-inline-box` 嵌套叠加在同一单元格里。
 
 ## 5. Formal Verification / Lint 必跑关口
 
 修改完评审标注 HTML 与对话对照草稿后、发给主人前，必须依次运行轻量级形式化检查（由 `feishu/table_review_lint.py` 提供，全四平台经共享技能 `link16-table-review` 调用）：
 
 ```powershell
-# 1. 校验 HTML 评审标注样式与全文件禁注释（TABLE.CELL_ANNOTATION / FILE.ANNOTATION / FILE.HTML_COMMENT）
-python feishu/table_review_lint.py html <path/to/review.html> --require
+# 1. 校验 HTML 评审标注样式（含唯一横幅、防嵌套、双向索引覆盖、--baseline 静默裸改比对与禁注释）
+python feishu/table_review_lint.py html <path/to/review.html> --require [--baseline <old.html|HEAD>]
 
-# 2. 统一扫描任意交付文件（代码 / HTML / Mockup / PRD / Markdown）禁注释与解释语
+# 2. 拍板清黄后刷线上前洁净门禁（拦截任何残留横幅、.diff-* 节点、<mark> 或暖黄高亮样式）
+python feishu/table_review_lint.py clean-check <path/to/final.html>
+
+# 3. 统一扫描任意交付文件（代码 / HTML / Mockup / PRD / Markdown）禁注释与解释语
 python feishu/file_annotation_lint.py <path/to/file>
 
-# 3. 单独扫描 HTML 或 Markdown 规格表格单元格（TABLE.CELL_ANNOTATION）
+# 4. 单独扫描 HTML 或 Markdown 规格表格单元格（TABLE.CELL_ANNOTATION）
 python feishu/table_review_lint.py cells <path/to/spec.html|spec.md>
 
-# 4. 校验对话逐条对照单（仅查对照结构与 LIST.INLINE，绝不误拦对话里的正常解释）
-python feishu/table_review_lint.py chat <path/to/reply_draft.md> --with-text-lint
+# 5. 校验对话逐条对照单（自动识别混合汇报「改动对照」分区，或传 --section <标题关键词>；绝不误拦对话正常解释）
+python feishu/table_review_lint.py chat <path/to/reply_draft.md> [--section 改动对照] --with-text-lint
 
-# 5. 常规文件验收（自动联动全文件禁注释：代码/HTML/Markdown/Mockup/PRD；含评审标注时同步联动 SOP-153）
-python .agents/skills/link16-file-check/check.py <path/to/file>
+# 6. 常规文件验收（自动联动全文件禁注释：代码/HTML/Markdown/Mockup/PRD；含评审标注时同步联动 SOP-153）
+python .agents/skills/link16-file-check/check.py <path/to/file> [--local-only]
 ```
 
 - 退出码 `0` 表示机械样式检查通过；退出码 `1` 表示存在硬违规（`issues` 逐条列出位置与原因），必须修完重验再交付。

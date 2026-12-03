@@ -1,29 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Lightweight formal verification lint for Link16 table/PRD review-diff style (SOP-153).
-
-Validates two companion artifacts designed for side-by-side owner review:
-  1. ``html`` — Local HTML review-diff draft (top ``.review-banner`` index with
-     valid anchors + legend, same-cell old-above-new yellow highlight ``.cell-diff``
-     / ``.diff-inline-box``, green added rows ``.diff-row-add``, red strikethrough
-     deleted rows ``.diff-row-del`` with reason).
-  2. ``chat`` — Point-by-point chat comparison receipt (numbered items with clear
-     target/change type, explicit old->new or add/del content, and traceable basis,
-     optionally chained with ``text_lint.py``).
-
-Intentionally lightweight and low-false-positive: guarantees the review-diff style
-contract without over-constraining prose wording or custom page chrome.
-"""
+"""Lightweight formal verification lint for Link16 table/PRD review-diff style (SOP-153)."""
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 FEISHU_DIR = Path(__file__).resolve().parent
 if str(FEISHU_DIR) not in sys.path:
@@ -37,47 +26,8 @@ _HEX6_RE = re.compile(r"#([0-9a-f]{6})\b", re.I)
 _HEX3_RE = re.compile(r"#([0-9a-f]{3})\b", re.I)
 _RGB_RE = re.compile(r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})", re.I)
 _STRIKE_RE = re.compile(r"text-decoration(?:-line)?\s*:\s*[^;]*line-through", re.I)
+_WARM_AMBER_ACCENT_RE = re.compile(r"#(?:c97a00|d6a43a|ecd48a|e2c97e|f3c64f)\b", re.I)
 
-
-def _extract_rgb_candidates(css_body: str) -> list[tuple[int, int, int]]:
-    out: list[tuple[int, int, int]] = []
-    for m in _BG_DECL_RE.finditer(css_body):
-        val = m.group(1)
-        for hm in _HEX6_RE.finditer(val):
-            h = hm.group(1)
-            out.append((int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)))
-        for hm in _HEX3_RE.finditer(val):
-            h = hm.group(1)
-            out.append((int(h[0] * 2, 16), int(h[1] * 2, 16), int(h[2] * 2, 16)))
-        for rm in _RGB_RE.finditer(val):
-            out.append((int(rm.group(1)), int(rm.group(2)), int(rm.group(3))))
-    return out
-
-
-def _has_bg_hue(css_body: str, hue: str) -> bool:
-    """Verify CSS declares a genuine yellow/green/red highlight background (rejects white/gray)."""
-    var_tokens = {
-        "yellow": ("yellow", "amber", "warn", "mod", "diff"),
-        "green": ("green", "add", "ok"),
-        "red": ("red", "del", "danger", "err"),
-    }[hue]
-    for m in _BG_DECL_RE.finditer(css_body):
-        low = m.group(1).lower()
-        if "var(" in low and any(tok in low for tok in var_tokens):
-            return True
-    for r, g, b in _extract_rgb_candidates(css_body):
-        if hue == "yellow":
-            if r >= 220 and g >= 180 and b <= 235 and (r - b) >= 20 and (g - b) >= 15:
-                return True
-        elif hue == "green":
-            if g >= 170 and g > r and g > b and (g - r) >= 8:
-                return True
-        elif hue == "red":
-            if r >= 200 and r > g and r > b and (r - g) >= 12 and abs(g - b) <= 30:
-                return True
-    return False
-
-# Chat comparison regexes (intentionally tolerant of real multi-column notations like D旧/D新/E新).
 _NUMBERED_ITEM_RE = re.compile(r"^\s*(\d+)[.、]\s+(.+?)\s*$")
 _DELETE_KIND_RE = re.compile(r"(?:【|\*\*|\[)?(?:删减|删除|延后|移除|剔除|作废|合并/删减|删减/延后|删减/合并)")
 _ADD_KIND_RE = re.compile(r"(?:【|\*\*|\[)?(?:新增|补齐|补增|补充行)")
@@ -90,8 +40,12 @@ _BASIS_RE = re.compile(
 )
 _BLANK_BEFORE_RE = re.compile(r"(?:原为空|原空白|原未写|首次补写|新补|新增验收|【主人验收】)")
 
-# TABLE.CELL_ANNOTATION rules: ban commentary, background explanations, and provenance asides
-# inside PRD/specification table cells (while exempting explicit notes/basis/changelog columns).
+_ATX_HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*#*\s*$")
+_BOLD_HEADING_RE = re.compile(r"^\s*\*\*([^*\n]{2,80})\*\*\s*$")
+_AUTO_DIFF_SECTION_RE = re.compile(
+    r"(?:改动对照|修改对照|逐条对照|逐条改动|改动清单|变动对照|评审对照|差异对照|变更对照)"
+)
+
 _EXEMPT_ANNOTATION_COL_RE = re.compile(
     r"^(?:备注|说明|附注|注释|依据|改动依据|来源|参考来源|原因|删减原因|"
     r"变更摘要|变更说明|改动说明|场景说明|背景说明|评审结论|待办|待确认|"
@@ -122,6 +76,80 @@ _CELL_PAREN_ANNOTATION_RE = re.compile(
     r"(?:具体|细节|口径|分工).{0,6}(?:待确认|待核实|待进一步确认|另议)|"
     r"(?:暂按|先按|原为|旧版为|此前为).{1,16}(?:口径|版本|方案|数值)))"
 )
+
+_CLEAN_DIFF_NODE_CLASSES = (
+    "cell-diff",
+    "diff-inline-box",
+    "diff-old",
+    "diff-new",
+    "diff-tag",
+    "diff-legend",
+    "diff-chip",
+    "diff-swatch",
+)
+_CLEAN_DIFF_ROW_CLASSES = (
+    "diff-row-add",
+    "diff-row-del",
+    "diff-badge-add",
+    "diff-badge-del",
+    "diff-del-text",
+    "diff-del-note",
+)
+_CLEAN_DIFF_CSS_TOKENS = (
+    ".review-banner",
+    ".cell-diff",
+    ".diff-inline-box",
+    ".diff-old",
+    ".diff-new",
+    ".diff-tag",
+    ".diff-legend",
+    ".diff-swatch",
+    ".diff-row-add",
+    ".diff-row-del",
+    ".diff-badge-add",
+    ".diff-badge-del",
+    ".diff-del-text",
+    ".diff-del-note",
+)
+
+
+def _extract_rgb_candidates(css_body: str) -> list[tuple[int, int, int]]:
+    out: list[tuple[int, int, int]] = []
+    for m in _BG_DECL_RE.finditer(css_body):
+        val = m.group(1)
+        for hm in _HEX6_RE.finditer(val):
+            h = hm.group(1)
+            out.append((int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)))
+        for hm in _HEX3_RE.finditer(val):
+            h = hm.group(1)
+            out.append((int(h[0] * 2, 16), int(h[1] * 2, 16), int(h[2] * 2, 16)))
+        for rm in _RGB_RE.finditer(val):
+            out.append((int(rm.group(1)), int(rm.group(2)), int(rm.group(3))))
+    return out
+
+
+def _has_bg_hue(css_body: str, hue: str) -> bool:
+    """Verify CSS declares a genuine yellow/green/red highlight background."""
+    var_tokens = {
+        "yellow": ("yellow", "amber", "warn", "mod", "diff"),
+        "green": ("green", "add", "ok"),
+        "red": ("red", "del", "danger", "err"),
+    }[hue]
+    for m in _BG_DECL_RE.finditer(css_body):
+        low = m.group(1).lower()
+        if "var(" in low and any(tok in low for tok in var_tokens):
+            return True
+    for r, g, b in _extract_rgb_candidates(css_body):
+        if hue == "yellow":
+            if r >= 220 and g >= 180 and b <= 235 and (r - b) >= 20 and (g - b) >= 15:
+                return True
+        elif hue == "green":
+            if g >= 170 and g > r and g > b and (g - r) >= 8:
+                return True
+        elif hue == "red":
+            if r >= 200 and r > g and r > b and (r - g) >= 12 and abs(g - b) <= 30:
+                return True
+    return False
 
 
 def _expand_header_cells(row) -> list[str]:
@@ -154,13 +182,7 @@ def check_table_cell_annotations(
     fmt: str = "html",
     source_label: str = "<table-input>",
 ) -> dict[str, Any]:
-    """Detect banned commentary,科普/定义解释, and source/meta asides in spec table cells.
-
-    Applies to both HTML (``<td>``) and Markdown tables. In SOP-153 review-diff cells,
-    deleted/old text (``.diff-old``, ``<del>``, ``tr.diff-row-del``) is excluded so
-    cleaning up legacy annotations never blocks; new/active text (``.diff-new``, ``<mark>``,
-    added rows, and normal spec cells) is strictly enforced.
-    """
+    """Detect banned commentary, definitions, and source asides in spec table cells."""
     rendered = source
     if fmt != "html":
         from markdown_it import MarkdownIt
@@ -325,16 +347,87 @@ def _css_rules_for(css: str, selector_token: str) -> str:
     return "\n".join(blocks)
 
 
+def _node_classes(node: Any) -> set[str]:
+    if not isinstance(node, Tag):
+        return set()
+    raw = node.get("class")
+    if isinstance(raw, list):
+        return set(raw)
+    if isinstance(raw, str):
+        return set(raw.split())
+    return set()
+
+
+def _in_review_banner(node: Any) -> bool:
+    for parent in node.parents:
+        if "review-banner" in _node_classes(parent):
+            return True
+    return False
+
+
+def _has_diff_container_ancestor(node: Any) -> bool:
+    for parent in node.parents:
+        if _node_classes(parent) & {"cell-diff", "diff-inline-box"}:
+            return True
+    return False
+
+
+def _describe_diff_node(node: Tag) -> str:
+    tr = node if node.name == "tr" else node.find_parent("tr")
+    td = node if node.name in ("td", "th") else node.find_parent(["td", "th"])
+    anchor_id = node.get("id") or (td.get("id") if td else None) or (tr.get("id") if tr else None)
+    if not anchor_id and tr is not None:
+        first_cell = tr.find(["td", "th"], recursive=False)
+        if first_cell is not None:
+            anchor_id = first_cell.get("id")
+    preview = re.sub(r"\s+", " ", node.get_text(" ", strip=True))[:40]
+    cls = ".".join(sorted(_node_classes(node) & {"cell-diff", "diff-inline-box", "diff-new", "diff-row-add", "diff-row-del"}))
+    parts = [p for p in (f"#{anchor_id}" if anchor_id else "", f".{cls}" if cls else "", f"「{preview}」" if preview else "") if p]
+    return " ".join(parts) or node.name
+
+
 def has_review_diff_markers(html_text: str) -> bool:
     """Return True if an HTML document declares or uses SOP-153 review-diff markup."""
     if STYLE_MARKER_NAME in html_text or "data-review-style" in html_text:
         return True
     soup = BeautifulSoup(html_text, "html.parser")
     if soup.select_one(
-        ".review-banner, td.cell-diff, .diff-inline-box, tr.diff-row-add, tr.diff-row-del"
+        ".review-banner, td.cell-diff, .diff-inline-box, .diff-new, tr.diff-row-add, tr.diff-row-del"
     ):
         return True
     return False
+
+
+def _collect_anchor_coverage(target: Tag) -> set[int]:
+    """Return node ids covered by an indexed banner anchor element."""
+    covered: set[int] = set()
+
+    def _add_subtree(root: Tag) -> None:
+        covered.add(id(root))
+        for desc in root.descendants:
+            if isinstance(desc, Tag):
+                covered.add(id(desc))
+
+    _add_subtree(target)
+    tr = target if target.name == "tr" else target.find_parent("tr")
+    if tr is not None:
+        _add_subtree(tr)
+        td = target if target.name in ("td", "th") else target.find_parent(["td", "th"])
+        span = 1
+        if td is not None and str(td.get("rowspan") or "").isdigit():
+            span = max(1, int(td["rowspan"]))
+        cur = tr
+        for _ in range(span - 1):
+            nxt = cur.find_next_sibling("tr")
+            if nxt is None:
+                break
+            _add_subtree(nxt)
+            cur = nxt
+        return covered
+    sec = target if target.name == "section" else target.find_parent("section")
+    if sec is not None and "review-banner" not in _node_classes(sec):
+        _add_subtree(sec)
+    return covered
 
 
 def _anchor_has_nearby_diff(soup: BeautifulSoup, target) -> bool:
@@ -342,48 +435,333 @@ def _anchor_has_nearby_diff(soup: BeautifulSoup, target) -> bool:
     diff_sel = ".cell-diff, .diff-inline-box, .diff-row-add, .diff-row-del, .diff-new, .diff-del-text"
     if target.select_one(diff_sel):
         return True
-    classes = set(target.get("class") or [])
-    if classes & {"cell-diff", "diff-inline-box", "diff-row-add", "diff-row-del"}:
+    classes = _node_classes(target)
+    if classes & {"cell-diff", "diff-inline-box", "diff-row-add", "diff-row-del", "diff-new"}:
         return True
     tr = target if target.name == "tr" else target.find_parent("tr")
     if tr is not None:
-        if "diff-row-add" in (tr.get("class") or []) or "diff-row-del" in (tr.get("class") or []):
+        if _node_classes(tr) & {"diff-row-add", "diff-row-del"}:
             return True
         if tr.select_one(diff_sel):
             return True
-        # Handle rowspan feature cells (e.g. <td id="feature-5-1-1" rowspan="6">).
         td = target if target.name in ("td", "th") else target.find_parent(["td", "th"])
         span = 1
         if td is not None and str(td.get("rowspan") or "").isdigit():
             span = max(1, int(td["rowspan"]))
-        # Also inspect following sibling rows inside the rowspan block.
         cur = tr
         for _ in range(span - 1):
             nxt = cur.find_next_sibling("tr")
             if nxt is None:
                 break
-            if nxt.select_one(diff_sel) or set(nxt.get("class") or []) & {"diff-row-add", "diff-row-del"}:
+            if nxt.select_one(diff_sel) or (_node_classes(nxt) & {"diff-row-add", "diff-row-del"}):
                 return True
             cur = nxt
         return False
-    # Non-table section/heading target: check owning section or next sibling table.
     sec = target if target.name == "section" else target.find_parent("section")
-    if sec is not None and sec.select_one(diff_sel):
+    if sec is not None and "review-banner" not in _node_classes(sec) and sec.select_one(diff_sel):
         return True
     return False
 
 
-def check_html(html_text: str, *, require: bool = False, source_label: str = "<html-input>") -> dict[str, Any]:
+def _comparable_tables(soup: BeautifulSoup) -> list[Tag]:
+    tables: list[Tag] = []
+    for table in soup.find_all("table"):
+        if table.find_parent("table") is not None:
+            continue
+        if _in_review_banner(table):
+            continue
+        sec = table.find_parent("section")
+        if sec and str(sec.get("id") or "").startswith("changes-"):
+            continue
+        rows = [tr for tr in table.find_all("tr") if tr.find_parent("table") is table]
+        if rows:
+            headers = _expand_header_cells(rows[0])
+            if any(_CHANGELOG_TABLE_HDR_RE.search(h) for h in headers):
+                continue
+        tables.append(table)
+    return tables
+
+
+def _row_identity(tr: Tag) -> str:
+    rid = str(tr.get("id") or "").strip()
+    if rid:
+        return rid
+    first = tr.find(["td", "th"], recursive=False)
+    if first is not None:
+        cid = str(first.get("id") or "").strip()
+        if cid:
+            return cid
+    return ""
+
+
+def _row_signature(tr: Tag) -> str:
+    cells = tr.find_all(["td", "th"], recursive=False)
+    if not cells:
+        return ""
+    first = _norm(cells[0].get_text(" ", strip=True))
+    if first:
+        return first[:80]
+    return _norm(tr.get_text(" ", strip=True))[:80]
+
+
+def _cell_has_review_markup(cell: Tag) -> bool:
+    if _node_classes(cell) & {"cell-diff", "diff-inline-box", "diff-new", "diff-old"}:
+        return True
+    return bool(cell.select_one(".cell-diff, .diff-inline-box, .diff-new, .diff-old"))
+
+
+def _row_has_review_markup(tr: Tag) -> bool:
+    if _node_classes(tr) & {"diff-row-add", "diff-row-del"}:
+        return True
+    return bool(tr.select_one(".cell-diff, .diff-inline-box, .diff-new, .diff-old, .diff-del-text"))
+
+
+def _expand_table_grid(rows: list[Tag]) -> list[list[tuple[str, bool, str]]]:
+    grid: list[list[tuple[str, bool, str]]] = []
+    active_spans: dict[int, tuple[int, str, bool, str]] = {}
+    for tr in rows:
+        row_map: dict[int, tuple[str, bool, str]] = {}
+        next_spans: dict[int, tuple[int, str, bool, str]] = {}
+        for col, (rem, ntxt, hdiff, prev) in active_spans.items():
+            row_map[col] = (ntxt, hdiff, prev)
+            if rem > 1:
+                next_spans[col] = (rem - 1, ntxt, hdiff, prev)
+        col = 0
+        for cell in tr.find_all(["td", "th"], recursive=False):
+            while col in row_map:
+                col += 1
+            try:
+                cs = max(1, int(cell.get("colspan") or 1))
+            except (TypeError, ValueError):
+                cs = 1
+            try:
+                rs = max(1, int(cell.get("rowspan") or 1))
+            except (TypeError, ValueError):
+                rs = 1
+            raw_text = cell.get_text(" ", strip=True)
+            ntxt = _norm(raw_text)
+            hdiff = _cell_has_review_markup(cell)
+            prev = re.sub(r"\s+", " ", raw_text)[:36]
+            for offset in range(cs):
+                c_idx = col + offset
+                row_map[c_idx] = (ntxt, hdiff, prev)
+                if rs > 1:
+                    next_spans[c_idx] = (rs - 1, ntxt, hdiff, prev)
+            col += cs
+        active_spans = next_spans
+        max_col = max(row_map.keys(), default=-1)
+        grid.append([row_map.get(c, ("", False, "")) for c in range(max_col + 1)])
+    return grid
+
+
+def _compare_table_pair(table_idx: int, base_table: Tag, curr_table: Tag) -> list[str]:
+    issues: list[str] = []
+    base_rows = [tr for tr in base_table.find_all("tr") if tr.find_parent("table") is base_table]
+    curr_rows_all = [tr for tr in curr_table.find_all("tr") if tr.find_parent("table") is curr_table]
+    base_grid = _expand_table_grid(base_rows)
+    curr_grid_all = _expand_table_grid(curr_rows_all)
+    deleted_texts = [
+        _norm(el.get_text(" ", strip=True))
+        for tr in curr_rows_all
+        if "diff-row-del" in _node_classes(tr)
+        for el in tr.select(".diff-del-text")
+    ]
+    curr_entries = [
+        (tr, curr_grid_all[idx])
+        for idx, tr in enumerate(curr_rows_all)
+        if not (_node_classes(tr) & {"diff-row-add", "diff-row-del"})
+    ]
+    curr_rows = [tr for tr, _ in curr_entries]
+    curr_grid = [g for _, g in curr_entries]
+
+    curr_by_id: dict[str, list[int]] = {}
+    for ci, tr in enumerate(curr_rows):
+        rid = _row_identity(tr)
+        if rid:
+            curr_by_id.setdefault(rid, []).append(ci)
+
+    matched_pairs: list[tuple[int, Tag, int, Tag]] = []
+    used_base: set[int] = set()
+    used_curr: set[int] = set()
+    for bi, btr in enumerate(base_rows):
+        rid = _row_identity(btr)
+        if rid and curr_by_id.get(rid):
+            ci = curr_by_id[rid].pop(0)
+            matched_pairs.append((bi, btr, ci, curr_rows[ci]))
+            used_base.add(bi)
+            used_curr.add(ci)
+
+    rem_base = [(bi, base_rows[bi]) for bi in range(len(base_rows)) if bi not in used_base]
+    rem_curr = [(ci, curr_rows[ci]) for ci in range(len(curr_rows)) if ci not in used_curr]
+
+    if rem_base or rem_curr:
+        base_sigs = [_row_signature(tr) for _, tr in rem_base]
+        curr_sigs = [_row_signature(tr) for _, tr in rem_curr]
+        matcher = difflib.SequenceMatcher(a=base_sigs, b=curr_sigs, autojunk=False)
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                for offset in range(i2 - i1):
+                    bi, btr = rem_base[i1 + offset]
+                    ci, ctr = rem_curr[j1 + offset]
+                    matched_pairs.append((bi, btr, ci, ctr))
+            elif tag == "replace":
+                shared = min(i2 - i1, j2 - j1)
+                for offset in range(shared):
+                    bi, btr = rem_base[i1 + offset]
+                    ci, ctr = rem_curr[j1 + offset]
+                    matched_pairs.append((bi, btr, ci, ctr))
+                for offset in range(shared, j2 - j1):
+                    ci, ctr = rem_curr[j1 + offset]
+                    if not _row_has_review_markup(ctr):
+                        snip = re.sub(r"\s+", " ", ctr.get_text(" ", strip=True))[:40]
+                        issues.append(
+                            f"HTML.SILENT_EDIT 表{table_idx} 行{ci + 1} 相比基线静默新增行但未使用 tr.diff-row-add 标注：「{snip}」。"
+                        )
+                for offset in range(shared, i2 - i1):
+                    bi, btr = rem_base[i1 + offset]
+                    btext = _norm(btr.get_text(" ", strip=True))
+                    if btext and not any(dt and dt in btext for dt in deleted_texts):
+                        snip = re.sub(r"\s+", " ", btr.get_text(" ", strip=True))[:40]
+                        issues.append(
+                            f"HTML.SILENT_EDIT 表{table_idx} 基线行{bi + 1} 被静默删除但未保留 tr.diff-row-del 标注：「{snip}」。"
+                        )
+            elif tag == "insert":
+                for offset in range(j2 - j1):
+                    ci, ctr = rem_curr[j1 + offset]
+                    if not _row_has_review_markup(ctr):
+                        snip = re.sub(r"\s+", " ", ctr.get_text(" ", strip=True))[:40]
+                        issues.append(
+                            f"HTML.SILENT_EDIT 表{table_idx} 行{ci + 1} 相比基线静默新增行但未使用 tr.diff-row-add 标注：「{snip}」。"
+                        )
+            elif tag == "delete":
+                for offset in range(i2 - i1):
+                    bi, btr = rem_base[i1 + offset]
+                    btext = _norm(btr.get_text(" ", strip=True))
+                    if btext and not any(dt and dt in btext for dt in deleted_texts):
+                        snip = re.sub(r"\s+", " ", btr.get_text(" ", strip=True))[:40]
+                        issues.append(
+                            f"HTML.SILENT_EDIT 表{table_idx} 基线行{bi + 1} 被静默删除但未保留 tr.diff-row-del 标注：「{snip}」。"
+                        )
+
+    matched_pairs.sort(key=lambda item: item[2])
+    for bi, btr, ci, ctr in matched_pairs:
+        bcells = base_grid[bi]
+        ccells = curr_grid[ci]
+        rid = _row_identity(ctr) or _row_identity(btr)
+        row_label = f"#{rid}" if rid else f"行{ci + 1}"
+        max_cols = max(len(bcells), len(ccells))
+        for col_i in range(max_cols):
+            b_norm, _, b_snip = bcells[col_i] if col_i < len(bcells) else ("", False, "")
+            c_norm, c_diff, c_snip = ccells[col_i] if col_i < len(ccells) else ("", False, "")
+            if c_diff:
+                continue
+            if b_norm != c_norm:
+                issues.append(
+                    f"HTML.SILENT_EDIT 表{table_idx} {row_label} 列{col_i + 1} 相比基线发生内容变化"
+                    f"但未使用 .cell-diff/.diff-inline-box 评审标注（静默裸改）：「{b_snip}」→「{c_snip}」。"
+                )
+    return issues
+
+
+def _check_baseline_silent_edits(curr_soup: BeautifulSoup, base_soup: BeautifulSoup) -> list[str]:
+    base_tables = _comparable_tables(base_soup)
+    curr_tables = _comparable_tables(curr_soup)
+    if not base_tables and not curr_tables:
+        return []
+    curr_by_id = {str(t.get("id")): (idx, t) for idx, t in enumerate(curr_tables) if t.get("id")}
+    pairs: list[tuple[int, Tag, Tag]] = []
+    used_base: set[int] = set()
+    used_curr: set[int] = set()
+    for bi, bt in enumerate(base_tables):
+        tid = str(bt.get("id") or "")
+        if tid and tid in curr_by_id:
+            ci, ct = curr_by_id[tid]
+            pairs.append((ci + 1, bt, ct))
+            used_base.add(bi)
+            used_curr.add(ci)
+    rem_base = [bt for bi, bt in enumerate(base_tables) if bi not in used_base]
+    rem_curr = [(ci + 1, ct) for ci, ct in enumerate(curr_tables) if ci not in used_curr]
+    for bt, (t_num, ct) in zip(rem_base, rem_curr):
+        pairs.append((t_num, bt, ct))
+    pairs.sort(key=lambda item: item[0])
+    issues: list[str] = []
+    for t_num, bt, ct in pairs:
+        issues.extend(_compare_table_pair(t_num, bt, ct))
+    return issues
+
+
+def resolve_baseline_html(baseline_spec: str, target_file: Path | None = None) -> tuple[str, str]:
+    """Load baseline HTML from a local file path or a git ref (e.g. HEAD, HEAD~1, ref:path)."""
+    candidate = Path(baseline_spec)
+    if candidate.is_file():
+        return candidate.read_text(encoding="utf-8-sig"), str(candidate)
+    is_win_abs = bool(re.match(r"^[A-Za-z]:[\\/]", baseline_spec))
+    cwd = target_file.resolve().parent if target_file is not None else Path.cwd()
+    if ":" in baseline_spec and not is_win_abs:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), "show", baseline_spec],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        if proc.returncode != 0:
+            raise ValueError(f"无法从 git 基线读取 {baseline_spec}：{(proc.stderr or proc.stdout).strip()}")
+        return proc.stdout, f"git:{baseline_spec}"
+    if target_file is None:
+        raise ValueError(f"基线文件不存在且缺少目标文件路径以解析 git 引用：{baseline_spec}")
+    root_proc = subprocess.run(
+        ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+    )
+    if root_proc.returncode != 0:
+        raise ValueError(f"基线文件不存在且当前目录不在 git 仓库中：{baseline_spec}")
+    repo_root = Path(root_proc.stdout.strip()).resolve()
+    try:
+        rel_posix = target_file.resolve().relative_to(repo_root).as_posix()
+    except ValueError as exc:
+        raise ValueError(f"目标文件不在 git 仓库根 {repo_root} 内，无法解析基线 {baseline_spec}") from exc
+    git_spec = f"{baseline_spec}:{rel_posix}"
+    show_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "show", git_spec],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    if show_proc.returncode != 0:
+        raise ValueError(f"无法从 git 读取 {git_spec}：{(show_proc.stderr or show_proc.stdout).strip()}")
+    return show_proc.stdout, f"git:{git_spec}"
+
+
+def check_html(
+    html_text: str,
+    *,
+    require: bool = False,
+    baseline_html: str | None = None,
+    source_label: str = "<html-input>",
+) -> dict[str, Any]:
     """Run lightweight SOP-153 formal verification on an HTML review-diff document."""
     soup = BeautifulSoup(html_text, "html.parser")
     banners = soup.select(".review-banner")
-    cell_diffs = soup.select("td.cell-diff, .diff-inline-box")
-    row_adds = soup.select("tr.diff-row-add")
-    row_dels = soup.select("tr.diff-row-del")
+    cell_diffs = [el for el in soup.select("td.cell-diff, .diff-inline-box") if not _in_review_banner(el)]
+    standalone_diff_news = [
+        el
+        for el in soup.select(".diff-new")
+        if not _in_review_banner(el) and not _has_diff_container_ancestor(el)
+    ]
+    row_adds = [el for el in soup.select("tr.diff-row-add") if not _in_review_banner(el)]
+    row_dels = [el for el in soup.select("tr.diff-row-del") if not _in_review_banner(el)]
     has_meta_marker = bool(
         soup.select_one(f'meta[name="{STYLE_MARKER_NAME}"], [data-review-style]')
     )
-    active = bool(banners or cell_diffs or row_adds or row_dels or has_meta_marker)
+    active = bool(banners or cell_diffs or standalone_diff_news or row_adds or row_dels or has_meta_marker)
 
     issues: list[str] = []
     warnings: list[str] = []
@@ -400,63 +778,80 @@ def check_html(html_text: str, *, require: bool = False, source_label: str = "<h
         "html_comments": doc_ann["stats"]["html_comments"],
     }
 
+    silent_edit_issues: list[str] = []
+    if baseline_html is not None:
+        base_soup = BeautifulSoup(baseline_html, "html.parser")
+        silent_edit_issues = _check_baseline_silent_edits(soup, base_soup)
+        issues.extend(silent_edit_issues)
+
     if not active:
         if require:
             issues.append(
                 "HTML.NO_REVIEW_STYLE 未检测到评审改动标注样式（缺少 .review-banner 与 .cell-diff/.diff-inline-box/.diff-row-add/.diff-row-del）；不得静默裸改只留新文。"
             )
+        stats: dict[str, Any] = {
+            "banners": 0,
+            "cell_diffs": 0,
+            "row_adds": 0,
+            "row_dels": 0,
+            "banner_anchors": 0,
+            **ann_stats,
+        }
+        if baseline_html is not None:
+            stats["silent_edits"] = len(silent_edit_issues)
         return _html_report(
             source_label=source_label,
             active=active,
             require=require,
             issues=issues,
             warnings=warnings,
-            stats={
-                "banners": 0,
-                "cell_diffs": 0,
-                "row_adds": 0,
-                "row_dels": 0,
-                "banner_anchors": 0,
-                **ann_stats,
-            },
+            stats=stats,
         )
 
-    # H1. Top review banner + legend + valid internal anchor links.
     banner_anchor_count = 0
+    covered_node_ids: set[int] = set()
     if not banners:
         issues.append("HTML.BANNER_MISSING 缺少顶部改动索引横幅（section.review-banner）。")
     else:
-        banner = banners[0]
-        if not _norm(banner.get_text(" ", strip=True)):
-            issues.append("HTML.BANNER_EMPTY 顶部 .review-banner 内容为空。")
-        if not banner.select_one(".diff-legend"):
-            warnings.append("HTML.LEGEND_MISSING 建议在 .review-banner 中保留 .diff-legend 三色图例（修改/新增/删减）。")
-        links = [a for a in banner.select("a[href^='#']") if len(a.get("href", "")) > 1]
-        banner_anchor_count = len(links)
-        if not links:
-            issues.append("HTML.BANNER_NO_ANCHOR 顶部 .review-banner 缺少指向正文变动点的 #anchor 跳转链接。")
-        for a in links:
-            frag = a["href"][1:]
-            targets = soup.find_all(id=frag)
-            if len(targets) == 0:
-                issues.append(f"HTML.ANCHOR_BROKEN 顶部变动索引链接 #{frag} 在正文中找不到对应 id。")
-            elif len(targets) > 1:
-                issues.append(f"HTML.ANCHOR_DUP 顶部变动索引目标 #{frag} 在正文中出现 {len(targets)} 次，无法唯一定位。")
-            elif not _anchor_has_nearby_diff(soup, targets[0]):
-                issues.append(
-                    f"HTML.ANCHOR_NO_DIFF 顶部索引列出了 #{frag}，但正文对应行/区块内未找到任何高亮改动标注（疑似静默裸改）。"
-                )
+        if len(banners) > 1:
+            banner_ids = "、".join(str(b.get("id") or f"第{i}份") for i, b in enumerate(banners, 1))
+            issues.append(
+                f"HTML.BANNER_DUPLICATE 检测到 {len(banners)} 份 .review-banner（{banner_ids}），疑似残留旧轮评审横幅；"
+                "每轮评审稿只能保留 1 份当前活跃顶部改动索引横幅。"
+            )
+        for b_idx, banner in enumerate(banners, 1):
+            b_prefix = "" if b_idx == 1 else f"（第 {b_idx} 份横幅）"
+            if not _norm(banner.get_text(" ", strip=True)):
+                issues.append(f"HTML.BANNER_EMPTY 顶部 .review-banner{b_prefix} 内容为空。")
+            if b_idx == 1 and not banner.select_one(".diff-legend"):
+                warnings.append("HTML.LEGEND_MISSING 建议在 .review-banner 中保留 .diff-legend 三色图例（修改/新增/删减）。")
+            links = [a for a in banner.select("a[href^='#']") if len(a.get("href", "")) > 1]
+            if b_idx == 1:
+                banner_anchor_count = len(links)
+            if not links:
+                issues.append(f"HTML.BANNER_NO_ANCHOR 顶部 .review-banner{b_prefix} 缺少指向正文变动点的 #anchor 跳转链接。")
+            for a in links:
+                frag = a["href"][1:]
+                targets = soup.find_all(id=frag)
+                if len(targets) == 0:
+                    issues.append(f"HTML.ANCHOR_BROKEN 顶部变动索引链接{b_prefix} #{frag} 在正文中找不到对应 id。")
+                elif len(targets) > 1:
+                    issues.append(f"HTML.ANCHOR_DUP 顶部变动索引目标{b_prefix} #{frag} 在正文中出现 {len(targets)} 次，无法唯一定位。")
+                elif not _anchor_has_nearby_diff(soup, targets[0]):
+                    issues.append(
+                        f"HTML.ANCHOR_NO_DIFF 顶部索引{b_prefix}列出了 #{frag}，但正文对应行/区块内未找到任何高亮改动标注（疑似静默裸改）。"
+                    )
+                elif b_idx == 1:
+                    covered_node_ids.update(_collect_anchor_coverage(targets[0]))
 
-    # H2. Must have at least one actual diff element.
-    total_diffs = len(cell_diffs) + len(row_adds) + len(row_dels)
+    total_diffs = len(cell_diffs) + len(standalone_diff_news) + len(row_adds) + len(row_dels)
     if total_diffs == 0:
         issues.append(
             "HTML.NO_DIFF_NODES 声明了评审标注样式但正文没有任何 .cell-diff/.diff-inline-box/.diff-row-add/.diff-row-del 标注。"
         )
 
-    # H3. CSS highlight checks (ensure readers actually see yellow/green/red highlights).
     css_text = "\n".join(st.get_text() for st in soup.select("style"))
-    if cell_diffs:
+    if cell_diffs or standalone_diff_news:
         diff_new_css = _css_rules_for(css_text, ".diff-new")
         if not _has_bg_hue(diff_new_css, "yellow"):
             issues.append(
@@ -474,8 +869,15 @@ def check_html(html_text: str, *, require: bool = False, source_label: str = "<h
         if not _STRIKE_RE.search(strike_css):
             issues.append("HTML.NO_STRIKETHROUGH 样式表中 .diff-del-text 未定义删除线（text-decoration:line-through）。")
 
-    # H4. Modification cells/boxes: must keep BOTH non-empty old AND non-empty new (and not identical).
+    nested_box_ids: set[int] = set()
     for idx, box in enumerate(cell_diffs, 1):
+        if _has_diff_container_ancestor(box):
+            nested_box_ids.add(id(box))
+            issues.append(
+                f"HTML.DIFF_NESTED 第 {idx} 处评审对比容器（{_describe_diff_node(box)}）嵌套在另一层 .cell-diff/.diff-inline-box 内；"
+                "新一轮修改不得叠加旧轮高亮容器。"
+            )
+            continue
         olds = box.select(".diff-old")
         news = box.select(".diff-new")
         if not olds:
@@ -494,7 +896,11 @@ def check_html(html_text: str, *, require: bool = False, source_label: str = "<h
             if not box.select_one(".diff-old .diff-tag") or not box.select_one(".diff-new .diff-tag"):
                 warnings.append(f"HTML.MOD_NO_TAG 第 {idx} 处修改格建议保留 .diff-tag（原/新）标签便于扫读。")
 
-    # H5. Added rows: must carry badge + non-empty content.
+    for idx, orphan_new in enumerate(standalone_diff_news, 1):
+        issues.append(
+            f"HTML.MOD_MISSING_OLD 第 {idx} 处独立 .diff-new（{_describe_diff_node(orphan_new)}）缺少外层 .cell-diff/.diff-inline-box 与对应 .diff-old 原文。"
+        )
+
     for idx, row in enumerate(row_adds, 1):
         badge = row.select_one(".diff-badge-add")
         if not badge:
@@ -503,7 +909,6 @@ def check_html(html_text: str, *, require: bool = False, source_label: str = "<h
         if not row_txt:
             issues.append(f"HTML.ADD_EMPTY 第 {idx} 处新增行正文为空。")
 
-    # H6. Deleted rows: must carry badge + struck-through original text + deletion note.
     for idx, row in enumerate(row_dels, 1):
         if not row.select_one(".diff-badge-del"):
             issues.append(f"HTML.DEL_NO_BADGE 第 {idx} 处删减行（tr.diff-row-del）缺少 .diff-badge-del 徽章。")
@@ -514,20 +919,36 @@ def check_html(html_text: str, *, require: bool = False, source_label: str = "<h
         if not del_note or not _norm(del_note.get_text(" ", strip=True)):
             warnings.append(f"HTML.DEL_NO_NOTE 第 {idx} 处删减行建议用 .diff-del-note 说明删减/去重/延后原因。")
 
+    if banners:
+        indexed_candidates = [
+            *(b for b in cell_diffs if id(b) not in nested_box_ids),
+            *standalone_diff_news,
+            *row_adds,
+            *row_dels,
+        ]
+        for node in indexed_candidates:
+            if id(node) not in covered_node_ids:
+                issues.append(
+                    f"HTML.DIFF_UNINDEXED 正文改动标注（{_describe_diff_node(node)}）未被顶部活跃 .review-banner 锚点索引覆盖，请补齐对应 #anchor 链接。"
+                )
+
+    stats = {
+        "banners": len(banners),
+        "cell_diffs": len(cell_diffs),
+        "row_adds": len(row_adds),
+        "row_dels": len(row_dels),
+        "banner_anchors": banner_anchor_count,
+        **ann_stats,
+    }
+    if baseline_html is not None:
+        stats["silent_edits"] = len(silent_edit_issues)
     return _html_report(
         source_label=source_label,
         active=active,
         require=require,
         issues=issues,
         warnings=warnings,
-        stats={
-            "banners": len(banners),
-            "cell_diffs": len(cell_diffs),
-            "row_adds": len(row_adds),
-            "row_dels": len(row_dels),
-            "banner_anchors": banner_anchor_count,
-            **ann_stats,
-        },
+        stats=stats,
     )
 
 
@@ -538,7 +959,7 @@ def _html_report(
     require: bool,
     issues: list[str],
     warnings: list[str],
-    stats: dict[str, int],
+    stats: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "ok": len(issues) == 0,
@@ -550,21 +971,195 @@ def _html_report(
         "issues": issues,
         "warnings": warnings,
         "covers": (
-            "SOP-153 HTML 评审标注样式（顶部 .review-banner 变动索引与唯一正文锚点、"
-            "暖黄/绿/红 CSS 高亮声明、修改格同格上旧下新 .diff-old + .diff-new、"
-            "新增行 tr.diff-row-add 与删减行 tr.diff-row-del + 删除线原文）"
+            "SOP-153 HTML 评审标注样式（唯一顶部 .review-banner 变动索引与正文锚点双向覆盖、"
+            "防嵌套对比容器、暖黄/绿/红 CSS 高亮声明、修改格同格上旧下新 .diff-old + .diff-new、"
+            "新增行 tr.diff-row-add 与删减行 tr.diff-row-del + 删除线原文、可选 --baseline 基线静默裸改比对）"
             "及全文件禁写注释/解释语校验（TABLE.CELL_ANNOTATION + FILE.ANNOTATION + FILE.HTML_COMMENT）"
         ),
         "caught": (
-            "静默裸改只留新文、漏写原文 .diff-old、漏拷暖黄高亮 CSS、顶部索引死锚点、"
+            "多份残留旧 .review-banner、嵌套 .cell-diff/.diff-inline-box、正文漏索引改动格、"
+            "相对基线静默裸改单元格或增删行、漏写原文 .diff-old、漏拷暖黄高亮 CSS、顶部索引死锚点、"
             "顶部列出改动但正文未标黄、新旧文本相同、增删行缺徽章或被删原文，"
-            "以及文件表格/正文/源码注释内塞入「XX说明：」「注：」「（图纸真值仅含…）」或 <!-- ... --> 解释废话"
+            "以及文件表格/正文/源码注释内塞入解释废话"
         ),
         "judge": (
-            "轻量级机械样式与文件无注释验证（仅作用于文件，绝不拦截对话回复里的正常解释）；"
+            "轻量级机械样式、基线差分与文件无注释验证（仅作用于文件，绝不拦截对话回复里的正常解释）；"
             "业务规格是否正确、依据是否真实仍需由作者对照原件与会议记录核实。"
         ),
     }
+
+
+def check_clean(html_text: str, *, source_label: str = "<html-input>") -> dict[str, Any]:
+    """Verify an approved HTML document has no residual SOP-153 review markers or yellow highlights."""
+    soup = BeautifulSoup(html_text, "html.parser")
+    issues: list[str] = []
+
+    meta_markers = soup.select(f'meta[name="{STYLE_MARKER_NAME}"], [data-review-style]')
+    for _ in meta_markers:
+        issues.append(
+            f"CLEAN.META_MARKER 仍残留评审样式元标记（meta[name={STYLE_MARKER_NAME}] 或 data-review-style），请清理后再同步线上。"
+        )
+
+    banners = soup.select(".review-banner")
+    for idx, banner in enumerate(banners, 1):
+        bid = str(banner.get("id") or f"第{idx}份")
+        issues.append(
+            f"CLEAN.REVIEW_BANNER 仍残留评审横幅 .review-banner（{bid}）；请按 SOP-153 §4 移出横幅并沉入干净变更记录。"
+        )
+
+    diff_nodes_sel = ", ".join(f".{cls}" for cls in _CLEAN_DIFF_NODE_CLASSES)
+    diff_nodes = soup.select(diff_nodes_sel)
+    for node in diff_nodes:
+        matched = sorted(_node_classes(node) & set(_CLEAN_DIFF_NODE_CLASSES))
+        issues.append(
+            f"CLEAN.DIFF_NODE 仍残留评审节点 .{'.'.join(matched)}（{_describe_diff_node(node)}），请清理回干净正文。"
+        )
+
+    diff_rows_sel = ", ".join(f".{cls}" for cls in _CLEAN_DIFF_ROW_CLASSES)
+    diff_rows = soup.select(diff_rows_sel)
+    for node in diff_rows:
+        matched = sorted(_node_classes(node) & set(_CLEAN_DIFF_ROW_CLASSES))
+        issues.append(
+            f"CLEAN.DIFF_ROW 仍残留增删行评审标记 .{'.'.join(matched)}（{_describe_diff_node(node)}），请转为普通行或移除。"
+        )
+
+    mark_nodes = soup.select("mark")
+    for node in mark_nodes:
+        snip = re.sub(r"\s+", " ", node.get_text(" ", strip=True))[:40]
+        issues.append(f"CLEAN.MARK_TAG 仍残留 <mark> 高亮标签（「{snip}」），请清理为普通文本。")
+
+    yellow_inline_count = 0
+    for el in soup.find_all(style=True):
+        style_val = str(el.get("style") or "")
+        if _has_bg_hue(style_val, "yellow") or _WARM_AMBER_ACCENT_RE.search(style_val):
+            yellow_inline_count += 1
+            snip = re.sub(r"\s+", " ", el.get_text(" ", strip=True))[:36]
+            issues.append(
+                f"CLEAN.YELLOW_STYLE 元素 <{el.name}> 仍残留内联暖黄高亮样式（style=\"{style_val[:60]}\" · 「{snip}」）。"
+            )
+
+    css_hits: list[str] = []
+    css_text = "\n".join(st.get_text() for st in soup.select("style"))
+    for match in re.finditer(r"([^{}@]+)\{([^{}]+)\}", css_text):
+        sel = match.group(1).strip()
+        body = match.group(2)
+        hit_tok = next((tok for tok in _CLEAN_DIFF_CSS_TOKENS if tok in sel), None)
+        if hit_tok:
+            css_hits.append(hit_tok)
+            issues.append(
+                f"CLEAN.DIFF_CSS 样式表仍残留 SOP-153 评审样式规则（{sel[:60]}），请在定稿清黄时一并移除。"
+            )
+        elif _has_bg_hue(body, "yellow") and re.search(r"diff|review|highlight|yellow|amber|changed", sel, re.I):
+            css_hits.append(sel[:40])
+            issues.append(
+                f"CLEAN.DIFF_CSS 样式表仍残留暖黄高亮样式规则（{sel[:60]}），请确认已清理干净。"
+            )
+
+    return {
+        "ok": len(issues) == 0,
+        "mode": "clean-check",
+        "file": source_label,
+        "stats": {
+            "meta_markers": len(meta_markers),
+            "banners": len(banners),
+            "diff_nodes": len(diff_nodes),
+            "diff_rows": len(diff_rows),
+            "mark_tags": len(mark_nodes),
+            "yellow_inline_styles": yellow_inline_count,
+            "diff_css_rules": len(css_hits),
+        },
+        "issues": issues,
+        "warnings": [],
+        "covers": (
+            "SOP-153 §4 拍板清黄后刷线上前的洁净门禁：扫描全文件 .review-banner、.cell-diff、.diff-inline-box、"
+            ".diff-old/.diff-new/.diff-tag、tr.diff-row-add/.diff-row-del、<mark>、内联暖黄高亮与样式表残留规则"
+        ),
+        "caught": (
+            "漏删顶部评审横幅、正文残留未清黄的 .diff-old/.diff-new/.diff-inline-box、残留增删徽章或删除线、"
+            "残留 <mark> 或内联暖黄背景色、样式表遗留 SOP-153 高亮 CSS"
+        ),
+        "judge": (
+            "放行干净的 <section id=\"changes-YYYYMMDD\"> 变更记录与普通非高亮表头/斑马纹样式；"
+            "仅验证评审标注已清空，正文规格是否与线上同步一致由 link16-file-check --online 核验。"
+        ),
+    }
+
+
+def _extract_chat_sections(text: str) -> list[dict[str, Any]]:
+    lines = text.splitlines()
+    raw_headings: list[dict[str, Any]] = []
+    in_code = False
+    for idx, raw in enumerate(lines):
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        m_atx = _ATX_HEADING_RE.match(raw)
+        if m_atx:
+            raw_headings.append({
+                "level": len(m_atx.group(1)),
+                "title": m_atx.group(2).strip(),
+                "start": idx,
+            })
+            continue
+        m_bold = _BOLD_HEADING_RE.match(raw)
+        if m_bold:
+            title = m_bold.group(1).strip()
+            if not re.match(r"^【(?:修改|新增|删减|删除|补齐)", title):
+                raw_headings.append({
+                    "level": 2,
+                    "title": title,
+                    "start": idx,
+                })
+    sections: list[dict[str, Any]] = []
+    for i, hdr in enumerate(raw_headings):
+        end = len(lines)
+        for j in range(i + 1, len(raw_headings)):
+            if raw_headings[j]["level"] <= hdr["level"]:
+                end = raw_headings[j]["start"]
+                break
+        sections.append({
+            "level": hdr["level"],
+            "title": hdr["title"],
+            "start": hdr["start"],
+            "end": end,
+        })
+    return sections
+
+
+def _select_chat_section_text(
+    text: str,
+    section: str | None,
+) -> tuple[str, list[str], bool, str | None]:
+    sections = _extract_chat_sections(text)
+    lines = text.splitlines()
+    if section is not None:
+        kw = section.strip()
+        matched = [s for s in sections if kw.casefold() in s["title"].casefold()]
+        if not matched:
+            return "", [], True, f"CHAT.SECTION_NOT_FOUND 未找到标题包含「{kw}」的分区，请核对 --section 关键词。"
+        selected_indices: set[int] = set()
+        titles: list[str] = []
+        for s in matched:
+            titles.append(s["title"])
+            selected_indices.update(range(s["start"], s["end"]))
+        sliced = "\n".join(lines[i] for i in sorted(selected_indices))
+        return sliced, titles, True, None
+
+    auto_matched = [s for s in sections if _AUTO_DIFF_SECTION_RE.search(s["title"])]
+    if not auto_matched:
+        return text, [], False, None
+    covered: set[int] = set()
+    for s in auto_matched:
+        covered.update(range(s["start"], s["end"]))
+    has_other_sections = any(s["start"] not in covered for s in sections)
+    if not has_other_sections:
+        return text, [], False, None
+    titles = [s["title"] for s in auto_matched]
+    sliced = "\n".join(lines[i] for i in sorted(covered))
+    return sliced, titles, True, None
 
 
 def _parse_chat_items(text: str) -> list[dict[str, Any]]:
@@ -583,7 +1178,6 @@ def _parse_chat_items(text: str) -> list[dict[str, Any]]:
             if current is not None:
                 current["lines"].append(raw)
             continue
-        # Stop appending to last item once a standalone section heading starts (e.g. ## 待拍板).
         if stripped.startswith("#") or stripped == "---":
             if current is not None:
                 items.append(current)
@@ -611,17 +1205,23 @@ def check_chat(
     *,
     min_items: int = 1,
     with_text_lint: bool = False,
+    section: str | None = None,
     source_label: str = "<chat-input>",
 ) -> dict[str, Any]:
     """Run lightweight SOP-153 formal verification on a point-by-point chat comparison."""
-    items = _parse_chat_items(text)
+    scoped_text, matched_sections, section_scoped, section_err = _select_chat_section_text(text, section)
     issues: list[str] = []
     warnings: list[str] = []
 
-    if len(items) < max(1, min_items):
-        issues.append(
-            f"CHAT.TOO_FEW_ITEMS 检出 {len(items)} 条有序变动项（至少要求 {max(1, min_items)} 条）；请按「1. **【修改/新增/删减｜位置】**」逐条列出。"
-        )
+    if section_err:
+        issues.append(section_err)
+        items: list[dict[str, Any]] = []
+    else:
+        items = _parse_chat_items(scoped_text)
+        if len(items) < max(1, min_items):
+            issues.append(
+                f"CHAT.TOO_FEW_ITEMS 检出 {len(items)} 条有序变动项（至少要求 {max(1, min_items)} 条）；请按「1. **【修改/新增/删减｜位置】**」逐条列出。"
+            )
 
     for item in items:
         num = item["number"]
@@ -645,7 +1245,6 @@ def check_chat(
             if not (has_new or len(item["lines"]) >= 2):
                 issues.append(f"CHAT.ADD_MISSING_NEW 第 {num} 条为新增项，须写明新增内容（如「新：」或「新增：」）。")
         else:
-            # Modification or unmarked change item: require explicit old->new (or explicit blank-before column fill).
             if not ((has_old and has_new) or has_arrow or (has_new and has_blank_before)):
                 issues.append(
                     f"CHAT.MOD_MISSING_DIFF 第 {num} 条缺少明确的「旧→新」对照（请写「旧：… / 新：…」或「原内容 → 新内容」，禁止只写已更新）。"
@@ -678,19 +1277,21 @@ def check_chat(
         "mode": "chat",
         "file": source_label,
         "items_checked": len(items),
+        "section_scoped": section_scoped,
+        "matched_sections": matched_sections,
         "issues": issues,
         "warnings": warnings,
         "covers": (
-            "SOP-153 对话逐条对照单：有序编号、具体变动对象/定位、"
-            "修改项旧→新对照（或新增正文/删减原文）、每条可追溯依据，"
-            "以及禁止在同段或同列表项内堆叠多个内联序号项（LIST.INLINE）"
+            "SOP-153 对话逐条对照单（支持 --section 指定分区及自动识别「改动对照」混合汇报分区）："
+            "有序编号、具体变动对象/定位、修改项旧→新对照（或新增正文/删减原文）、每条可追溯依据，"
+            "以及全稿禁止在同段或同列表项内堆叠多个内联序号项（LIST.INLINE）"
         ),
         "caught": (
-            "纯散文汇总无编号、修改项缺少旧→新只写笼统结论、删减项不留原文、"
-            "缺少会议/文档/拍板依据、同段或单个 bullet 内用 ①②③ 或 (1)(2) 连写堆成大段不换行"
+            "纯散文汇总无编号、修改项缺少旧→新只写笼统结论、删减项不留原文、缺少会议/文档/拍板依据、"
+            "指定 --section 不存在、同段或单个 bullet 内用 ①②③ 或 (1)(2) 连写堆成大段不换行"
         ),
         "judge": (
-            "轻量级机械对照检查：确保左看 HTML、右核文字能逐条核验；"
+            "轻量级机械对照检查：混合汇报中跳过非改动编号结论段、严检改动对照段，确保左看 HTML、右核文字能逐条核验；"
             "引用的会议时间戳或拍板结论是否准确仍需对照原件核实。"
         ),
     }
@@ -700,18 +1301,28 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="SOP-153 表格/PRD 评审改动样式轻量化 Formal Verification Lint")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_html = sub.add_parser("html", help="校验本地评审标注 HTML（同格上旧下新暖黄高亮 + 顶部锚点索引）")
+    p_html = sub.add_parser("html", help="校验本地评审标注 HTML（同格上旧下新暖黄高亮 + 顶部锚点索引 + 可选基线差分）")
     p_html.add_argument("file", type=Path, help="HTML 文件路径")
     p_html.add_argument(
         "--require",
         action="store_true",
-        help="强制要求该文件必须包含评审改动标注样式（用于 PRD 评审稿或主人明确要求「用这种样式」时）",
+        help="强制要求该文件必须包含评审改动标注样式",
+    )
+    p_html.add_argument(
+        "--baseline",
+        default=None,
+        help="旧版 HTML 文件路径或 git ref（如 HEAD、HEAD~1、ref:path），拦截未标黄的静默裸改",
     )
     p_html.add_argument("--json", action="store_true", help="输出结构化 JSON（含 covers/caught/judge）")
 
-    p_chat = sub.add_parser("chat", help="校验对话框分模块逐条对照单（编号 + 定位 + 旧→新 + 依据）")
+    p_clean = sub.add_parser("clean-check", help="SOP-153 §4 清黄后刷线上前洁净门禁（拦截任何残留评审标注或暖黄样式）")
+    p_clean.add_argument("file", type=Path, help="已清黄定稿 HTML 文件路径")
+    p_clean.add_argument("--json", action="store_true", help="输出结构化 JSON（含 covers/caught/judge）")
+
+    p_chat = sub.add_parser("chat", help="校验对话框分模块逐条对照单（支持 --section 与自动识别改动对照分区）")
     p_chat.add_argument("file", type=Path, help="Markdown/TXT 对照单草稿路径")
     p_chat.add_argument("--min-items", type=int, default=1, help="最少变动条数（默认 1）")
+    p_chat.add_argument("--section", default=None, help="仅校验标题包含该关键词的分区（如「改动对照」）")
     p_chat.add_argument("--with-text-lint", action="store_true", help="同时联动 Link16 text_lint 检查")
     p_chat.add_argument("--json", action="store_true", help="输出结构化 JSON（含 covers/caught/judge）")
 
@@ -727,7 +1338,21 @@ def main(argv: list[str] | None = None) -> int:
 
     raw = args.file.read_text(encoding="utf-8-sig")
     if args.cmd == "html":
-        report = check_html(raw, require=args.require, source_label=str(args.file))
+        baseline_html = None
+        if args.baseline:
+            try:
+                baseline_html, _ = resolve_baseline_html(args.baseline, target_file=args.file)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+        report = check_html(
+            raw,
+            require=args.require,
+            baseline_html=baseline_html,
+            source_label=str(args.file),
+        )
+    elif args.cmd == "clean-check":
+        report = check_clean(raw, source_label=str(args.file))
     elif args.cmd == "cells":
         fmt = args.format or ("html" if args.file.suffix.lower() in {".html", ".htm"} else "markdown")
         report = check_table_cell_annotations(raw, fmt=fmt, source_label=str(args.file))
@@ -736,6 +1361,7 @@ def main(argv: list[str] | None = None) -> int:
             raw,
             min_items=args.min_items,
             with_text_lint=args.with_text_lint,
+            section=args.section,
             source_label=str(args.file),
         )
 
@@ -746,10 +1372,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[{report['mode']}] {status} · {report['file']}")
         if report["mode"] == "html":
             st = report["stats"]
+            extra = f"，静默裸改={st['silent_edits']}" if "silent_edits" in st else ""
             print(
                 f"  统计：review-banner={st['banners']}，索引锚点={st['banner_anchors']}，"
                 f"修改格={st['cell_diffs']}，新增行={st['row_adds']}，删减行={st['row_dels']}，"
-                f"单元格注释拦截={st.get('cell_annotations', 0)}"
+                f"单元格注释拦截={st.get('cell_annotations', 0)}{extra}"
+            )
+        elif report["mode"] == "clean-check":
+            st = report["stats"]
+            print(
+                f"  统计：残留横幅={st['banners']}，评审节点={st['diff_nodes']}，增删行={st['diff_rows']}，"
+                f"mark={st['mark_tags']}，内联暖黄={st['yellow_inline_styles']}，CSS规则={st['diff_css_rules']}"
             )
         elif report["mode"] == "cells":
             st = report["stats"]
@@ -758,7 +1391,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"拦截注释/解释语 {st['cell_annotations']} 处"
             )
         else:
-            print(f"  统计：核验有序变动项 {report['items_checked']} 条")
+            scope = f"（分区：{' / '.join(report['matched_sections'])}）" if report.get("section_scoped") else ""
+            print(f"  统计：核验有序变动项 {report['items_checked']} 条{scope}")
         for item in report["issues"]:
             print(f"  [ERROR] {item}")
         for item in report["warnings"]:

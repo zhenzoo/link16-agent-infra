@@ -144,7 +144,6 @@ def test_counterexample_broken_anchor_and_silent_naked_edit_are_caught():
     assert res1["ok"] is False
     assert any("HTML.ANCHOR_BROKEN" in x for x in res1["issues"])
 
-    # Banner lists #feature-2-1-1, but author silently replaced cell text without .cell-diff.
     naked = VALID_HTML.replace(
         '<td class="cell-diff">\n      <div class="diff-old"><span class="diff-tag">原</span>开启 EIS：最高 4K 30FPS</div>\n      <div class="diff-new"><span class="diff-tag">新</span>开启 EIS：最高 4K 30fps（3840×2160）</div>\n    </td>',
         "<td>开启 EIS：最高 4K 30fps（3840×2160）</td>",
@@ -238,7 +237,6 @@ def test_portable_skill_check_cli_and_zero_seat_allowlist(tmp_path):
     assert payload["ok"] is True
     assert payload["items_checked"] == 4
 
-    # 0-seat orchestrator must be allowed to lint its own comparison drafts.
     guard_res = zsg.evaluate_tool_call(
         "tb26-baseball",
         "run_command",
@@ -248,17 +246,17 @@ def test_portable_skill_check_cli_and_zero_seat_allowlist(tmp_path):
     assert guard_res["allow"] is True
 
 
-def test_real_prd124_benchmark_when_available():
-    prd124 = Path(r"C:\410_VibeCoding\OBSBOT\OBSBOT-baseball\docs\PRD-124-tc101s-camera-body.html")
-    if not prd124.is_file():
-        pytest.skip("local PRD-124 benchmark not present on this machine")
-    raw = prd124.read_text(encoding="utf-8-sig")
+def test_real_acceptance_benchmark_when_available():
+    acc = Path(r"C:\410_VibeCoding\OBSBOT\OBSBOT-baseball\docs\mockups\tc101s-december-acceptance.html")
+    if not acc.is_file():
+        pytest.skip("local tc101s acceptance table not present on this machine")
+    raw = acc.read_text(encoding="utf-8-sig")
     if not trl.has_review_diff_markers(raw):
-        pytest.skip("local PRD-124 has been finalized cleanly without review-diff markers per SOP-153 §4")
-    res = trl.check_html(raw, require=True, source_label=str(prd124))
+        pytest.skip("local acceptance table has been finalized cleanly without review-diff markers")
+    res = trl.check_html(raw, require=True, source_label=str(acc))
     structural_issues = [x for x in res["issues"] if x.startswith("HTML.")]
     assert structural_issues == [], structural_issues
-    assert res["stats"]["banners"] >= 1
+    assert res["stats"]["banners"] == 1
     assert res["stats"]["cell_diffs"] >= 1
 
 
@@ -293,7 +291,6 @@ def test_cell_annotation_catches_owner_quoted_prd124_examples_and_allows_clean_s
     for key in ("covers", "caught", "judge"):
         assert res[key].strip()
 
-    # Cleaned spec cell with legitimate engineering tolerances, dimensions & qualifiers must pass!
     clean_html = """<!doctype html><html><body>
     <table>
       <tr><th colspan="2">功能点</th><th>定义</th></tr>
@@ -310,7 +307,6 @@ def test_cell_annotation_catches_owner_quoted_prd124_examples_and_allows_clean_s
 
 
 def test_cell_annotation_diff_old_del_exempt_while_diff_new_mark_blocked():
-    # Cleaning up old commentary in .diff-old / <del> while keeping .diff-new / <mark> clean must PASS.
     cleanup_html = f"""<!doctype html><html><body>
     <table>
       <tr><th>功能点</th><th>定义</th></tr>
@@ -328,7 +324,6 @@ def test_cell_annotation_diff_old_del_exempt_while_diff_new_mark_blocked():
     </table></body></html>"""
     assert trl.check_table_cell_annotations(cleanup_html, fmt="html")["ok"] is True
 
-    # Adding or retaining commentary in <mark> or .diff-new must BLOCK with （新文）!
     polluted_mark_html = f"""<!doctype html><html><body>
     <table>
       <tr><th>功能点</th><th>定义</th></tr>
@@ -344,7 +339,6 @@ def test_cell_annotation_diff_old_del_exempt_while_diff_new_mark_blocked():
 
 
 def test_cell_annotation_markdown_tables_exempt_columns_and_file_verification(tmp_path):
-    # Explicit 备注/依据/说明 columns and changelog tables are exempt; 规格/参数 columns are enforced.
     md_good = (
         "| 功能点 | 规格 | 备注 | 依据 |\n"
         "|---|---|---|---|\n"
@@ -364,7 +358,6 @@ def test_cell_annotation_markdown_tables_exempt_columns_and_file_verification(tm
     assert res_md["ok"] is False
     assert res_md["stats"]["cell_annotations"] == 2
 
-    # link16-file-check (file_verification.verify_file) auto-enforces on BOTH Markdown and plain HTML!
     md_file = tmp_path / "spec.md"
     md_file.write_text(md_bad, encoding="utf-8")
     fv_md = fv.verify_file(md_file)
@@ -379,7 +372,6 @@ def test_cell_annotation_markdown_tables_exempt_columns_and_file_verification(tm
     fv_html = fv.verify_file(html_file)
     assert any("TABLE.CELL_ANNOTATION" in x for x in fv_html["issues"])
 
-    # Portable skill CLI `check.py cells --json` works end-to-end.
     env = os.environ.copy()
     env["LINK16_AGENT_INFRA_ROOT"] = str(ROOT)
     proc = subprocess.run(
@@ -391,3 +383,239 @@ def test_cell_annotation_markdown_tables_exempt_columns_and_file_verification(tm
     assert payload["ok"] is False
     assert payload["stats"]["cell_annotations"] == 1
     assert payload["hits"][0]["snippet"] == OWNER_QUOTED_DRAWING_ASIDE
+
+
+def test_duplicate_banner_nested_diff_and_reverse_coverage_are_caught():
+    old_banner = (
+        '<section id="changes-20261120" class="review-banner">'
+        '<h2>旧轮横幅</h2><ul><li><a href="#feature-2-1-1">旧条目</a></li></ul>'
+        '</section>'
+    )
+    dup_html = VALID_HTML.replace("</section>", "</section>\n" + old_banner, 1)
+    res_dup = trl.check_html(dup_html, require=True)
+    assert res_dup["ok"] is False
+    assert any("HTML.BANNER_DUPLICATE" in x for x in res_dup["issues"])
+
+    nested_html = VALID_HTML.replace(
+        '<div class="diff-new"><span class="diff-tag">新</span>开启 EIS：最高 4K 30fps（3840×2160）</div>',
+        '<div class="diff-new"><div class="diff-inline-box"><div class="diff-old">旧</div><div class="diff-new">新</div></div></div>',
+    )
+    res_nested = trl.check_html(nested_html, require=True)
+    assert res_nested["ok"] is False
+    assert any("HTML.DIFF_NESTED" in x for x in res_nested["issues"])
+
+    unindexed_row = (
+        '  <tr><td id="feature-9-9-1">9.9.1 未索引行</td>'
+        '<td class="cell-diff"><div class="diff-old"><span class="diff-tag">原</span>旧值</div>'
+        '<div class="diff-new"><span class="diff-tag">新</span>新值</div></td></tr>\n</table>'
+    )
+    unindexed_html = VALID_HTML.replace("</table>", unindexed_row)
+    res_unidx = trl.check_html(unindexed_html, require=True)
+    assert res_unidx["ok"] is False
+    assert any("HTML.DIFF_UNINDEXED" in x and "#feature-9-9-1" in x for x in res_unidx["issues"])
+
+    orphan_new_row = '  <tr><td id="feature-9-9-2">9.9.2 孤立新文</td><td><span class="diff-new">直接新值</span></td></tr>\n</table>'
+    res_orphan = trl.check_html(VALID_HTML.replace("</table>", orphan_new_row), require=True)
+    assert res_orphan["ok"] is False
+    assert any("HTML.DIFF_UNINDEXED" in x and "#feature-9-9-2" in x for x in res_orphan["issues"])
+    assert any("HTML.MOD_MISSING_OLD" in x for x in res_orphan["issues"])
+
+
+def test_baseline_diff_allows_marked_changes_and_rowspan_split_while_blocking_silent_edits():
+    baseline_html = """<!doctype html><html><body>
+    <table id="spec">
+      <tr><th>功能点</th><th>规格</th><th>验收</th></tr>
+      <tr id="r1"><td>2.1.1 分辨率</td><td>4K 30FPS</td><td rowspan="2">12 月底不作硬卡点</td></tr>
+      <tr id="r2"><td>2.1.2 帧率</td><td>60fps</td></tr>
+    </table></body></html>"""
+
+    valid_marked = f"""<!doctype html><html><head><style>{VALID_CSS}</style></head><body>
+    <section id="changes-20261203" class="review-banner">
+      <div class="diff-legend"><span>图例</span></div>
+      <ul><li><a href="#r1">r1</a></li></ul>
+    </section>
+    <table id="spec">
+      <tr><th>功能点</th><th>规格</th><th>验收</th></tr>
+      <tr id="r1">
+        <td>2.1.1 分辨率</td>
+        <td class="cell-diff"><div class="diff-old"><span class="diff-tag">原</span>4K 30FPS</div><div class="diff-new"><span class="diff-tag">新</span>4K 30fps（3840×2160）</div></td>
+        <td><div class="diff-inline-box"><div class="diff-old"><span class="diff-tag">原</span>12 月底不作硬卡点</div><div class="diff-new"><span class="diff-tag">新</span>12 月底必过</div></div></td>
+      </tr>
+      <tr id="r2"><td>2.1.2 帧率</td><td>60fps</td><td>12 月底不作硬卡点</td></tr>
+    </table></body></html>"""
+    res_ok = trl.check_html(valid_marked, require=True, baseline_html=baseline_html)
+    assert res_ok["ok"] is True, res_ok["issues"]
+    assert res_ok["stats"]["silent_edits"] == 0
+
+    silent_cell = valid_marked.replace("<td>60fps</td>", "<td>120fps</td>")
+    res_silent = trl.check_html(silent_cell, require=True, baseline_html=baseline_html)
+    assert res_silent["ok"] is False
+    assert any("HTML.SILENT_EDIT" in x and "#r2" in x for x in res_silent["issues"])
+
+    silent_header = valid_marked.replace("<th>规格</th>", "<th>新规格表头</th>")
+    res_hdr = trl.check_html(silent_header, require=True, baseline_html=baseline_html)
+    assert res_hdr["ok"] is False
+    assert any("HTML.SILENT_EDIT" in x for x in res_hdr["issues"])
+
+    silent_no_banner = baseline_html.replace("<td>60fps</td>", "<td>120fps</td>")
+    res_plain_silent = trl.check_html(silent_no_banner, require=False, baseline_html=baseline_html)
+    assert res_plain_silent["ok"] is False
+    assert any("HTML.SILENT_EDIT" in x for x in res_plain_silent["issues"])
+
+    silent_inserted_row = valid_marked.replace("</table>", '<tr id="r3"><td>2.1.3 裸增行</td><td>新参数</td><td>待定</td></tr></table>')
+    res_ins = trl.check_html(silent_inserted_row, require=True, baseline_html=baseline_html)
+    assert res_ins["ok"] is False
+    assert any("HTML.SILENT_EDIT" in x for x in res_ins["issues"])
+
+
+def test_baseline_git_ref_cli_roundtrip(tmp_path):
+    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Tester"], check=True)
+    doc = tmp_path / "spec.html"
+    doc.write_text(
+        "<!doctype html><html><body><table id='t'><tr><th>项</th><th>值</th></tr>"
+        "<tr id='r1'><td>A</td><td>10</td></tr><tr id='r2'><td>B</td><td>20</td></tr></table></body></html>",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(tmp_path), "add", "spec.html"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-m", "base"], check=True, capture_output=True)
+
+    marked = (
+        f"<!doctype html><html><head><style>{VALID_CSS}</style></head><body>"
+        "<section id='changes-20261203' class='review-banner'><div class='diff-legend'>图例</div>"
+        "<ul><li><a href='#r1'>r1</a></li></ul></section>"
+        "<table id='t'><tr><th>项</th><th>值</th></tr>"
+        "<tr id='r1'><td>A</td><td class='cell-diff'><div class='diff-old'><span class='diff-tag'>原</span>10</div>"
+        "<div class='diff-new'><span class='diff-tag'>新</span>12</div></td></tr>"
+        "<tr id='r2'><td>B</td><td>20</td></tr></table></body></html>"
+    )
+    doc.write_text(marked, encoding="utf-8")
+    env = os.environ.copy()
+    env["LINK16_AGENT_INFRA_ROOT"] = str(ROOT)
+    ok_proc = subprocess.run(
+        [sys.executable, str(SKILL_CHECK), "html", str(doc), "--require", "--baseline", "HEAD", "--json"],
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
+    assert json.loads(ok_proc.stdout)["stats"]["silent_edits"] == 0
+
+    doc.write_text(marked.replace("<td>20</td>", "<td>99</td>"), encoding="utf-8")
+    bad_proc = subprocess.run(
+        [sys.executable, str(SKILL_CHECK), "html", str(doc), "--require", "--baseline", "HEAD", "--json"],
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+    )
+    assert bad_proc.returncode == 1
+    payload = json.loads(bad_proc.stdout)
+    assert payload["stats"]["silent_edits"] == 1
+    assert any("HTML.SILENT_EDIT" in x and "#r2" in x for x in payload["issues"])
+
+
+def test_clean_check_passes_final_html_and_catches_residual_diff_and_yellow(tmp_path):
+    clean_final = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+    <style>body{background:#fff}th{background:#eef2f6}tr:nth-child(even){background:#f7f8fa}</style></head><body>
+    <section id="changes-20261203"><h2>变更记录</h2><ul><li>2026-12-03：确认 4K30 规格。</li></ul></section>
+    <table><tr><th>功能点</th><th>定义</th></tr><tr><td id="r1">2.1.1 分辨率</td><td>4K 30fps（3840×2160）</td></tr></table>
+    </body></html>"""
+    res_clean = trl.check_clean(clean_final, source_label="final.html")
+    assert res_clean["ok"] is True, res_clean["issues"]
+    for key in ("covers", "caught", "judge"):
+        assert res_clean[key].strip()
+
+    cases = [
+        ("CLEAN.REVIEW_BANNER", clean_final.replace('<section id="changes-20261203">', '<section id="changes-20261203" class="review-banner">')),
+        ("CLEAN.DIFF_NODE", clean_final.replace("<td>4K 30fps（3840×2160）</td>", '<td><span class="diff-new">4K 30fps</span></td>')),
+        ("CLEAN.DIFF_NODE", clean_final.replace("<td>4K 30fps（3840×2160）</td>", '<td><div class="diff-inline-box"><div class="diff-old">旧</div></div></td>')),
+        ("CLEAN.DIFF_ROW", clean_final.replace("<tr><td id=\"r1\">", '<tr class="diff-row-add"><td id="r1">')),
+        ("CLEAN.MARK_TAG", clean_final.replace("4K 30fps", "<mark>4K 30fps</mark>")),
+        ("CLEAN.YELLOW_STYLE", clean_final.replace("<td>4K 30fps（3840×2160）</td>", '<td style="background:#fff3c4">4K 30fps</td>')),
+        ("CLEAN.DIFF_CSS", clean_final.replace("</style>", ".diff-new{background:#fff3c4}</style>")),
+        ("CLEAN.META_MARKER", clean_final.replace("<head>", '<head><meta name="link16-review-style" content="table-diff-v1">')),
+    ]
+    for code, polluted in cases:
+        res_bad = trl.check_clean(polluted)
+        assert res_bad["ok"] is False, code
+        assert any(code in x for x in res_bad["issues"]), (code, res_bad["issues"])
+
+    final_file = tmp_path / "final.html"
+    final_file.write_text(clean_final, encoding="utf-8")
+    env = os.environ.copy()
+    env["LINK16_AGENT_INFRA_ROOT"] = str(ROOT)
+    proc_ok = subprocess.run(
+        [sys.executable, str(SKILL_CHECK), "clean-check", str(final_file), "--json"],
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
+    assert json.loads(proc_ok.stdout)["ok"] is True
+
+    final_file.write_text(VALID_HTML, encoding="utf-8")
+    proc_bad = subprocess.run(
+        [sys.executable, str(SKILL_CHECK), "clean-check", str(final_file), "--json"],
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+    )
+    assert proc_bad.returncode == 1
+    assert json.loads(proc_bad.stdout)["ok"] is False
+
+
+def test_chat_mixed_report_auto_section_and_explicit_section_flag(tmp_path):
+    mixed_ok = """## 核查结论
+
+1. 本轮对比 12/02 r267 与副本 r355，确认流媒体模块共 2 处需对齐改动。
+2. 其余 140 行规格与 PRD-124 完全一致，未发生漂移。
+
+## 逐条改动对照
+
+### 流媒体模块
+
+1. **【修改｜r52 推流协议】**
+   - 旧：仅 RTMP。
+   - 新：RTMP / RTMPS / SRT。
+   - 依据：12/02 评审逐字稿 00:22:10。
+2. **【新增｜r56c 弱网降码率】**
+   - 新增：弱网时优先降码率保 30fps 流畅度。
+   - 依据：12/02 会议拍板原话。
+
+## 待拍板事项
+
+1. 断流重连超时阈值选 30 秒还是 60 秒？
+"""
+    res_auto = trl.check_chat(mixed_ok, with_text_lint=True)
+    assert res_auto["ok"] is True, res_auto["issues"]
+    assert res_auto["section_scoped"] is True
+    assert res_auto["matched_sections"] == ["逐条改动对照"]
+    assert res_auto["items_checked"] == 2
+
+    mixed_bad_diff = mixed_ok.replace("   - 旧：仅 RTMP。\n   - 新：RTMP / RTMPS / SRT。\n", "   - 已更新完成。\n")
+    res_bad_diff = trl.check_chat(mixed_bad_diff)
+    assert res_bad_diff["ok"] is False
+    assert any("CHAT.MOD_MISSING_DIFF" in x for x in res_bad_diff["issues"])
+
+    mixed_bad_inline = mixed_ok.replace(
+        "1. 本轮对比 12/02 r267 与副本 r355，确认流媒体模块共 2 处需对齐改动。",
+        "1. 本轮发现：① 缺协议；② 缺降码率；③ 缺超时。",
+    )
+    res_inline = trl.check_chat(mixed_bad_inline)
+    assert res_inline["ok"] is False
+    assert any("LIST.INLINE" in x for x in res_inline["issues"])
+
+    custom_sec = mixed_ok.replace("## 逐条改动对照", "## 本轮修订明细")
+    res_no_auto = trl.check_chat(custom_sec)
+    assert res_no_auto["ok"] is False
+    res_explicit = trl.check_chat(custom_sec, section="修订明细")
+    assert res_explicit["ok"] is True, res_explicit["issues"]
+    assert res_explicit["items_checked"] == 2
+
+    res_missing_sec = trl.check_chat(custom_sec, section="不存在分区")
+    assert res_missing_sec["ok"] is False
+    assert any("CHAT.SECTION_NOT_FOUND" in x for x in res_missing_sec["issues"])
+
+    draft = tmp_path / "mixed.md"
+    draft.write_text(custom_sec, encoding="utf-8")
+    env = os.environ.copy()
+    env["LINK16_AGENT_INFRA_ROOT"] = str(ROOT)
+    cli_ok = subprocess.run(
+        [sys.executable, str(SKILL_CHECK), "chat", str(draft), "--section", "修订明细", "--json"],
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+    )
+    assert cli_ok.returncode == 0, cli_ok.stdout + cli_ok.stderr
+    assert json.loads(cli_ok.stdout)["items_checked"] == 2

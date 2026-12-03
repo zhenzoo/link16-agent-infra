@@ -74,7 +74,6 @@ def local_checks(dom, spec, issues):
                 issues.append(number+" 行锚点缺失、重号或指向其他章")
             rows[number] = (label, data)
             selectors.append("#"+ident)
-        # A duplicate label in a different chapter cannot supply a missing feature.
         for cell in dom.select("section[id^=chapter] table td:first-child"):
             if cell.find_parent("table") is not tables[0] and re.match(re.escape(group["prefix"])+r"\.\d+\s", cell.get_text(" ",strip=True)):
                 issues.append(section+" 的同级编号出现在其他规格表：" + cell.get_text(" ",strip=True)[:32])
@@ -145,6 +144,88 @@ def rendered_checks(path, spec, rows, selectors, issues):
             node = page.locator(selector)
             if node.count() != 1 or not node.is_visible() or not node.inner_text().strip():
                 issues.append("浏览器中不可见或不唯一 "+selector)
+        browser.close()
+
+
+def local_sheet_checks(dom, spec, issues):
+    meta_spec = spec.get("metadata")
+    if isinstance(meta_spec, dict):
+        meta_node = dom.select_one("script#document-metadata")
+        if meta_node is None:
+            issues.append("缺少 script#document-metadata 文档元数据")
+        else:
+            try:
+                meta = json.loads(meta_node.get_text())
+            except ValueError:
+                issues.append("script#document-metadata JSON 解析失败")
+                meta = {}
+            expected_id = meta_spec.get("doc_id")
+            if expected_id and meta.get("doc_id") != expected_id:
+                issues.append(f"document-metadata doc_id 不符：期望 {expected_id}，实为 {meta.get('doc_id')}")
+            if meta_spec.get("require_url") and not str(meta.get("url") or "").strip():
+                issues.append("document-metadata 缺少在线入口 url")
+    tables_summary = {}
+    for sheet in spec.get("sheets", []):
+        panel_sel = sheet["panel"]
+        table_sel = sheet["table"]
+        panels = dom.select(panel_sel)
+        if len(panels) != 1:
+            issues.append(f"缺少唯一分表容器 {panel_sel}")
+            continue
+        tables = panels[0].select(table_sel)
+        if len(tables) != 1:
+            issues.append(f"{panel_sel} 内缺少唯一数据表 {table_sel}")
+            continue
+        table = tables[0]
+        trs = [tr for tr in table.find_all("tr") if tr.find_parent("table") is table]
+        min_rows = int(sheet.get("min_rows") or 1)
+        if len(trs) < min_rows:
+            issues.append(f"{table_sel} 行数异常（实有 {len(trs)} 行，至少应有 {min_rows} 行）")
+        headers = [visible(c) for c in trs[0].find_all(["th", "td"], recursive=False)] if trs else []
+        for idx, expected_hdr in enumerate(sheet.get("required_headers", [])):
+            exp_norm = re.sub(r"\s+", "", expected_hdr)
+            if idx >= len(headers) or exp_norm not in headers[idx]:
+                issues.append(f"{table_sel} 第 {idx + 1} 列表头缺少「{expected_hdr}」")
+        for req_id in sheet.get("required_ids", []):
+            if len(dom.find_all(id=req_id)) != 1:
+                issues.append(f"{table_sel} 缺少唯一锚点 #{req_id}")
+        tables_summary[table_sel] = (len(trs), headers)
+    for nav_sel in spec.get("anchor_containers", []):
+        for container in dom.select(nav_sel):
+            for a in container.select("a[href^='#']"):
+                frag = unquote(urlsplit(a["href"]).fragment)
+                if not frag:
+                    continue
+                if len(dom.find_all(id=frag)) != 1:
+                    issues.append(f"{nav_sel} 内部锚点失效或重号 #{frag}")
+    return tables_summary
+
+
+def rendered_sheet_checks(path, spec, summary, issues):
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as api:
+        browser = api.chromium.launch()
+        page = browser.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.route(re.compile(r"^https?://"), lambda route: route.abort())
+        page.goto(path.resolve().as_uri(), wait_until="domcontentloaded")
+        rendered_summary = local_sheet_checks(BeautifulSoup(page.content(), "html.parser"), spec, issues)
+        if rendered_summary != summary:
+            issues.append("浏览器实际渲染的分表结构与源文件不同")
+        for sheet in spec.get("sheets", []):
+            tab_sel = sheet.get("tab_selector")
+            if tab_sel:
+                tab = page.locator(tab_sel)
+                if tab.count() != 1:
+                    issues.append(f"浏览器中未找到唯一切页按钮 {tab_sel}")
+                    continue
+                tab.click()
+            node = page.locator(f"{sheet['panel']} {sheet['table']}")
+            if node.count() != 1 or not node.is_visible() or not node.inner_text().strip():
+                issues.append(f"浏览器中分表不可见或为空 {sheet['panel']} {sheet['table']}")
+        if page_errors:
+            issues.append(f"浏览器渲染存在脚本错误：{page_errors[0][:120]}")
         browser.close()
 
 
@@ -245,6 +326,12 @@ def verify_file(path, contract=None, baseline=None, online=None, local_only=Fals
                 if 0 <= i < min(len(before), len(after)) and before[i] == after[i]:
                     issues.remove(issue)
                     inherited.append(issue)
+    if spec.get("kind") == "sheet_table" or ("sheets" in spec and "groups" not in spec):
+        summary = local_sheet_checks(dom, spec, issues)
+        rendered_sheet_checks(path, spec, summary, issues)
+        result["issues"] = list(dict.fromkeys(issues))
+        result["scope"] = "本地（多表合同）"
+        return result
     rows, selectors = local_checks(dom, spec, issues)
     rendered_checks(path, spec, rows, selectors, issues)
     if online:
