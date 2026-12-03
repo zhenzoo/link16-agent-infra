@@ -353,6 +353,19 @@ def inspect_pending_requests(
             results.append({"mid": mid, "trigger": f"inbox_{inbox_state}", **res})
             continue
 
+        inbox_attempts = int((inbox_row or {}).get("attempts") or 0)
+        if inbox_state == "queued" and inbox_attempts >= 3 and inbox_err and not progressed:
+            res = notify_failure_once(
+                state_dir, bot, mid,
+                stage="桥入站反复阻塞（输入框未就绪或草稿残留）",
+                detail=f"已重试 {inbox_attempts} 次仍阻塞：{inbox_err}",
+                runtime=runtime,
+                sender_fn=sender_fn,
+                now=now_ts,
+            )
+            results.append({"mid": mid, "trigger": "inbox_queued_blocked", **res})
+            continue
+
         if not progressed and act in {"idle", "cold", "unknown"} and (
             empty_prompt or inbox_state == "awaiting_confirmation"
         ):

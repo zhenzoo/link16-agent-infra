@@ -178,3 +178,38 @@ def test_vuln_c_group_send_blocks_unmentioned_and_literal_at_bot():
         bot="tb26-baseball-4", target="ou_owner", text="私聊汇报",
         ats=[], registered_groups=groups, registered_agents=agents,
     )
+
+
+def test_queued_repeated_surface_unavailable_alerts_once(tmp_path):
+    sent = []
+
+    def fake_send(bot, peer, text, *, reply_to=None, in_chat=None):
+        sent.append((bot, peer, text, reply_to, in_chat))
+        return {"ok": True, "message_id": "om_alert_q"}
+
+    guard.record_inbound_request(tmp_path, "tb25-lab-2", _req("om_qblk"), outbox_size=10, now=7000.0)
+    early = guard.inspect_pending_requests(
+        tmp_path, "tb25-lab-2",
+        activity_state="idle", screen="", outbox_size=10, runtime="agy",
+        inbox_row_fn=lambda _mid: {"state": "queued", "attempts": 2, "error": "输入框已有未提交草稿"},
+        sender_fn=fake_send,
+        start_timeout_sec=120.0, now=7200.0,
+    )
+    assert early == [] and sent == []
+    fired = guard.inspect_pending_requests(
+        tmp_path, "tb25-lab-2",
+        activity_state="idle", screen="", outbox_size=10, runtime="agy",
+        inbox_row_fn=lambda _mid: {"state": "queued", "attempts": 4, "error": "输入框已有未提交草稿"},
+        sender_fn=fake_send,
+        start_timeout_sec=120.0, now=7200.0,
+    )
+    assert len(fired) == 1 and fired[0]["trigger"] == "inbox_queued_blocked"
+    assert len(sent) == 1 and "已重试 4 次" in sent[0][2]
+    again = guard.inspect_pending_requests(
+        tmp_path, "tb25-lab-2",
+        activity_state="idle", screen="", outbox_size=10, runtime="agy",
+        inbox_row_fn=lambda _mid: {"state": "queued", "attempts": 5, "error": "输入框已有未提交草稿"},
+        sender_fn=fake_send,
+        start_timeout_sec=120.0, now=7260.0,
+    )
+    assert again == [] and len(sent) == 1

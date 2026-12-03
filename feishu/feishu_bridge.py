@@ -2137,6 +2137,80 @@ def _agy_empty_composer(screen):
     return empty
 
 
+def _agy_composer_matches_prompt(screen, prompt):
+    draft = _agy_composer_draft(screen)
+    if not draft or not prompt:
+        return False
+    return "".join(draft.split()) == "".join(str(prompt).split())
+
+
+def _close_bracketed_paste(pty, workspace_id, allow):
+    try:
+        wmux("rpc", "input.send", json.dumps({
+            "text": "\x1b[201~", "raw": True, "ptyId": pty, "workspaceId": workspace_id,
+        }), *allow)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        pass
+
+
+def _recover_stuck_agy_uncertain_prompt(pty, workspace_id, runtime_bot, screen):
+    if not runtime_bot or agent_runtime.runtime_name(runtime_bot) != "agy":
+        return None
+    bot_name = runtime_bot.get("name")
+    if not bot_name:
+        return None
+    if bridge_activity.read_activity(STATE_DIR, runtime_bot).get("state") != "idle":
+        return None
+    draft = _agy_composer_draft(screen)
+    if not draft:
+        return None
+    collapsed = re.sub(r"\s+", " ", draft).strip()
+    envelopes = re.findall(r"\[飞书 [^\]\r\n]*\]", collapsed)
+    if not envelopes:
+        return None
+    fields = dict(re.findall(r"(?:^|\s)(to|mid|route)=([^\]\s]+)", envelopes[-1]))
+    if fields.get("to") != bot_name or fields.get("route") not in {"p2a", "p2a-ext", "a2a"}:
+        return None
+    stuck_mid = fields.get("mid")
+    if not stuck_mid:
+        return None
+    try:
+        inbox = bridge_inbox.Inbox(STATE_DIR, bot_name)
+        row = inbox.get(stuck_mid)
+    except Exception:
+        return None
+    if not row or row.get("state") not in {"submitting", "uncertain"} or not row.get("digest"):
+        return None
+    expected_digest = row["digest"]
+    matched = (
+        bridge_inbox.prompt_digest(draft) == expected_digest
+        or bridge_inbox.prompt_digest(collapsed) == expected_digest
+    )
+    if not matched and row.get("handoff"):
+        try:
+            saved_prompt = json.loads(row["handoff"]).get("prompt") or ""
+        except ValueError:
+            saved_prompt = ""
+        if saved_prompt and bridge_inbox.prompt_digest(saved_prompt) == expected_digest:
+            matched = "".join(draft.split()) == "".join(saved_prompt.split())
+    if not matched:
+        return None
+    allow = ["--allow-ws", workspace_id]
+    _close_bracketed_paste(pty, workspace_id, allow)
+    time.sleep(0.2)
+    for i in range(INJECT_VERIFY_TRIES):
+        wmux("enter", pty, *allow)
+        time.sleep(INJECT_VERIFY_FIRST if i == 0 else INJECT_VERIFY_POLL)
+        try:
+            after = read_screen(pty, None)
+        except RuntimeError:
+            after = ""
+        if _agy_empty_composer(after):
+            blog(bot_name, f"🔧 已自动提交输入框中滞留的未提交桥消息 mid={stuck_mid}")
+            return stuck_mid
+    return None
+
+
 def _composer_holds_paste(screen, marker):
     """读屏判「我注入的内容还卡在输入框(composer)里没提交吗」（§2.12b 闭环校验用）。
     composer = 屏幕【最后一个 Claude `❯`、Codex `›`、Kimi `│ >` 或 Antigravity `────\\n>` 之后】的内容。
@@ -2232,12 +2306,28 @@ def _inject_unlocked(pty, workspace_id, marker, *, runtime_bot=None, require_nat
                 raise bridge_inbox.InputSurfaceUnavailable('输入框无法读取；本次零写入') from exc
             empty, diag = _agy_surface_diagnosis(screen)
         if not empty:
+            recovered_mid = _recover_stuck_agy_uncertain_prompt(pty, workspace_id, runtime_bot, screen)
+            if recovered_mid:
+                raise bridge_inbox.InputSurfaceUnavailable(
+                    f'已自动提交滞留的未提交桥消息 {recovered_mid}，等待其接手后再投递本条'
+                )
             detail = "AGY 评分条遮挡输入框且自动 Skip 后仍未恢复" if diag == "feedback_survey" else diag
             raise bridge_inbox.InputSurfaceUnavailable(
                 f'输入框已有未提交草稿或画面未就绪；本次零写入（{detail}）'
             )
-    wmux("paste", pty, marker, *allow,
-         *(["--win32-input"] if win32_input else []))
+    try:
+        wmux("paste", pty, marker, *allow,
+             *(["--win32-input"] if win32_input else []))
+    except subprocess.TimeoutExpired:
+        if not is_agy:
+            raise
+        try:
+            landed = _agy_composer_matches_prompt(read_screen(pty, None), marker)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            landed = False
+        if not landed:
+            raise
+        _close_bracketed_paste(pty, workspace_id, allow)
     # ① 线性分档 settle（块数 = 字数÷100·向上取整）
     chunks = max(1, -(-len(marker) // 100))
     time.sleep(min(INJECT_SETTLE_CAP, INJECT_SETTLE_BASE + INJECT_SETTLE_PER_CHUNK * chunks))

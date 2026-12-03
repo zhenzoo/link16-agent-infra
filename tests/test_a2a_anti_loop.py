@@ -533,6 +533,87 @@ class TestBridgeAndOutboxDefenseInDepth(unittest.TestCase):
         legacy = "/screen [飞书_from_tb26-baseball_to_tx26-3D-model-3]"
         self.assertEqual(feishu_bridge._peer_slash_request(legacy, "tx26-3d-model-3"), ("tb26-baseball", "/screen"))
 
+    def test_agy_paste_timeout_and_stuck_uncertain_composer_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            bot = {"name": "tb25-lab-2", "profile": "agy"}
+            marker = "[桥转交] 请先读取文件 x.txt [飞书 from=tb26-link16 to=tb25-lab-2 via=群:水吧 route=a2a dest=oc_1 peer=tb26-link16 mid=om_stuck1]"
+            wrapped_screen = (
+                "────────────────\n"
+                "> [桥转交] 请先读取文件 x.txt [飞书 from=tb26-link16\n"
+                "  to=tb25-lab-2 via=群:水吧 route=a2a dest=oc_1\n"
+                "  peer=tb26-link16 mid=om_stuck1]\n"
+                "────────────────\n"
+            )
+            empty_screen = "────────────────\n> Auto mode: ready (shift+tab to cycle)\n────────────────\n"
+            truncated_screen = "────────────────\n> [桥转交] 请先读取文件 x.txt\n────────────────\n"
+            human_screen = "────────────────\n> 我自己手打到一半的草稿\n────────────────\n"
+
+            calls = []
+            screens = [empty_screen, wrapped_screen, empty_screen]
+
+            def fake_wmux(*args):
+                calls.append(args)
+                if args[0] == "paste":
+                    raise subprocess.TimeoutExpired(cmd=list(args), timeout=55)
+                return "{}"
+
+            with mock.patch.object(feishu_bridge, "STATE_DIR", sd), \
+                 mock.patch.object(feishu_bridge.agent_runtime, "runtime_name", return_value="agy"), \
+                 mock.patch.object(feishu_bridge.agent_runtime, "uses_app_server", return_value=False), \
+                 mock.patch.object(feishu_bridge, "wmux", side_effect=fake_wmux), \
+                 mock.patch.object(feishu_bridge, "read_screen", side_effect=lambda *_a, **_kw: screens.pop(0)), \
+                 mock.patch.object(feishu_bridge.time, "sleep"):
+                ok = feishu_bridge._inject_unlocked("pty-1", "ws-1", marker, runtime_bot=bot)
+            self.assertTrue(ok)
+            self.assertTrue(any(c[0] == "rpc" and c[1] == "input.send" and "\\u001b[201~" in c[2] for c in calls))
+            self.assertTrue(any(c[0] == "enter" for c in calls))
+
+            trunc_calls = []
+            trunc_screens = [empty_screen, truncated_screen]
+            with mock.patch.object(feishu_bridge, "STATE_DIR", sd), \
+                 mock.patch.object(feishu_bridge.agent_runtime, "runtime_name", return_value="agy"), \
+                 mock.patch.object(feishu_bridge.agent_runtime, "uses_app_server", return_value=False), \
+                 mock.patch.object(feishu_bridge, "wmux", side_effect=lambda *a: trunc_calls.append(a) or (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd=list(a), timeout=55))), \
+                 mock.patch.object(feishu_bridge, "read_screen", side_effect=lambda *_a, **_kw: trunc_screens.pop(0)), \
+                 mock.patch.object(feishu_bridge.time, "sleep"):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    feishu_bridge._inject_unlocked("pty-1", "ws-1", marker, runtime_bot=bot)
+            self.assertFalse(any(c[0] == "enter" for c in trunc_calls))
+
+            inbox = feishu_bridge.bridge_inbox.Inbox(sd, bot["name"])
+            inbox.receive({"message": {"message_id": "om_stuck1", "chat_id": "oc_1"}})
+            inbox.claim()
+            inbox.boundary("om_stuck1", prompt=marker)
+            inbox.fail("om_stuck1", subprocess.TimeoutExpired(cmd=["node"], timeout=55), retryable=True)
+            self.assertEqual(inbox.get("om_stuck1")["state"], "uncertain")
+
+            rec_calls = []
+            rec_screens = [wrapped_screen, empty_screen]
+            with mock.patch.object(feishu_bridge, "STATE_DIR", sd), \
+                 mock.patch.object(feishu_bridge.agent_runtime, "runtime_name", return_value="agy"), \
+                 mock.patch.object(feishu_bridge.agent_runtime, "uses_app_server", return_value=False), \
+                 mock.patch.object(feishu_bridge.bridge_activity, "read_activity", return_value={"state": "idle"}), \
+                 mock.patch.object(feishu_bridge, "wmux", side_effect=lambda *a: rec_calls.append(a) or "{}"), \
+                 mock.patch.object(feishu_bridge, "read_screen", side_effect=lambda *_a, **_kw: rec_screens.pop(0)), \
+                 mock.patch.object(feishu_bridge, "blog"), \
+                 mock.patch.object(feishu_bridge.time, "sleep"):
+                with self.assertRaises(feishu_bridge.bridge_inbox.InputSurfaceUnavailable) as ctx:
+                    feishu_bridge._inject_unlocked("pty-1", "ws-1", "新消息", runtime_bot=bot)
+            self.assertIn("om_stuck1", str(ctx.exception))
+            self.assertTrue(any(c[0] == "enter" for c in rec_calls))
+
+            human_calls = []
+            with mock.patch.object(feishu_bridge, "STATE_DIR", sd), \
+                 mock.patch.object(feishu_bridge.agent_runtime, "runtime_name", return_value="agy"), \
+                 mock.patch.object(feishu_bridge.agent_runtime, "uses_app_server", return_value=False), \
+                 mock.patch.object(feishu_bridge.bridge_activity, "read_activity", return_value={"state": "idle"}), \
+                 mock.patch.object(feishu_bridge, "wmux", side_effect=lambda *a: human_calls.append(a) or "{}"), \
+                 mock.patch.object(feishu_bridge, "read_screen", return_value=human_screen):
+                with self.assertRaises(feishu_bridge.bridge_inbox.InputSurfaceUnavailable):
+                    feishu_bridge._inject_unlocked("pty-1", "ws-1", "新消息", runtime_bot=bot)
+            self.assertEqual(human_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
