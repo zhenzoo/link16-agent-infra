@@ -185,6 +185,8 @@ const legacyReplaceDraft = process.argv.indexOf("--replace-draft");
 if (legacyReplaceDraft !== -1) process.argv.splice(legacyReplaceDraft, 1);
 const WIN32_INPUT = process.argv.includes("--win32-input");
 if (WIN32_INPUT) process.argv.splice(process.argv.indexOf("--win32-input"), 1);
+const CR_PASTE = process.argv.includes("--cr-paste");
+if (CR_PASTE) process.argv.splice(process.argv.indexOf("--cr-paste"), 1);
 
 // ---- blind pane.split refusal (2026-06-16) ----
 // pane.split targets the GLOBAL active pane: the daemon hardcodes activeWorkspaceId and ignores
@@ -305,6 +307,15 @@ async function main() {
               `\x1b[0;0;${c.charCodeAt(0)};1;0;1_\x1b[0;0;${c.charCodeAt(1)};1;0;1_`)
         : t;
       const sendChunk = (t) => rpc("input.send", { text: encode(t), raw: true, ptyId, workspaceId: ws });
+      if (CR_PASTE) {
+        try { await sendChunk(BP_START + text.replace(/\r\n|\n/g, "\r") + BP_END); }
+        catch (error) {
+          if (error.fromServer) error.handoff = "not_written";
+          throw error;
+        }
+        out = { pasted: text.length, chunks: 1 };
+        break;
+      }
       if (WIN32_INPUT && process.platform === "win32") {
         // Codex consumes a complete bracketed paste. Rechecking Wmux's screen
         // guard between chunks can reject our own half-written prompt and leave

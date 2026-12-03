@@ -356,6 +356,35 @@ class InjectBusyGuardTest(unittest.TestCase):
         self.assertEqual(calls2, [("send", "pty", "0", "--allow-ws", "ws")])
         self.assertIn("已有未提交草稿", str(cm.exception))
 
+    def test_windows_agy_uses_cr_paste_and_detects_wrapped_envelope(self):
+        empty = (
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+        )
+        wrapped = (
+            "────────────────────────────────────────\n"
+            "> 第一行\n"
+            "  第二行 [飞书 from=host to=b via=DM · route=p2a\n"
+            "  mid=om_wrapped_12345]\n"
+            "────────────────────────────────────────\n"
+        )
+        marker = "第一行\n第二行 [飞书 from=host to=b via=DM · route=p2a mid=om_wrapped_12345]"
+        self.assertTrue(fb._composer_holds_paste(wrapped, marker))
+        calls = []
+        read_tails = []
+        screens = [empty, wrapped, empty]
+        with mock.patch.object(fb.os, "name", "nt"), \
+             mock.patch.object(fb, "wmux", side_effect=lambda *a: calls.append(a)), \
+             mock.patch.object(fb, "read_screen", side_effect=lambda _p, tail=None: (read_tails.append(tail), screens.pop(0) if len(screens) > 1 else screens[0])[1]), \
+             mock.patch("time.sleep"):
+            ok = fb._inject("pty", "ws", marker, runtime_bot={"name": "unit-agy", "agent": "agy"})
+        self.assertTrue(ok)
+        self.assertEqual(calls[0], ("paste", "pty", marker, "--allow-ws", "ws", "--cr-paste"))
+        self.assertEqual(calls[1], ("enter", "pty", "--allow-ws", "ws"))
+        self.assertEqual(calls[2], ("enter", "pty", "--allow-ws", "ws"))
+        self.assertIn(30, read_tails)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -71,6 +71,7 @@ CARD_SAFE_CHARS = 3000            # 答案单卡安全容量：≤ 此值 card_s
 #   OK / 吞吐截断是 warmup 假象"的结论是错的·已被真实截断推翻——别再据此放行裸 send）。
 #   普通换行原文直发；含 TAB 或超长文本才在 on_message 上游落盘转 Read，TUI 只接收单行短指令。
 SEND_MAX_CHARS = 16000   # marker 作 node 命令行参传递的天花板(~Windows CreateProcess 32767 留余量·send/paste 共用·与截断无关)
+AGY_INLINE_MAX_CHARS = 4000
 # 注入投递保证（§2.12b · 2026-07-16）：paste 后别盲等 0.3s 就 enter——settle 按字数线性伸缩 + 回车后读屏闭环校验重按。
 INJECT_SETTLE_BASE = 0.2         # settle 基线秒（短消息 1 块 ≈ 这个值·闭环兜底→可略激进）
 INJECT_SETTLE_PER_CHUNK = 0.03   # 每 100 字块 + 这么多秒（长文本 TUI 消化更久·线性给）
@@ -1086,14 +1087,13 @@ def _prepare_tui_text(bot_name, message_id, text, *, runtime_bot=None):
     elif _cmdline_units(text) > SEND_MAX_CHARS:
         reason = "超长·内联会撑爆命令行上限"
     elif (sys.platform == 'win32' and runtime_bot
-          and (agent_runtime.uses_app_server(runtime_bot)
-               or agent_runtime.runtime_name(runtime_bot) == 'agy')
+          and agent_runtime.uses_app_server(runtime_bot)
           and ('\n' in text or '\r' in text or len(text) > 512)):
-        # Windows Codex treats pasted newlines as editor keystrokes and can
-        # continue Markdown quotes; Windows Antigravity CLI (agy) turns raw
-        # pasted newlines into literal `[13;5u` tokens and risks paste timeouts
-        # on long multi-chunk bodies. Submit a one-line reference instead.
         reason = "多行或长消息按编号保存，直接提交原文引用"
+    elif (sys.platform == 'win32' and runtime_bot
+          and agent_runtime.runtime_name(runtime_bot) == 'agy'
+          and _cmdline_units(text) > AGY_INLINE_MAX_CHARS):
+        reason = "超长消息按编号保存，直接提交原文引用"
     if not reason:
         return text, ""
     try:
@@ -2233,8 +2233,13 @@ def _composer_holds_paste(screen, marker):
     tail = screen[idx + 1:]
     if "[Pasted text" in tail or "[Pasted Content " in tail:
         return True
-    sig = marker[-24:].strip()          # marker 末段（含 route=…] 信封尾）= 短消息内联时的指纹
-    return bool(sig and sig in tail)
+    sig = marker[-24:].strip()
+    if not sig:
+        return False
+    if sig in tail:
+        return True
+    sig_compact = re.sub(r"\s+", "", sig)
+    return bool(sig_compact and sig_compact in re.sub(r"\s+", "", tail))
 
 
 _SPINNER_CHARS = "✻✽✶✳✴✵✷✢✣✤✥⧗"
@@ -2280,6 +2285,7 @@ def _inject_unlocked(pty, workspace_id, marker, *, runtime_bot=None, require_nat
     is_agy = bool(runtime_bot and agent_runtime.runtime_name(runtime_bot) == "agy")
     steer_kimi = _kimi_active_turn(runtime_bot)
     win32_input = os.name == "nt" and runtime_bot and agent_runtime.runtime_name(runtime_bot) == "codex"
+    cr_paste = os.name == "nt" and runtime_bot and agent_runtime.runtime_name(runtime_bot) == "agy"
     is_codex = bool(runtime_bot and agent_runtime.uses_app_server(runtime_bot))
     if is_codex:
         import cron_delivery
@@ -2315,9 +2321,9 @@ def _inject_unlocked(pty, workspace_id, marker, *, runtime_bot=None, require_nat
             raise bridge_inbox.InputSurfaceUnavailable(
                 f'输入框已有未提交草稿或画面未就绪；本次零写入（{detail}）'
             )
+    paste_flags = ["--win32-input"] if win32_input else (["--cr-paste"] if cr_paste else [])
     try:
-        wmux("paste", pty, marker, *allow,
-             *(["--win32-input"] if win32_input else []))
+        wmux("paste", pty, marker, *allow, *paste_flags)
     except subprocess.TimeoutExpired:
         if not is_agy:
             raise
@@ -2361,7 +2367,7 @@ def _inject_unlocked(pty, workspace_id, marker, *, runtime_bot=None, require_nat
         if is_kimi and bridge_activity.kimi_prompt_submitted(STATE_DIR, runtime_bot, marker):
             return True
         try:
-            scr = read_screen(pty, 10)
+            scr = read_screen(pty, 30 if is_agy else 10)
         except RuntimeError:
             scr = ""
         holds = _composer_holds_paste(scr, marker)

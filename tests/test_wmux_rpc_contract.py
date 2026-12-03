@@ -176,7 +176,8 @@ server.listen(addr, () => {
     {env: {...process.env, WMUX_SOCKET_PATH: addr, WMUX_AUTH_TOKEN: "tok", WMUX_RPC_PATH: process.env.RPC}}) :
     spawn(process.execPath, [process.env.RPC, "paste", "daemon-test", process.env.PROMPT, "--allow-ws", "ws-test",
     ...(process.env.FAKE_REPLACE === "1" ? ["--replace-draft"] : []),
-    ...(process.env.FAKE_WIN32 === "1" ? ["--win32-input"] : [])],
+    ...(process.env.FAKE_WIN32 === "1" ? ["--win32-input"] : []),
+    ...(process.env.FAKE_CR === "1" ? ["--cr-paste"] : [])],
     { env: { ...process.env, WMUX_SOCKET_PATH: addr, WMUX_AUTH_TOKEN: "tok" } });
   let stdout = "", stderr = "";
   child.stdout.on("data", (c) => stdout += c); child.stderr.on("data", (c) => stderr += c);
@@ -195,7 +196,7 @@ class WmuxRpcPasteRecoveryTests(unittest.TestCase):
         (self.tmp / "fake_paste_pipe.js").write_text(FAKE_PASTE_PIPE, encoding="utf-8")
 
     def via_paste(self, prompt, *, initial="", concurrent=False, inserted=False, screen="",
-                  replace=False, approval=False, win32_input=False, launcher=False):
+                  replace=False, approval=False, win32_input=False, cr_paste=False, launcher=False):
         env = {**os.environ, "RPC": str(RPC_PATH), "PROMPT": prompt,
                "TEST_LAUNCHER": "1" if launcher else "", "TEST_PYTHON": sys.executable,
                "TEST_FEISHU": str(RPC_PATH.parents[1] / "feishu"),
@@ -204,6 +205,7 @@ class WmuxRpcPasteRecoveryTests(unittest.TestCase):
                "FAKE_REPLACE": "1" if replace else "0",
                "FAKE_APPROVAL": "1" if approval else "0",
                "FAKE_WIN32": "1" if win32_input else "0",
+               "FAKE_CR": "1" if cr_paste else "0",
                "TMPDIR_FAKE": str(self.tmp)}
         out = subprocess.run(["node", str(self.tmp / "fake_paste_pipe.js")], env=env,
                              capture_output=True, text=True, encoding="utf-8", timeout=30)
@@ -258,6 +260,19 @@ class WmuxRpcPasteRecoveryTests(unittest.TestCase):
         self.assertEqual(''.join(p['text'] for p in sends), '\x1b[200~' + text + '\x1b[201~')
         for p in sends:
             p['text'].encode('utf-8')  # an isolated UTF-16 surrogate would fail
+
+    def test_cr_paste_normalizes_newlines_to_cr_in_one_atomic_rpc(self):
+        text = '第一行\r\n\n> 第二行引用\n• 第三行😀' + ('长正文' * 120)
+        got = self.via_paste(text, cr_paste=True)
+        self.assertEqual(got['code'], 0, got['stderr'])
+        sends = [r['params'] for r in got['requests'] if r['method'] == 'input.send']
+        self.assertEqual(len(sends), 1)
+        self.assertIs(sends[0].get('raw'), True)
+        self.assertEqual(sends[0]['text'], '\x1b[200~' + text.replace('\r\n', '\r').replace('\n', '\r') + '\x1b[201~')
+        self.assertNotIn('\n', sends[0]['text'])
+        rejected = self.via_paste('FAIL\nline2', cr_paste=True)
+        self.assertNotEqual(rejected['code'], 0)
+        self.assertIn('LINK16_HANDOFF {"state":"not_written"}', rejected['stderr'])
 
     def test_running_bridge_legacy_replace_flag_is_ignored(self):
         got = self.via_paste("new text", initial="old draft", replace=True)

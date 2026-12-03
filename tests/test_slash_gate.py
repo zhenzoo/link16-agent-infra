@@ -801,9 +801,8 @@ class HandoffQuotaBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 env["close_session_runtime"].assert_called_once()
                 env["ensure_session"].assert_called_once()
                 self.assertEqual(len(injected), 1)
-                self.assertEqual(len(injected[0].splitlines()), 1)
-                self.assertIn("[桥转交]", injected[0])
-                self.assertIn("via=handoff route=p2a]", injected[0])
+                self.assertIn("第一行对齐\n第二行详情", injected[0])
+                self.assertIn("via=handoff · route=p2a]", injected[0])
                 final_md = env["reply"].await_args_list[-1].kwargs.get("md", "")
                 self.assertIn("已交接给全新会话", final_md)
                 if expect_warn:
