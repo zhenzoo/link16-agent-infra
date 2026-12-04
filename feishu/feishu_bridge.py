@@ -3144,6 +3144,167 @@ def _send_interactive_message(app_id, app_secret, target, payload, message_uuid=
     return (result.get("data") or {}).get("message_id") if result.get("code") == 0 else None
 
 
+def _send_owner_outage_notice(bot, target, text):
+    bname = bot["name"]
+    if not target:
+        blog(bname, f"未能通知主人：{text}")
+        return False
+    try:
+        payload = _card_payload(f"[{bname}] {text}", bot_name=bname)
+        sent = _send_interactive_message(bot["app_id"], bot["app_secret"], target, payload)
+    except Exception as exc:  # noqa: BLE001
+        sent = None
+        blog(bname, f"通知主人失败：{str(exc)[:120] or type(exc).__name__}")
+    blog(bname, f"{'已通知主人' if sent else '未能通知主人'}：{text}")
+    return bool(sent)
+
+
+def _is_known_owner_sender(bot_name, sender_id):
+    if not sender_id:
+        return False
+    if sender_id in ALLOWED_OPEN_IDS:
+        return True
+    owner = load_owner(bot_name)
+    return bool(owner and sender_id == owner)
+
+
+def _resolve_owner_dm_chat_id(bot_name):
+    sess = load_session(bot_name) or {}
+    chat_id = str(sess.get("chat_id") or "").strip()
+    if not chat_id.startswith("oc_"):
+        return None
+    if chat_id in owner_card_guard._registered_group_chat_ids():
+        return None
+    return chat_id
+
+
+def _fetch_dm_messages_window(app_id, app_secret, chat_id, start_ts, end_ts, *, max_pages=5):
+    import urllib.parse
+    import urllib.request
+
+    tok = _tenant_token(app_id, app_secret)
+    items = []
+    page_token = None
+    for _ in range(max_pages):
+        params = {
+            "container_id_type": "chat",
+            "container_id": str(chat_id),
+            "start_time": str(max(0, int(start_ts))),
+            "end_time": str(max(0, int(end_ts))),
+            "sort_type": "ByCreateTimeAsc",
+            "page_size": "50",
+        }
+        if page_token:
+            params["page_token"] = page_token
+        url = "https://open.feishu.cn/open-apis/im/v1/messages?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
+        with urllib.request.urlopen(req, timeout=15) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        if data.get("code") != 0:
+            raise RuntimeError(f"im/v1/messages code={data.get('code')} msg={data.get('msg')}")
+        body = data.get("data") or {}
+        items.extend(body.get("items") or [])
+        if not body.get("has_more") or not body.get("page_token"):
+            break
+        page_token = body.get("page_token")
+    return items
+
+
+def _rest_item_to_ws_payload(item, dm_chat_id):
+    if not isinstance(item, dict) or item.get("deleted") is True:
+        return None
+    mid = str(item.get("message_id") or "").strip()
+    if not mid:
+        return None
+    sender = item.get("sender") or {}
+    if sender.get("sender_type") != "user":
+        return None
+    id_type = str(sender.get("id_type") or "open_id").strip()
+    sender_id = str(sender.get("id") or "").strip()
+    if id_type != "open_id" or not sender_id.startswith("ou_"):
+        return None
+    message = {
+        "message_id": mid,
+        "create_time": str(item.get("create_time") or ""),
+        "update_time": str(item.get("update_time") or item.get("create_time") or ""),
+        "chat_id": str(item.get("chat_id") or dm_chat_id),
+        "chat_type": "p2p",
+        "message_type": str(item.get("msg_type") or "text"),
+        "content": str((item.get("body") or {}).get("content") or ""),
+    }
+    for opt in ("root_id", "parent_id", "thread_id", "mentions"):
+        if item.get(opt) is not None:
+            message[opt] = item[opt]
+    ws_sender = {
+        "sender_id": {"open_id": sender_id},
+        "sender_type": "user",
+        "tenant_key": str(sender.get("tenant_key") or ""),
+    }
+    return {"event_id": f"catchup:{mid}", "message": message, "sender": ws_sender}
+
+
+def _catchup_missed_owner_dm(
+    bot,
+    durable_inbox,
+    since,
+    reconnected_at,
+    *,
+    state_dir=None,
+    seen_ids=None,
+    wake_fn=None,
+    fetch_fn=None,
+    dm_chat_id=None,
+):
+    bname = bot["name"]
+    sd = Path(state_dir) if state_dir is not None else STATE_DIR
+    seen = seen_ids if seen_ids is not None else set()
+    try:
+        chat_id = dm_chat_id or _resolve_owner_dm_chat_id(bname)
+        if not chat_id:
+            return 0
+        window_start = max(0.0, float(since) - 10.0)
+        window_end = float(reconnected_at) + 5.0
+        fetcher = fetch_fn or _fetch_dm_messages_window
+        items = fetcher(bot["app_id"], bot["app_secret"], chat_id, window_start, window_end)
+        if not items:
+            return 0
+        inbound_ids = {
+            str(r.get("message_id") or "")
+            for r in bridge_inbound.read_records(sd, bname)
+            if r.get("message_id")
+        }
+        start_ms = int(window_start * 1000)
+        end_ms = int(window_end * 1000)
+        queued = 0
+        for item in items:
+            payload = _rest_item_to_ws_payload(item, chat_id)
+            if not payload:
+                continue
+            mid = payload["message"]["message_id"]
+            sender_id = payload["sender"]["sender_id"]["open_id"]
+            if not _is_known_owner_sender(bname, sender_id):
+                continue
+            ct_raw = payload["message"]["create_time"]
+            if ct_raw.isdigit():
+                ct_ms = int(ct_raw)
+                if ct_ms < start_ms or ct_ms > end_ms:
+                    continue
+            if mid in seen or mid in inbound_ids or durable_inbox.get(mid) is not None:
+                seen.add(mid)
+                continue
+            inserted = durable_inbox.receive(payload)
+            seen.add(mid)
+            if inserted:
+                queued += 1
+                blog(bname, f"📥 断连补拉漏收私聊 [{mid[-6:]}] → 已入队待处理与点赞")
+        if queued > 0 and callable(wake_fn):
+            wake_fn()
+        return queued
+    except Exception as exc:  # noqa: BLE001
+        blog(bname, f"⚠️ 断连补拉私聊失败：{type(exc).__name__}: {str(exc)[:160]}")
+        return 0
+
+
 def _fragment_receipt(fragment):
     return {
         key: fragment.get(key)
@@ -4996,29 +5157,48 @@ def _run_bot(bot_name=None):
             ad, lambda: [bname], asleep=asyncio.sleep, interval=30, stale_sec=120,
             remediate=_remediate, notify=_notify, recover_pending=_recover_pending))
 
-        def _tell_owner(text):
-            """断连 / 恢复只走一次 REST 纯文字 DM（不依赖长连接、不阻塞 SDK 线程）；发不出去只进日志。"""
-            def send():
-                target = mirror_target(bname) or next(iter(sorted(ALLOWED_OPEN_IDS)), None)
-                try:
-                    sent = target and _send_text_message(bot["app_id"], bot["app_secret"], target, f"[{bname}] {text}")
-                except Exception as exc:  # noqa: BLE001 — 网络断着时本来就可能发不出
-                    sent = None
-                    blog(bname, f"通知主人失败：{str(exc)[:120] or type(exc).__name__}")
-                blog(bname, f"{'已通知主人' if sent else '未能通知主人'}：{text}")
-            import threading
-            threading.Thread(target=send, daemon=True).start()
+        loop = asyncio.get_running_loop()
+        wake = asyncio.Event()
+        outage_owner = f"{bname}:{os.getpid()}"
+        catchup_seen_ids = set()
 
-        # 首次连接失败和运行中断线都由 SDK 无限重连；不设超时、不自己 stop 重开（会留下两条长连接）。
-        outage = bridge_control.OutageAlert(_tell_owner, lambda m: blog(bname, m),
-                                            claim=lambda: bridge_control.claim_outage_alert(STATE_DIR))
+        def _tell_owner(text):
+            target = mirror_target(bname) or next(iter(sorted(ALLOWED_OPEN_IDS)), None)
+            return _send_owner_outage_notice(bot, target, text)
+
+        def _on_outage_reconnected(since, reconnected_at, gap):
+            _catchup_missed_owner_dm(
+                bot,
+                durable_inbox,
+                since,
+                reconnected_at,
+                state_dir=STATE_DIR,
+                seen_ids=catchup_seen_ids,
+                wake_fn=lambda: (not loop.is_closed()) and loop.call_soon_threadsafe(wake.set),
+            )
+
+        outage = bridge_control.OutageAlert(
+            _tell_owner,
+            lambda m: blog(bname, m),
+            claim=lambda: bridge_control.claim_outage_alert(STATE_DIR, owner=outage_owner),
+            release=lambda: bridge_control.release_outage_alert(STATE_DIR, owner=outage_owner),
+            on_reconnected=_on_outage_reconnected,
+        )
+
+        def _schedule_reconnected():
+            if loop.is_closed():
+                return
+            task = asyncio.create_task(asyncio.to_thread(outage.reconnected))
+            _BACKGROUND.add(task)
+            task.add_done_callback(_BACKGROUND.discard)
+
         ch.on("reconnecting", outage.disconnected)
-        ch.on("reconnected", outage.reconnected)
+        ch.on("reconnected", lambda: (not loop.is_closed()) and loop.call_soon_threadsafe(_schedule_reconnected))
 
         async def _watch_outage():
-            while True:
+            while not control.stopping():
                 await asyncio.sleep(10)
-                outage.poll()
+                await asyncio.to_thread(outage.poll)
         asyncio.create_task(_watch_outage())
 
         async def _recover_close_cards():
@@ -5072,7 +5252,6 @@ def _run_bot(bot_name=None):
                 agy_auto_continue.clear_bridge_capability(STATE_DIR, bname)
         asyncio.create_task(_watch_agy_auto_continue())
 
-        wake = asyncio.Event()
         ch.bind_inbox(wake)
         await ch.start_background(timeout=None)
         asyncio.create_task(_recover_close_cards())

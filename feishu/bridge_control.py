@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import threading
 import time
 import uuid
 
@@ -14,6 +15,7 @@ CONTRACT = 'bridge-control-v1'
 STOP_GRACE_SECONDS = 3            # 空闲的桥 0.5 秒内自行退出；超过这个时间直接结束进程
 ALERT_AFTER_SECONDS = 60          # 断开超过这么久才告诉主人（短暂抖动只进日志）
 ALERT_WINDOW_SECONDS = 1800       # 全机每 30 分钟最多一次断开提醒
+CATCHUP_MIN_OUTAGE_SECONDS = 30
 STATE_LABELS = {'starting': '启动中', 'reconnecting': '重连飞书中', 'ready': '空闲',
                 'handling': '正在处理消息', 'draining': '退出中', 'failed': '已失败', 'stopped': '已停止'}
 
@@ -88,13 +90,14 @@ def stop_bridges(state_dir, pids, kill, *, grace=STOP_GRACE_SECONDS, report=prin
         mark_stopped(state_dir, pid)
 
 
-def claim_outage_alert(state_dir, *, window=ALERT_WINDOW_SECONDS, clock=time.time):
+def claim_outage_alert(state_dir, *, window=ALERT_WINDOW_SECONDS, clock=time.time, owner=None):
     """全机单发：整台机器 window 秒内只有第一个抢到的桥能发断开提醒（10 个 bot 同时断网只发一条）。"""
     now, root = clock(), Path(state_dir)
     for old in root.glob('bridge-outage-alert-*.lock'):
-        try:  # 刚被别的桥建出、还没写入时间的空文件按文件时间算，不误删
-            text = old.read_text(encoding='utf-8').strip()
-            claimed_at = float(text) if text else old.stat().st_mtime
+        try:
+            lines = old.read_text(encoding='utf-8').splitlines()
+            first = lines[0].strip() if lines else ''
+            claimed_at = float(first) if first else old.stat().st_mtime
         except (OSError, ValueError):
             claimed_at = 0
         if now - claimed_at < window:
@@ -103,13 +106,30 @@ def claim_outage_alert(state_dir, *, window=ALERT_WINDOW_SECONDS, clock=time.tim
             old.unlink()
         except OSError:
             pass
-    try:  # O_EXCL：同一时刻多个桥一起抢，只有一个能建成
+    try:
         fd = os.open(root / f'bridge-outage-alert-{int(now // window)}.lock', os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         return False
     with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-        handle.write(str(now))
+        handle.write(f'{now}\n{owner}' if owner else str(now))
     return True
+
+
+def release_outage_alert(state_dir, *, owner=None):
+    root = Path(state_dir)
+    released = False
+    for lock in root.glob('bridge-outage-alert-*.lock'):
+        try:
+            if owner is not None:
+                lines = lock.read_text(encoding='utf-8').splitlines()
+                lock_owner = lines[1].strip() if len(lines) > 1 else ''
+                if lock_owner != str(owner):
+                    continue
+            lock.unlink()
+            released = True
+        except OSError:
+            pass
+    return released
 
 
 class OutageAlert:
@@ -120,33 +140,70 @@ class OutageAlert:
     恢复后由同一个桥再说一次；每次重试都不发消息。
     """
 
-    def __init__(self, tell, report, *, claim=lambda: True, alert_after=ALERT_AFTER_SECONDS, clock=time.time):
+    def __init__(self, tell, report, *, claim=lambda: True, release=None,
+                 on_reconnected=None, catchup_after=CATCHUP_MIN_OUTAGE_SECONDS,
+                 alert_after=ALERT_AFTER_SECONDS, clock=time.time):
         self.tell, self.report, self.claim = tell, report, claim
+        self.release, self.on_reconnected = release, on_reconnected
+        self.catchup_after = catchup_after
         self.alert_after, self.clock = alert_after, clock
         self.since, self.decided, self.told = None, False, False
+        self._lock = threading.Lock()
 
     def disconnected(self):
-        if self.since is None:
+        with self._lock:
+            if self.since is not None:
+                return
             self.since = self.clock()
-            self.report('⚠️ 与飞书的长连接断开，SDK 正在自动重连')
+        self.report('⚠️ 与飞书的长连接断开，SDK 正在自动重连')
 
     def reconnected(self):
-        since, told = self.since, self.told
-        self.since, self.decided, self.told = None, False, False
+        with self._lock:
+            since, told = self.since, self.told
+            self.since, self.decided, self.told = None, False, False
         if since is None:
-            return
-        gap = self.clock() - since
+            return None
+        now = self.clock()
+        gap = now - since
         label = f'{int(gap)} 秒' if gap < 60 else f'约 {round(gap / 60)} 分钟'
         self.report(f'✅ 已重新连上飞书（断开 {label}）')
+        recovery_text = f'✅ 已重新连上飞书（断开{label}）。断开期间发的消息如果没看到 👍，请重发一次。'
         if told:
-            self.tell(f'✅ 已重新连上飞书（断开{label}）。断开期间发的消息如果没看到 👍，请重发一次。')
+            self.tell(recovery_text)
+        elif gap >= self.alert_after and self.claim():
+            try:
+                result = self.tell(recovery_text)
+            except Exception:
+                if callable(self.release):
+                    self.release()
+                raise
+            if result is False and callable(self.release):
+                self.release()
+        if callable(self.on_reconnected) and gap >= self.catchup_after:
+            self.on_reconnected(since, now, gap)
+        return gap
 
     def poll(self):
-        if self.since is None or self.decided or self.clock() - self.since < self.alert_after:
-            return
-        self.decided = True
+        with self._lock:
+            if self.since is None or self.decided or self.clock() - self.since < self.alert_after:
+                return
+            self.decided = True
         if self.claim():
-            self.told = True
-            self.tell('⚠️ 本机桥和飞书断开超过 1 分钟，正在自动重连；恢复后再说一次。多个 bot 同时断开只发这一条。')
+            with self._lock:
+                if self.since is not None:
+                    self.told = True
+            try:
+                result = self.tell('⚠️ 本机桥和飞书断开超过 1 分钟，正在自动重连；恢复后再说一次。多个 bot 同时断开只发这一条。')
+            except Exception:
+                with self._lock:
+                    self.told = False
+                if callable(self.release):
+                    self.release()
+                raise
+            if result is False:
+                with self._lock:
+                    self.told = False
+                if callable(self.release):
+                    self.release()
         else:
             self.report('断开超过 1 分钟；30 分钟内已有桥提醒过主人，不重复发')
