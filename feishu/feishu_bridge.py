@@ -816,7 +816,7 @@ def _load_turn_route(bot_name):
 # ⚠️ 路径段【允许含空格】——真实形态就是 `C:/Program Files/Git/close`（Git 默认装在 Program Files）。
 # 用 [^/\\]+ 而不是 [^/\\\s]+：后者遇到 "Program Files" 的空格直接不匹配（2026-08-03 被单测抓到）。
 _MANGLED_SLASH_RE = re.compile(
-    r"^[A-Za-z]:[/\\](?:[^/\\]+[/\\])*(close|clear|cd|account|acc|new|stop|screen|help|effort)(?=\s|$)")
+    r"^[A-Za-z]:[/\\](?:[^/\\]+[/\\])*(close|clear|cd|account|acc|new|stop|screen|help|effort|model)(?=\s|$)")
 
 
 def _unmangle_slash(text):
@@ -3889,6 +3889,103 @@ def _run_bot(bot_name=None):
             _acc = agent_runtime.current_account(bot)
             await respond(chat_id, f"📂 已选目录 `{target_dir}`（账号 `{_acc}`）· **会话还没起** —— 发下一条正式消息（你的提示词）我就在这儿起会话。")
 
+        async def _apply_model_selection(chat_id, runtime, profile, profile_home, selection, *, scope, alive, rec, respond=reply):
+            import model_catalog
+            model = selection["model"]
+            effort = selection.get("effort")
+            family_id = selection.get("family_id") or model
+            display = selection.get("display_name") or model
+            eff_text = f" / {effort}" if effort else ""
+            if scope == "global":
+                try:
+                    await asyncio.to_thread(
+                        model_catalog.save_global_default,
+                        runtime,
+                        profile_home,
+                        model=model,
+                        effort=effort,
+                        display_name=display,
+                    )
+                    await asyncio.to_thread(model_catalog.clear_bot_override, STATE_DIR, bot["name"])
+                except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                    await respond(chat_id, f"⛔ 全局默认保存失败：{exc}")
+                    return
+                saved_label = (
+                    f"🎛️ 已保存 profile `{profile}`（{runtime}）全局默认：`{display}`{eff_text}。"
+                    "同账号新建会话都会继承此默认值。"
+                )
+                if runtime == "codex" and alive and effort:
+                    ready = codex_startup.read_state(STATE_DIR / f"bridge-codex-app-ready-{bot['name']}.json")
+                    if (ready.get("effort_control") and ready.get("profile") == profile
+                            and codex_startup.process_alive(ready.get("worker_pid"))):
+                        import bridge_effort_control
+                        activity = await asyncio.to_thread(bridge_activity.read_activity, STATE_DIR, bot)
+                        if activity.get("state") == "idle":
+                            screen = await asyncio.to_thread(read_screen, rec["pty"], None)
+                            if any("› Ask Codex to do anything" in line for line in screen.splitlines()[-20:]):
+                                try:
+                                    verification = await asyncio.to_thread(
+                                        bridge_effort_control.switch_current,
+                                        model=model, effort=effort, profile_home=profile_home,
+                                        read_screen=lambda: read_screen(rec["pty"], None),
+                                        send=lambda value: wmux("send", rec["pty"], value, "--allow-ws", rec["workspace_id"]),
+                                        key=lambda value: wmux("key", rec["pty"], value, "--allow-ws", rec["workspace_id"]),
+                                        allow_model_change=True,
+                                    )
+                                    await respond(
+                                        chat_id,
+                                        saved_label
+                                        + f" ✅ 当前会话也已热切为 `{model}` / `{effort}`"
+                                        + f"（切换前 `{verification['before'][0]}` / `{verification['before'][1]}`，底栏与 /status 已核对）。",
+                                    )
+                                    return
+                                except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                                    await respond(chat_id, saved_label + f" 当前会话热切未通过核验：{exc}；已保留原运行态，下次 /close + /new 生效。")
+                                    return
+                if not alive:
+                    await respond(chat_id, saved_label + " 当前无运行中会话，下次冷启动立即生效。")
+                    return
+                await respond(chat_id, saved_label + " 当前运行中会话保持原状态未打断，下次 /close + /new 后生效。")
+                return
+
+            try:
+                await asyncio.to_thread(
+                    model_catalog.save_bot_override,
+                    STATE_DIR,
+                    bot["name"],
+                    runtime=runtime,
+                    profile=profile,
+                    model=model,
+                    effort=effort,
+                    family_id=family_id,
+                    display_name=display,
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                await respond(chat_id, f"⛔ 单 bot 模型配置保存失败：{exc}")
+                return
+            saved_label = (
+                f"🎛️ 已保存单 bot 隔离配置（`{bot['name']}` · {runtime} / `{profile}`）：`{display}`{eff_text}（未改动全局默认）。"
+            )
+            if runtime == "claude" and alive:
+                await asyncio.to_thread(wmux, "send", rec["pty"], f"/model {model}", "--allow-ws", rec["workspace_id"])
+                await asyncio.to_thread(wmux, "enter", rec["pty"], "--allow-ws", rec["workspace_id"])
+                if effort:
+                    await asyncio.sleep(0.3)
+                    await asyncio.to_thread(wmux, "send", rec["pty"], f"/effort {effort}", "--allow-ws", rec["workspace_id"])
+                    await asyncio.to_thread(wmux, "enter", rec["pty"], "--allow-ws", rec["workspace_id"])
+                await respond(chat_id, saved_label + " ⏎ 已向当前 Claude 会话转发原生切换命令（以 Claude 回显为准）。")
+                return
+            if not alive:
+                await respond(chat_id, saved_label + " 当前无运行中会话，下一条消息或 /new 启动时按此配置生效。")
+                return
+            live = None
+            try:
+                live = model_catalog.live_footer_for_runtime(runtime, await asyncio.to_thread(read_screen, rec["pty"], None))
+            except RuntimeError:
+                live = None
+            live_note = f"（当前底栏仍为 `{live[0]}` / `{live[1]}`）" if live else ""
+            await respond(chat_id, saved_label + f" 当前运行中会话保持原状态未打断{live_note}，下次 /close + /new 后生效。")
+
         async def handle_slash(chat_id, text, sender=None, from_group=False, arrived=None, inbound_id=None,
                                created=None, verified_peer=None, verified_app=None, reply=reply):
             cmd = text.split()[0].lower()
@@ -3939,85 +4036,216 @@ def _run_bot(bot_name=None):
                 await reply(chat_id, md="```\n" + shot[-1500:] + "\n```"); return
             if cmd == "/delivery":
                 await reply(chat_id, _inbox_status_text(durable_inbox)); return
-            if cmd == "/effort":
-                import bridge_effort
+            if cmd in ("/model", "/effort"):
+                import model_catalog
                 runtime = agent_runtime.runtime_name(bot)
-                if runtime == "kimi":
-                    await reply(chat_id, "⛔ 当前 Kimi 会话没有经 Link16 验证的逐回合 effort 切换接口；没有修改配置。"); return
-                if (runtime == "codex" and arg and from_group
-                        and sender not in ALLOWED_OPEN_IDS and sender != load_owner(bot["name"])):
-                    await reply(chat_id, "⛔ 只有主人能保存 profile 默认 effort；智能体临时选档请用 bridge_effort_cli.py。"); return
-                if not arg:
-                    if runtime == "codex":
-                        profile = agent_runtime.current_account(bot)
-                        try:
-                            state = await asyncio.to_thread(
-                                bridge_effort.status, STATE_DIR, bot["name"], profile,
-                                agent_runtime.profile_spec(profile).home_path)
-                        except (OSError, ValueError) as exc:
-                            await reply(chat_id, f"⛔ effort 状态读取失败：{exc}"); return
-                        live_label = "当前没有运行中的 Codex 会话"
-                        if alive:
-                            import bridge_effort_control
-                            live = bridge_effort_control.live_footer(await asyncio.to_thread(read_screen, rec["pty"], None))
-                            live_label = (f"底栏实时状态：{live[0]} / {live[1]}" if live
-                                          else "底栏实时状态暂未读到，不能确认当前档位")
-                        pending = state.get("pending")
-                        temporary = f"；另有一次性 {pending['effort']} 等待指定新回合" if pending else ""
-                        effort_receipt = state.get("receipt")
-                        proof = (f"；最近接受请求的 effort：{effort_receipt['effort']}（不代表当前默认）"
-                                 if effort_receipt else "")
-                        await reply(chat_id, f"🧠 profile {profile} 的新会话默认："
-                                             f"{state['model']} / {state['effort'] or '模型默认'}；"
-                                             f"{live_label}{temporary}{proof}。"
-                                             "用 /effort medium、high、extra high 保存同一 profile 的新会话默认；"
-                                             "其他已运行会话不会自动切换。"); return
-                    await reply(chat_id, "🧠 Claude 会话使用原生 /effort <档位>；例如 /effort medium 或 /effort xhigh。"); return
-                try:
-                    level = bridge_effort.normalize(arg)
-                except ValueError as exc:
-                    await reply(chat_id, f"❓ {exc}"); return
-                if runtime == "claude":
-                    if not alive:
-                        await reply(chat_id, "🛌 当前没有 Claude 会话；先发句话起会话，再发 /effort <档位>。"); return
-                    await asyncio.to_thread(wmux, "send", rec["pty"], f"/effort {level}", "--allow-ws", rec["workspace_id"])
-                    await asyncio.to_thread(wmux, "enter", rec["pty"], "--allow-ws", rec["workspace_id"])
-                    await reply(chat_id, f"⏎ 已把 /effort {level} 转给 Claude 原生命令；以 Claude 回显为准。"); return
                 profile = agent_runtime.current_account(bot)
                 profile_home = agent_runtime.profile_spec(profile).home_path
+                parsed_cmd = model_catalog.parse_command_args(arg)
+                scope = parsed_cmd["scope"]
+                tokens = parsed_cmd["tokens"]
+                if cmd == "/effort" and runtime == "kimi":
+                    await reply(chat_id, "⛔ 当前 Kimi 会话没有经 Link16 验证的 effort 切换接口；没有修改配置。")
+                    return
+                if (scope == "global" and from_group
+                        and sender not in ALLOWED_OPEN_IDS and sender != load_owner(bot["name"])
+                        and not (verified_peer and verified_app)):
+                    await reply(chat_id, "⛔ 只有主人或已认证 0 号位能修改全局默认（--global）；单 bot 隔离请去掉 --global。")
+                    return
+                if parsed_cmd["reset"]:
+                    await asyncio.to_thread(model_catalog.clear_bot_override, STATE_DIR, bot["name"])
+                    await asyncio.to_thread(model_catalog.clear_pending, STATE_DIR, bot["name"])
+                    await reply(chat_id, f"♻️ 已清除 `{bot['name']}` 的单 bot 模型覆盖，恢复继承 profile `{profile}` 默认。")
+                    return
                 try:
-                    saved = await asyncio.to_thread(bridge_effort.save_default, profile_home, level)
-                except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
-                    await reply(chat_id, f"⛔ 默认 effort 保存未通过核验：{exc}"); return
-                model = saved["model"]
-                saved_label = (f"🧠 已保存 profile {profile} 的新会话默认：{model} / {level}。"
-                               "同一 profile 的 /new 和其他终端新建会话都会继承最新保存值。")
-                if not alive:
-                    await reply(chat_id, saved_label + " 当前没有运行中的会话。"); return
-                ready = codex_startup.read_state(STATE_DIR / f"bridge-codex-app-ready-{bot['name']}.json")
-                if not (ready.get("effort_control") and ready.get("profile") == profile
-                        and codex_startup.process_alive(ready.get("worker_pid"))):
-                    await reply(chat_id, saved_label + " 当前会话无法核验切换能力，保留原状态。"); return
-                import bridge_effort_control
-                activity = await asyncio.to_thread(bridge_activity.read_activity, STATE_DIR, bot)
-                if activity.get("state") != "idle":
-                    await reply(chat_id, saved_label + " 当前回合未确认空闲，本回合未切换。"); return
-                screen = await asyncio.to_thread(read_screen, rec["pty"], None)
-                if not any("› Ask Codex to do anything" in line for line in screen.splitlines()[-20:]):
-                    await reply(chat_id, saved_label + " 当前会话正在执行或有未提交输入，本回合未切换。"); return
-                try:
-                    verification = await asyncio.to_thread(
-                        bridge_effort_control.switch_current,
-                        model=model, effort=level, profile_home=profile_home,
-                        read_screen=lambda: read_screen(rec["pty"], None),
-                        send=lambda value: wmux("send", rec["pty"], value, "--allow-ws", rec["workspace_id"]),
-                        key=lambda value: wmux("key", rec["pty"], value, "--allow-ws", rec["workspace_id"]),
+                    catalog = await asyncio.to_thread(model_catalog.fetch_catalog, runtime, profile_home)
+                except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                    await reply(chat_id, f"⛔ 实时模型目录读取失败：{exc}")
+                    return
+                override = await asyncio.to_thread(
+                    model_catalog.load_bot_override, STATE_DIR, bot["name"], runtime=runtime, profile=profile,
+                )
+                live = None
+                if alive:
+                    try:
+                        live = model_catalog.live_footer_for_runtime(
+                            runtime, await asyncio.to_thread(read_screen, rec["pty"], None),
+                        )
+                    except RuntimeError:
+                        live = None
+                cur_model, cur_effort, cur_scope = model_catalog.current_effective_model(catalog, override)
+                if parsed_cmd["json"] and not tokens:
+                    payload = {
+                        "ok": True,
+                        "bot": bot["name"],
+                        "runtime": runtime,
+                        "profile": profile,
+                        "current_model": cur_model,
+                        "current_effort": cur_effort,
+                        "current_scope": cur_scope,
+                        "live": list(live) if live else None,
+                        "alive": alive,
+                        "models": catalog["models"],
+                    }
+                    await reply(chat_id, md="```json\n" + json.dumps(payload, ensure_ascii=False, indent=2) + "\n```")
+                    return
+                if cmd == "/model" and not tokens:
+                    await asyncio.to_thread(
+                        model_catalog.save_pending,
+                        STATE_DIR,
+                        bot["name"],
+                        {
+                            "mode": "model",
+                            "scope": scope,
+                            "chat_id": chat_id,
+                            "sender": sender,
+                            "runtime": runtime,
+                            "profile": profile,
+                            "catalog": catalog,
+                        },
                     )
-                except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
-                    await reply(chat_id, saved_label + f" 当前会话切换未通过核验：{exc}；不报切换完成。"); return
-                await reply(chat_id, saved_label + f" ✅ 当前会话也已切换为 {model} / {level}；"
-                                     "切换回显、选择器、底栏与实时 /status 均已核对。"
-                                     f"切换前为 {verification['before'][0]} / {verification['before'][1]}。"); return
+                    await reply(
+                        chat_id,
+                        md=model_catalog.format_model_menu(
+                            bot=bot["name"], profile=profile, catalog=catalog,
+                            override=override, live=live, scope=scope,
+                        ),
+                    )
+                    return
+                if cmd == "/effort" and not tokens:
+                    entry, _ = model_catalog._find_model_entry(catalog, cur_model)
+                    if entry is None:
+                        await reply(
+                            chat_id,
+                            md=f"❓ 当前模型 `{cur_model or '未知'}` 未在动态目录中定位，请先发 `/model` 选择模型。\n\n"
+                               + model_catalog.format_model_menu(
+                                   bot=bot["name"], profile=profile, catalog=catalog,
+                                   override=override, live=live, scope=scope,
+                               ),
+                        )
+                        return
+                    if not entry.get("efforts"):
+                        await reply(chat_id, f"ℹ️ 当前模型 **{entry['display_name']}** 不支持自定义 effort 档位；如需更换模型请发 `/model`。")
+                        return
+                    await asyncio.to_thread(
+                        model_catalog.save_pending,
+                        STATE_DIR,
+                        bot["name"],
+                        {
+                            "mode": "effort_for_model",
+                            "model_index": entry["index"],
+                            "scope": scope,
+                            "chat_id": chat_id,
+                            "sender": sender,
+                            "runtime": runtime,
+                            "profile": profile,
+                            "catalog": catalog,
+                        },
+                    )
+                    await reply(
+                        chat_id,
+                        md=model_catalog.format_effort_menu(
+                            bot=bot["name"], profile=profile, entry=entry,
+                            current_effort=cur_effort, live=live, scope=scope,
+                        ),
+                    )
+                    return
+                if cmd == "/effort":
+                    try:
+                        selection = model_catalog.resolve_effort_only(catalog, cur_model, parsed_cmd["text"])
+                    except model_catalog.SelectionError as exc:
+                        entry, _ = model_catalog._find_model_entry(catalog, cur_model)
+                        if entry and entry.get("efforts"):
+                            await asyncio.to_thread(
+                                model_catalog.save_pending,
+                                STATE_DIR,
+                                bot["name"],
+                                {
+                                    "mode": "effort_for_model",
+                                    "model_index": entry["index"],
+                                    "scope": scope,
+                                    "chat_id": chat_id,
+                                    "sender": sender,
+                                    "runtime": runtime,
+                                    "profile": profile,
+                                    "catalog": catalog,
+                                },
+                            )
+                            await reply(
+                                chat_id,
+                                md=f"❓ {exc}\n\n" + model_catalog.format_effort_menu(
+                                    bot=bot["name"], profile=profile, entry=entry,
+                                    current_effort=cur_effort, live=live, scope=scope,
+                                ),
+                            )
+                            return
+                        await reply(chat_id, f"❓ {exc}")
+                        return
+                    await asyncio.to_thread(model_catalog.clear_pending, STATE_DIR, bot["name"])
+                    await _apply_model_selection(
+                        chat_id, runtime, profile, profile_home, selection,
+                        scope=scope, alive=alive, rec=rec, respond=reply,
+                    )
+                    return
+                try:
+                    selection = model_catalog.resolve_command_tokens(
+                        catalog, tokens, allow_partial=not verified_peer
+                    )
+                except model_catalog.SelectionError as exc:
+                    await asyncio.to_thread(
+                        model_catalog.save_pending,
+                        STATE_DIR,
+                        bot["name"],
+                        {
+                            "mode": "model",
+                            "scope": scope,
+                            "chat_id": chat_id,
+                            "sender": sender,
+                            "runtime": runtime,
+                            "profile": profile,
+                            "catalog": catalog,
+                        },
+                    )
+                    await reply(
+                        chat_id,
+                        md=f"❓ {exc}\n\n" + model_catalog.format_model_menu(
+                            bot=bot["name"], profile=profile, catalog=catalog,
+                            override=override, live=live, scope=scope,
+                        ),
+                    )
+                    return
+                if not selection.get("complete"):
+                    entry = selection["model_entry"]
+                    await asyncio.to_thread(
+                        model_catalog.save_pending,
+                        STATE_DIR,
+                        bot["name"],
+                        {
+                            "mode": "effort_for_model",
+                            "model_index": entry["index"],
+                            "scope": scope,
+                            "chat_id": chat_id,
+                            "sender": sender,
+                            "runtime": runtime,
+                            "profile": profile,
+                            "catalog": catalog,
+                        },
+                    )
+                    await reply(
+                        chat_id,
+                        md=model_catalog.format_effort_menu(
+                            bot=bot["name"], profile=profile, entry=entry,
+                            current_effort=cur_effort if cur_model == entry["id"] else None,
+                            live=live, scope=scope,
+                        ),
+                    )
+                    return
+                await asyncio.to_thread(model_catalog.clear_pending, STATE_DIR, bot["name"])
+                await _apply_model_selection(
+                    chat_id, runtime, profile, profile_home, selection,
+                    scope=scope, alive=alive, rec=rec, respond=reply,
+                )
+                return
             if cmd == "/clear":
                 durable_inbox.cancel_before(inbound_id)
                 bridge_outbox.pending_clear(str(STATE_DIR), bot["name"])   # 控制命令=撤销投递契约→清账（§2.13·防 doctor 误判重投）
@@ -4338,7 +4566,8 @@ def _run_bot(bot_name=None):
                     "· 💡 `/cd` 选目录、`/account` 选账号都【只是选·可叠加·互不清除】——**发你下一条正式消息时才真正起会话**（在选好的目录+账号冷启）\n"
                     "· `/clear` — 清空当前会话上下文\n"
                     "· `/screen` — 看现场\n"
-                    "· `/effort medium|high|xhigh` — 保存当前 profile 的新会话默认；当前会话空闲时也切换，其他运行中会话保持原档位\n"
+                    "· `/model [名称|编号] [档位] [--global|--reset]` — 实时拉取当前平台可用模型与 effort 档位；无参发编号菜单（支持 `1 3`、`1.3` 或分步选）；默认仅隔离当前 bot，加 `--global` 写 profile 默认\n"
+                    "· `/effort [档位|编号] [--global]` — 调整当前模型 effort 档位（无参发编号菜单；按当前平台模型动态校验）\n"
                     "· `/stop` — 打断当前任务（顺手清空输入框）\n"
                     "· `/close` — 关会话（顺手把临时切的账号切回名册默认）\n"
                     "· `/handoff [profile]`（=`/交接`）— **`/close` 的进阶版**：关掉当前会话 → 开一个**全新 context**\n"
@@ -4652,6 +4881,75 @@ def _run_bot(bot_name=None):
                                        arrived=arrived_at, inbound_id=msg.id,
                                        created=bridge_inbound.event_ts(getattr(msg, "create_time", None), 0.0))
                     return
+                import model_catalog
+                _mp = await asyncio.to_thread(
+                    model_catalog.load_pending, STATE_DIR, bot["name"], chat_id=msg.chat_id, sender=sender,
+                )
+                if _mp:
+                    _picked = model_catalog.parse_picker_reply(text)
+                    if _picked is None:
+                        await asyncio.to_thread(model_catalog.clear_pending, STATE_DIR, bot["name"])
+                    else:
+                        durable_inbox.boundary(msg.id)
+                        _kind, _a, _b = _picked
+                        if _kind == "cancel":
+                            await asyncio.to_thread(model_catalog.clear_pending, STATE_DIR, bot["name"])
+                            await reply(msg.chat_id, "❎ 已取消模型/档位选择。")
+                            return
+                        _p_runtime = _mp.get("runtime") or agent_runtime.runtime_name(bot)
+                        _p_profile = _mp.get("profile") or agent_runtime.current_account(bot)
+                        _p_home = agent_runtime.profile_spec(_p_profile).home_path
+                        _p_scope = _mp.get("scope") or "bot"
+                        _p_cat = _mp.get("catalog") or {}
+                        _p_mode = _mp.get("mode") or "model"
+                        try:
+                            if _p_mode == "effort_for_model" and _kind == "single":
+                                _sel = model_catalog.resolve_selection(
+                                    _p_cat, str(_mp.get("model_index") or ""), str(_a), allow_partial=False,
+                                )
+                            elif _kind == "pair":
+                                _sel = model_catalog.resolve_selection(
+                                    _p_cat, str(_a), str(_b), allow_partial=False,
+                                )
+                            else:
+                                _sel = model_catalog.resolve_selection(
+                                    _p_cat, str(_a), None, allow_partial=True,
+                                )
+                        except model_catalog.SelectionError as _exc:
+                            await reply(msg.chat_id, f"❓ {_exc}；请重新回复合法编号，或回 `0` 取消。")
+                            return
+                        if not _sel.get("complete"):
+                            _entry = _sel["model_entry"]
+                            await asyncio.to_thread(
+                                model_catalog.save_pending,
+                                STATE_DIR,
+                                bot["name"],
+                                {
+                                    "mode": "effort_for_model",
+                                    "model_index": _entry["index"],
+                                    "scope": _p_scope,
+                                    "chat_id": msg.chat_id,
+                                    "sender": sender,
+                                    "runtime": _p_runtime,
+                                    "profile": _p_profile,
+                                    "catalog": _p_cat,
+                                },
+                            )
+                            await reply(
+                                msg.chat_id,
+                                md=model_catalog.format_effort_menu(
+                                    bot=bot["name"], profile=_p_profile, entry=_entry, scope=_p_scope,
+                                ),
+                            )
+                            return
+                        await asyncio.to_thread(model_catalog.clear_pending, STATE_DIR, bot["name"])
+                        _rec = load_session(bot["name"])
+                        _alive = bool(_rec and _rec.get("pty") and await asyncio.to_thread(wmux_session.pty_alive, _rec["pty"]))
+                        await _apply_model_selection(
+                            msg.chat_id, _p_runtime, _p_profile, _p_home, _sel,
+                            scope=_p_scope, alive=_alive, rec=_rec, respond=reply,
+                        )
+                        return
                 # /cd 编号待选：上条 `/cd` 列了编号清单 → 本条若是纯数字就切目录；非数字=改主意，清掉待选照常处理
                 _cdp = await asyncio.to_thread(load_cd_pending, bot["name"])
                 if _cdp:

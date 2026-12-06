@@ -578,9 +578,11 @@ def run(args):
                 previous_exit = None
                 while True:
                     started = time.monotonic()
+                    import model_catalog
+                    kimi_model_args = model_catalog.bot_launch_args(state_dir, args.bot, "kimi", profile.name)
                     command = agent_runtime.standalone_worker_cmd(
                         profile.name,
-                        provider_args=(["--session", binding["session"]] if binding else []),
+                        provider_args=kimi_model_args + (["--session", binding["session"]] if binding else []),
                         extra_env={
                             "FEISHU_BRIDGE_SESSION": args.bot,
                             "FEISHU_BRIDGE_OUTBOX_DIR": str(state_dir),

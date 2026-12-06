@@ -778,6 +778,102 @@ def switch_target(sender: str, target: str, account: str, *,
     return res
 
 
+def parse_models_reply(body: str) -> dict | None:
+    text = _strip_envelope(body or "").strip()
+    if not text:
+        return None
+    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
+    candidate = fenced.group(1) if fenced else text
+    if not candidate.startswith("{"):
+        start = candidate.find("{")
+        end = candidate.rfind("}")
+        if start >= 0 and end > start:
+            candidate = candidate[start : end + 1]
+    try:
+        parsed = json.loads(candidate)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def models_target(
+    sender: str,
+    target: str,
+    *,
+    raw_json: bool = True,
+    proactive: bool = False,
+    cmd_timeout: float = DEFAULT_CMD_TIMEOUT,
+) -> dict:
+    meta = _resolve_target_meta(target)
+    cmd = "/model --json" if raw_json else "/model"
+    res = run_sequence(sender, target, [cmd], proactive=proactive, cmd_timeout=cmd_timeout)
+    out = {
+        "ok": res["ok"],
+        "target": target,
+        "resolved_target": meta["canonical"],
+        "elapsed_sec": res["elapsed_sec"],
+        "steps": res["steps"],
+    }
+    if not res["ok"]:
+        out["failed_step"] = res.get("failed_step")
+        out["reason"] = res.get("reason")
+        return out
+    reply_text = res["steps"][-1].get("reply") or ""
+    if raw_json:
+        catalog = parse_models_reply(reply_text)
+        if catalog is not None:
+            out["catalog"] = catalog
+    return out
+
+
+def set_model_target(
+    sender: str,
+    target: str,
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+    is_global: bool = False,
+    reset: bool = False,
+    if_idle: bool = False,
+    proactive: bool = False,
+    cmd_timeout: float = DEFAULT_CMD_TIMEOUT,
+) -> dict:
+    model_val = str(model or "").strip()
+    effort_val = str(effort or "").strip()
+    if not reset and not model_val and not effort_val:
+        raise ValueError("必须指定 --model、--effort 或 --reset 之一")
+    if if_idle:
+        pre = run_sequence(sender, target, ["/screen"], proactive=proactive, cmd_timeout=cmd_timeout)
+        if not pre["ok"]:
+            return pre
+        scr = parse_screen_reply(pre["steps"][0]["reply"])
+        if scr["session_state"] == "busy":
+            return {
+                "ok": False,
+                "target": target,
+                "failed_step": "/screen",
+                "reason": "目标会话当前正在运行任务（--if-idle 已中止，未改动模型或档位）",
+                "session_state": "busy",
+                "steps": pre["steps"],
+                "elapsed_sec": pre["elapsed_sec"],
+            }
+    if reset:
+        cmd = "/model --reset"
+    elif model_val:
+        parts = ["/model", model_val]
+        if effort_val:
+            parts.append(effort_val)
+        if is_global:
+            parts.append("--global")
+        cmd = " ".join(parts)
+    else:
+        parts = ["/effort", effort_val]
+        if is_global:
+            parts.append("--global")
+        cmd = " ".join(parts)
+    return run_sequence(sender, target, [cmd], proactive=proactive, cmd_timeout=cmd_timeout)
+
+
 def _expand_targets(raw_targets: list[str]) -> list[str]:
     targets = []
     seen = set()
@@ -865,6 +961,15 @@ def _print_results(results: list[dict], as_json: bool) -> int:
                     extra += f" · {r.get('reason')}"
                 elif r.get("action_hint"):
                     extra += f" · {r.get('action_hint')}"
+            elif "catalog" in r and isinstance(r.get("catalog"), dict):
+                cat = r["catalog"]
+                cur_m = cat.get("current_model") or "—"
+                cur_e = cat.get("current_effort")
+                cur_lbl = f"{cur_m} ({cur_e})" if cur_e else str(cur_m)
+                extra = (
+                    f" · 平台={cat.get('runtime')}/{cat.get('profile')} · 当前={cur_lbl} "
+                    f"· 可选={len(cat.get('models') or [])}个"
+                )
             elif "current_account" in r:
                 extra = f" · 账号={r.get('current_account')} · 会话={r.get('session_state')}"
                 if r.get("fatal_error"):
@@ -927,6 +1032,26 @@ def main() -> int:
     sw.add_argument("--proactive", action="store_true")
     sw.add_argument("--json", action="store_true")
 
+    md = sub.add_parser("models", help="通过统一 /model 通道查询目标 bot 的动态可用模型、effort 档位与当前配置")
+    md.add_argument("--bot", default=None)
+    md.add_argument("--target", action="append", required=True, help="目标 bot（可多次或逗号分隔）")
+    md.add_argument("--raw-text", action="store_true", help="发送 /model 获取人类编号菜单而非 /model --json")
+    md.add_argument("--timeout", type=float, default=DEFAULT_CMD_TIMEOUT)
+    md.add_argument("--proactive", action="store_true")
+    md.add_argument("--json", action="store_true")
+
+    sm = sub.add_parser("set-model", help="通过统一 /model /effort 通道设置目标 bot 模型或 effort 档位（默认单 bot 隔离）")
+    sm.add_argument("--bot", default=None)
+    sm.add_argument("--target", action="append", required=True, help="目标 bot（可多次或逗号分隔）")
+    sm.add_argument("--model", default=None, help="目标模型名称、ID 或编号")
+    sm.add_argument("--effort", default=None, help="目标 effort 档位或编号")
+    sm.add_argument("--global", dest="is_global", action="store_true", help="显式写入该 profile 的全局默认")
+    sm.add_argument("--reset", action="store_true", help="清除该 bot 的单 bot 覆盖配置")
+    sm.add_argument("--if-idle", action="store_true", help="先 /screen 确认空闲才设置，正在跑任务则中止")
+    sm.add_argument("--timeout", type=float, default=DEFAULT_CMD_TIMEOUT)
+    sm.add_argument("--proactive", action="store_true")
+    sm.add_argument("--json", action="store_true")
+
     rn = sub.add_parser("run", help="执行任意有序命令链（每步验回执，失败即停，支持多目标并发）")
     rn.add_argument("--bot", default=None)
     rn.add_argument("--target", action="append", required=True, help="目标 bot（可多次或逗号分隔）")
@@ -969,6 +1094,19 @@ def main() -> int:
             proactive=args.proactive,
             cmd_timeout=args.timeout, new_timeout=args.new_timeout,
             hello_timeout=args.hello_timeout))
+        return _print_results(results, args.json)
+    if args.action == "models":
+        results = _run_many(targets, lambda t: models_target(
+            sender, t, raw_json=not args.raw_text,
+            proactive=args.proactive, cmd_timeout=args.timeout))
+        return _print_results(results, args.json)
+    if args.action == "set-model":
+        results = _run_many(targets, lambda t: set_model_target(
+            sender, t,
+            model=args.model, effort=args.effort,
+            is_global=args.is_global, reset=args.reset,
+            if_idle=args.if_idle,
+            proactive=args.proactive, cmd_timeout=args.timeout))
         return _print_results(results, args.json)
     if args.action == "run":
         results = _run_many(targets, lambda t: run_sequence(

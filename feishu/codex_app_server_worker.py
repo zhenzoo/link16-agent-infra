@@ -738,7 +738,11 @@ def run(args) -> int:
     log_path = state_dir / f"codex-app-server-{args.bot}.log"
     env = worker_environment(args.bot, args.codex_home, state_dir)
     import bridge_effort
-    model_args = agent_runtime.codex_saved_model_args(args.codex_home, cwd)
+    import model_catalog
+    model_args = (
+        agent_runtime.codex_saved_model_args(args.codex_home, cwd)
+        + model_catalog.bot_launch_args(state_dir, args.bot, "codex", profile_name)
+    )
     turn_effort = bridge_effort.TurnEffort(state_dir, args.bot, profile_name, startup_id)
     with open(log_path, "a", encoding="utf-8") as log:
         server = None

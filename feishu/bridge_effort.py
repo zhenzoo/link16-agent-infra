@@ -14,16 +14,48 @@ from bridge_injection import ProcessFileLock
 
 
 EFFORTS = frozenset({"medium", "high", "xhigh"})
+ALL_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 CONTRACT = "profile-default-v1"
 
 
-def normalize(value):
+def allowed_efforts(profile_home, model=None):
+    cache = Path(profile_home) / "models_cache.json"
+    if not cache.is_file():
+        return EFFORTS
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        models = data.get("models") or []
+    except (OSError, ValueError):
+        return EFFORTS
+    target = model
+    if not target:
+        try:
+            target = profile_defaults(profile_home)["model"]
+        except ValueError:
+            target = None
+    if target:
+        for item in models:
+            if isinstance(item, dict) and str(item.get("slug") or "").casefold() == str(target).casefold():
+                levels = {
+                    str(lv.get("effort") or "").strip().lower()
+                    for lv in (item.get("supported_reasoning_levels") or [])
+                    if isinstance(lv, dict) and lv.get("effort")
+                }
+                valid = levels & ALL_EFFORTS
+                if valid:
+                    return frozenset(valid)
+    return EFFORTS
+
+
+def normalize(value, allowed=None):
     value = str(value or "").strip().lower().replace("-", "").replace(" ", "")
     if value == "extrahigh":
         value = "xhigh"
-    if value in EFFORTS:
+    valid = frozenset(allowed) if allowed is not None else EFFORTS
+    if value in valid:
         return value
-    raise ValueError("档位只接受 medium、high、xhigh（也可写 x-high）")
+    labels = "、".join(sorted(valid))
+    raise ValueError(f"档位只接受 {labels}（xhigh 也可写 x-high）")
 
 
 def profile_defaults(profile_home):
@@ -42,13 +74,15 @@ def profile_model(profile_home):
     return profile_defaults(profile_home)["model"]
 
 
-def save_default(profile_home, effort):
+def save_default(profile_home, effort, *, model=None):
     """Human /effort saves the same key as the native picker; keep other keys."""
-    effort = normalize(effort)
+    effort = normalize(effort, allowed=allowed_efforts(profile_home, model=model))
     config = Path(profile_home) / "config.toml"
     with ProcessFileLock(config.with_name(".config.toml.link16-effort.lck")):
         original = config.read_text(encoding="utf-8")
         document = tomlkit.parse(original)
+        if model:
+            document["model"] = str(model).strip()
         if not isinstance(document.get("model"), str) or not document["model"].strip():
             raise ValueError("当前 Codex profile 未保存默认模型")
         document["model_reasoning_effort"] = effort
@@ -62,7 +96,7 @@ def save_default(profile_home, effort):
         finally:
             temporary.unlink(missing_ok=True)
         saved = profile_defaults(profile_home)
-        if saved["effort"] != effort:
+        if saved["effort"] != effort or (model and saved["model"] != str(model).strip()):
             raise RuntimeError("profile 默认设置已被另一终端更新；以最新保存为准")
         return saved
 
@@ -98,15 +132,15 @@ def selection_record(state_dir, bot, profile, startup_id, thread_id):
     if any(record.get(key) != value for key, value in (
             ("profile", profile), ("startup_id", startup_id), ("thread_id", thread_id))):
         return None
-    if not startup_id or not thread_id or record.get("effort") not in EFFORTS:
+    if not startup_id or not thread_id or record.get("effort") not in ALL_EFFORTS:
         raise ValueError("飞书桥临时 effort 状态无效")
     return record
 
 
-def select_next(state_dir, bot, profile, effort, *, message_id=None):
+def select_next(state_dir, bot, profile, effort, *, message_id=None, allowed=None):
     """Bind to the live worker and thread, never to a future /new."""
     import codex_startup
-    effort = normalize(effort)
+    effort = normalize(effort, allowed=allowed)
     ready = codex_startup.read_state(
         Path(state_dir) / f"bridge-codex-app-ready-{bot}.json")
     if (ready.get("profile") != profile or ready.get("effort_contract") != CONTRACT

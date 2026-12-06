@@ -11,7 +11,14 @@ from bridge_injection import ProcessFileLock
 _ROW = re.compile(r"^\s*(?P<selected>›)?\s*(?P<index>\d+)\.\s+(?P<label>.+)$")
 _STATUS = re.compile(r"\bModel:\s+(\S+)\s+\(reasoning\s+(low|medium|high|xhigh|max|ultra)\b")
 _FOOTER = re.compile(r"^\s*(\S+)\s+(low|medium|high|xhigh|max|ultra)\s+·\s+", re.MULTILINE)
-_EFFORT_LABELS = {"medium": "medium", "high": "high", "xhigh": "extra high"}
+_EFFORT_LABELS = {
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "extra high",
+    "max": "max",
+    "ultra": "ultra",
+}
 
 
 def _wait(read, predicate, *, timeout=8):
@@ -69,7 +76,7 @@ def _footer_matches(screen, model, effort):
     return bool(live and live[0].casefold() == model.casefold() and live[1] == effort)
 
 
-def switch_current(*, model, effort, profile_home, read_screen, send, key):
+def switch_current(*, model, effort, profile_home, read_screen, send, key, allow_model_change=False):
     """Drive /model, then verify picker, confirmation and live /status.
 
     This is a human selection: retain the native picker's profile-wide save.
@@ -77,7 +84,7 @@ def switch_current(*, model, effort, profile_home, read_screen, send, key):
     """
     config = Path(profile_home) / "config.toml"
     original = tomllib.loads(config.read_text(encoding="utf-8"))
-    if original.get("model") != model:
+    if not allow_model_change and original.get("model") != model:
         raise RuntimeError("profile 默认模型已变化；请重新读取后再切换")
     with ProcessFileLock(config.with_name(".config.toml.link16-effort-session.lck")):
         def read():

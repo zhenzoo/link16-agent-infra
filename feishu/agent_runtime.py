@@ -1222,6 +1222,12 @@ def worker_cmd(bot, project: Path, autopilot: Path, cwd=None, *, auto_update=Tru
         f"LINK16_AGENT_INFRA_ROOT={_q(infrastructure_env(project)['LINK16_AGENT_INFRA_ROOT'])} "
         + (f"{PROFILE_ENV}={_q(profile.name)} " if profile else "")
     )
+    import model_catalog
+    bot_model_args = (
+        model_catalog.bot_launch_args(autopilot, name, spec.name, profile.name)
+        if profile else []
+    )
+    bot_model_tail = "".join(" " + shlex.quote(arg) for arg in bot_model_args)
     if spec.name == "claude":
         hooks_json = (autopilot / "bridge-hooks.json").as_posix()
         config_dir = profile.home_path.as_posix()
@@ -1235,6 +1241,7 @@ def worker_cmd(bot, project: Path, autopilot: Path, cwd=None, *, auto_update=Tru
             + f"CLAUDE_CONFIG_DIR={_q(config_dir)} "
             + f"claude --dangerously-skip-permissions --settings {_q(hooks_json)}"
             + _claude_home_settings_args(profile, cwd)
+            + bot_model_tail
         )
     if spec.name in {"codex", "kimi", "agy"}:
         env = _unset_shell_env(BOT_LAUNCH_SCRUB_KEYS) + env
@@ -1255,6 +1262,7 @@ def worker_cmd(bot, project: Path, autopilot: Path, cwd=None, *, auto_update=Tru
             + "--dangerously-bypass-hook-trust --no-alt-screen "
             + f"-C {_q(cwd)}"
             + "".join(" " + shlex.quote(arg) for arg in codex_saved_model_args(codex_home, cwd))
+            + bot_model_tail
         )
     if spec.name == "kimi":
         worker = (project / "feishu" / "kimi_native_worker.py").as_posix()
@@ -1263,7 +1271,7 @@ def worker_cmd(bot, project: Path, autopilot: Path, cwd=None, *, auto_update=Tru
             + f"--state-dir {_q(autopilot.as_posix())}"
         )
     if spec.name == "agy":
-        return update + env + "GODEBUG=http2client=0 command agy --dangerously-skip-permissions"
+        return update + env + "GODEBUG=http2client=0 command agy --dangerously-skip-permissions" + bot_model_tail
     if spec.name == "custom" and isinstance(bot, dict) and bot.get("agent_cmd"):
         return env + str(bot["agent_cmd"]).format(
             cwd=cwd,
