@@ -111,6 +111,19 @@ def document_token(value):
     raise ValueError('需要飞书 docx 链接或 document token；wiki 链接先经 docio inspect 解析')
 
 
+def _feishu_auto_available():
+    try:
+        import send_as_user_web as web_send
+        binfo = web_send.discover_chrome_direct_browser()
+        return bool(
+            binfo.get('ok')
+            and binfo.get('type') == 'chrome'
+            and binfo.get('name') == web_send.PREFERRED_AUTO_BROWSER_NAME
+        )
+    except Exception:
+        return False
+
+
 def verify_publication(result, paths, out):
     """Verify every exact media binding on the actual document before delivery."""
     out.mkdir(parents=True, exist_ok=False)
@@ -118,13 +131,17 @@ def verify_publication(result, paths, out):
     items = result.get('items') or []
     if len(items) != len(paths):
         raise ValueError('发布回执的媒体数量与输入不一致')
+    use_auto = (result.get('public') is not True) and _feishu_auto_available()
     for i, (item, path) in enumerate(zip(items, paths)):
         target = out / f'item-{i+1:03d}'
-        proc = subprocess.run([sys.executable, str(ORCH/'verify_media_doc.py'),
-            '--url', result['url'], '--block-id', item['block_id'],
-            '--file-token', item['file_token'], '--media', str(path.resolve()),
-            '--out', str(target), '--mobile'], capture_output=True, text=True,
-            encoding='utf-8', errors='replace', timeout=300)
+        cmd = [sys.executable, str(ORCH/'verify_media_doc.py'),
+               '--url', result['url'], '--block-id', item['block_id'],
+               '--file-token', item['file_token'], '--media', str(path.resolve()),
+               '--out', str(target), '--mobile']
+        if use_auto:
+            cmd.append('--use-feishu-auto')
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              encoding='utf-8', errors='replace', timeout=300)
         report_path = target/'playback.json'
         report = json.loads(report_path.read_text(encoding='utf-8')) if report_path.exists() else {}
         if (proc.returncode != 0 or report.get('pass') is not True
