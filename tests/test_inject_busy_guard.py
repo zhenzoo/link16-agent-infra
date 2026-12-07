@@ -385,7 +385,7 @@ class InjectBusyGuardTest(unittest.TestCase):
         self.assertEqual(calls[2], ("enter", "pty", "--allow-ws", "ws"))
         self.assertIn(30, read_tails)
 
-    def test_resolve_wmux_rpc_prefers_repo_copy_over_stale_home_copy(self):
+    def test_resolve_wmux_rpc_always_uses_repo_copy_and_ignores_home_copy(self):
         import tempfile
         from pathlib import Path
         import bridge_env
@@ -404,7 +404,7 @@ class InjectBusyGuardTest(unittest.TestCase):
                  mock.patch.object(Path, "home", return_value=home):
                 self.assertEqual(bridge_env.resolve_wmux_rpc(root), repo_rpc)
                 repo_rpc.unlink()
-                self.assertEqual(bridge_env.resolve_wmux_rpc(root), stale_home)
+                self.assertEqual(bridge_env.resolve_wmux_rpc(root), repo_rpc)
             override = str(Path(tmp) / "custom-rpc.js")
             with mock.patch.dict(os.environ, {"WMUX_RPC_PATH": override}, clear=False), \
                  mock.patch.object(Path, "home", return_value=home):

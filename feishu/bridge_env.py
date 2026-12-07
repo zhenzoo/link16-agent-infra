@@ -235,13 +235,7 @@ def resolve_wmux_rpc(project_root):
     env = os.environ.get("WMUX_RPC_PATH")
     if env:
         return Path(env)
-    repo_copy = Path(project_root) / "wmux" / "wmux-rpc.js"
-    if repo_copy.is_file():
-        return repo_copy
-    home = Path.home() / "wmux-rpc.js"
-    if home.is_file():
-        return home
-    return repo_copy
+    return Path(project_root) / "wmux" / "wmux-rpc.js"
 
 
 # ─────────────────────────────────────────────────────────────────────────────

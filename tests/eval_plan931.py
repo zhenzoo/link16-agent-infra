@@ -195,7 +195,7 @@ def c3_roster(ctx):
     zombie = _roster_ptys(ctx.xhs / "_autopilot")
     if not live_ptys:
         return 0, "Link16 _state/ 下读不到任何 pty"
-    rpc = Path.home() / "wmux-rpc.js"
+    rpc = ctx.link16 / "wmux" / "wmux-rpc.js"
     if not rpc.exists():
         return 0, f"拿不到 wmux 拓扑做比对（{rpc} 不存在）—— 判据无法求值，按 0 计"
     code, out = _run(["node", str(rpc), "rpc", "workspace.list", "{}"], timeout=40)

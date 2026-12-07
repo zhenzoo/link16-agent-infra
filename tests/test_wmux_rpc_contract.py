@@ -171,14 +171,22 @@ const server = net.createServer((sock) => {
   });
 });
 server.listen(addr, () => {
+  const useStdin = process.env.FAKE_STDIN === "1";
+  const pasteArgs = [process.env.RPC, "paste", "daemon-test",
+    ...(useStdin ? ["--stdin"] : [process.env.PROMPT]),
+    "--allow-ws", "ws-test",
+    ...(process.env.FAKE_REPLACE === "1" ? ["--replace-draft"] : []),
+    ...(process.env.FAKE_WIN32 === "1" ? ["--win32-input"] : []),
+    ...(process.env.FAKE_CR === "1" ? ["--cr-paste"] : []),
+    ...(process.env.FAKE_CR_CHUNK ? ["--cr-chunk", process.env.FAKE_CR_CHUNK] : [])];
   const child = process.env.TEST_LAUNCHER ? spawn(process.env.TEST_PYTHON, ["-c",
     "import sys, os; sys.path.insert(0, os.environ['TEST_FEISHU']); import wmux_session as w; w.send_command('daemon-test', 'ws-test', os.environ['PROMPT'])"],
     {env: {...process.env, WMUX_SOCKET_PATH: addr, WMUX_AUTH_TOKEN: "tok", WMUX_RPC_PATH: process.env.RPC}}) :
-    spawn(process.execPath, [process.env.RPC, "paste", "daemon-test", process.env.PROMPT, "--allow-ws", "ws-test",
-    ...(process.env.FAKE_REPLACE === "1" ? ["--replace-draft"] : []),
-    ...(process.env.FAKE_WIN32 === "1" ? ["--win32-input"] : []),
-    ...(process.env.FAKE_CR === "1" ? ["--cr-paste"] : [])],
+    spawn(process.execPath, pasteArgs,
     { env: { ...process.env, WMUX_SOCKET_PATH: addr, WMUX_AUTH_TOKEN: "tok" } });
+  if (useStdin && !process.env.TEST_LAUNCHER) {
+    child.stdin.end(process.env.PROMPT, "utf8");
+  }
   let stdout = "", stderr = "";
   child.stdout.on("data", (c) => stdout += c); child.stderr.on("data", (c) => stderr += c);
   child.on("exit", (code) => {
@@ -196,7 +204,7 @@ class WmuxRpcPasteRecoveryTests(unittest.TestCase):
         (self.tmp / "fake_paste_pipe.js").write_text(FAKE_PASTE_PIPE, encoding="utf-8")
 
     def via_paste(self, prompt, *, initial="", concurrent=False, inserted=False, screen="",
-                  replace=False, approval=False, win32_input=False, cr_paste=False, launcher=False):
+                  replace=False, approval=False, win32_input=False, cr_paste=False, launcher=False, stdin=False, cr_chunk=0):
         env = {**os.environ, "RPC": str(RPC_PATH), "PROMPT": prompt,
                "TEST_LAUNCHER": "1" if launcher else "", "TEST_PYTHON": sys.executable,
                "TEST_FEISHU": str(RPC_PATH.parents[1] / "feishu"),
@@ -206,6 +214,8 @@ class WmuxRpcPasteRecoveryTests(unittest.TestCase):
                "FAKE_APPROVAL": "1" if approval else "0",
                "FAKE_WIN32": "1" if win32_input else "0",
                "FAKE_CR": "1" if cr_paste else "0",
+               "FAKE_STDIN": "1" if stdin else "0",
+               "FAKE_CR_CHUNK": str(cr_chunk) if cr_chunk else "",
                "TMPDIR_FAKE": str(self.tmp)}
         out = subprocess.run(["node", str(self.tmp / "fake_paste_pipe.js")], env=env,
                              capture_output=True, text=True, encoding="utf-8", timeout=30)
@@ -273,6 +283,42 @@ class WmuxRpcPasteRecoveryTests(unittest.TestCase):
         rejected = self.via_paste('FAIL\nline2', cr_paste=True)
         self.assertNotEqual(rejected['code'], 0)
         self.assertIn('LINK16_HANDOFF {"state":"not_written"}', rejected['stderr'])
+
+    def test_stdin_paste_bypasses_cli_limit_for_cr_and_win32_modes(self):
+        big = ("第一行\t列二\n• 编号 ±10° “弯引号” 😀\n" * 1600)
+        self.assertGreater(len(big), 35000)
+        got_cr = self.via_paste(big, cr_paste=True, stdin=True)
+        self.assertEqual(got_cr['code'], 0, got_cr['stderr'])
+        sends_cr = [r['params'] for r in got_cr['requests'] if r['method'] == 'input.send']
+        self.assertEqual(len(sends_cr), 1)
+        self.assertEqual(sends_cr[0]['text'], '\x1b[200~' + big.replace('\r\n', '\r').replace('\n', '\r') + '\x1b[201~')
+        if os.name == "nt":
+            got_w32 = self.via_paste(big, win32_input=True, stdin=True)
+            self.assertEqual(got_w32['code'], 0, got_w32['stderr'])
+            sends_w32 = [r['params'] for r in got_w32['requests'] if r['method'] == 'input.send']
+            self.assertEqual(len(sends_w32), 1)
+            self.assertTrue(sends_w32[0]['text'].startswith('\x1b[200~'))
+            self.assertTrue(sends_w32[0]['text'].endswith('\x1b[201~'))
+            self.assertNotIn('\n', sends_w32[0]['text'])
+            self.assertNotIn('😀', sends_w32[0]['text'])
+
+    def test_cr_chunk_splits_by_utf8_bytes_inside_one_bracketed_envelope(self):
+        body = "第一行😀\r\n第二行•±10°\n" * 60
+        got = self.via_paste(body, cr_paste=True, stdin=True, cr_chunk=512)
+        self.assertEqual(got['code'], 0, got['stderr'])
+        sends = [r['params'] for r in got['requests'] if r['method'] == 'input.send']
+        self.assertGreater(len(sends), 2)
+        self.assertTrue(all(p.get('raw') is True for p in sends))
+        for idx, p in enumerate(sends):
+            inner = p['text']
+            if idx == 0:
+                self.assertTrue(inner.startswith('\x1b[200~'))
+                inner = inner[6:]
+            if idx == len(sends) - 1:
+                self.assertTrue(inner.endswith('\x1b[201~'))
+                inner = inner[:-6]
+            self.assertLessEqual(len(inner.encode('utf-8')), 512)
+        self.assertEqual(''.join(p['text'] for p in sends), '\x1b[200~' + body.replace('\r\n', '\r').replace('\n', '\r') + '\x1b[201~')
 
     def test_running_bridge_legacy_replace_flag_is_ignored(self):
         got = self.via_paste("new text", initial="old draft", replace=True)

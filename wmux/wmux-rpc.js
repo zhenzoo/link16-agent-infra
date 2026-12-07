@@ -106,7 +106,7 @@ function tcpPort() {
   } catch { return undefined; }
 }
 
-function attempt(target, token, method, params) {
+function attempt(target, token, method, params, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
     const req = JSON.stringify({ id, method, params, token, clientName: CLIENT_NAME }) + "\n";
@@ -117,7 +117,7 @@ function attempt(target, token, method, params) {
     const transportError = (e) => { e.requestWritten = written; return e; };
     const timer = setTimeout(() => {
       if (!done) { done = true; sock.destroy(); reject(transportError(new Error(`RPC timeout: ${method}`))); }
-    }, 10000);
+    }, timeoutMs);
     sock.on("connect", () => { written = true; sock.write(req); });
     sock.on("data", (chunk) => {
       buf += chunk.toString("utf8");
@@ -149,11 +149,14 @@ async function rpc(method, params = {}) {
   const port = process.platform === "win32" ? tcpPort() : undefined;
   let lastErr;
   const unsafeReplay = (e) => e.fromServer || (e.requestWritten && ["input.send", "input.sendKey"].includes(method));
+  const timeoutMs = method === "input.send"
+    ? Math.min(60000, Math.max(10000, 10000 + Math.ceil(String(params.text || "").length / 1000) * 500))
+    : 10000;
   for (const t of targets) {
-    try { return await attempt(t, token, method, params); } catch (e) { if (unsafeReplay(e)) throw e; lastErr = e; }
+    try { return await attempt(t, token, method, params, timeoutMs); } catch (e) { if (unsafeReplay(e)) throw e; lastErr = e; }
   }
   if (port) {
-    try { return await attempt({ host: "127.0.0.1", port }, token, method, params); } catch (e) { if (unsafeReplay(e)) throw e; lastErr = e; }
+    try { return await attempt({ host: "127.0.0.1", port }, token, method, params, timeoutMs); } catch (e) { if (unsafeReplay(e)) throw e; lastErr = e; }
   }
   throw lastErr ?? new Error("no transport");
 }
@@ -187,6 +190,25 @@ const WIN32_INPUT = process.argv.includes("--win32-input");
 if (WIN32_INPUT) process.argv.splice(process.argv.indexOf("--win32-input"), 1);
 const CR_PASTE = process.argv.includes("--cr-paste");
 if (CR_PASTE) process.argv.splice(process.argv.indexOf("--cr-paste"), 1);
+let CR_CHUNK_BYTES = 0;
+{
+  const i = process.argv.indexOf("--cr-chunk");
+  if (i !== -1) {
+    CR_CHUNK_BYTES = Math.max(0, parseInt(process.argv[i + 1] || "0", 10) || 0);
+    process.argv.splice(i, 2);
+  }
+}
+const READ_STDIN = process.argv.includes("--stdin");
+if (READ_STDIN) process.argv.splice(process.argv.indexOf("--stdin"), 1);
+
+function readStdinUtf8() {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    process.stdin.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    process.stdin.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    process.stdin.on("error", reject);
+  });
+}
 
 // ---- blind pane.split refusal (2026-06-16) ----
 // pane.split targets the GLOBAL active pane: the daemon hardcodes activeWorkspaceId and ignores
@@ -285,7 +307,7 @@ async function main() {
       // 缘由：Claude 输入框有吞吐速率上限，一次灌太快/太多会丢字符（实测 200字/40ms 丢、120字/80ms 全到；
       // 这里用 100字/90ms 留余量）。桥 _inject 用它取代直接 send，根治长消息截断（2026-06-23）。
       const [ptyId, ...textParts] = rest;
-      const text = textParts.join(" ");
+      const text = READ_STDIN ? await readStdinUtf8() : textParts.join(" ");
       let ws;
       try { ws = await guardPty(ptyId, "paste"); }
       catch (error) { error.handoff = "not_written"; throw error; }
@@ -308,12 +330,49 @@ async function main() {
         : t;
       const sendChunk = (t) => rpc("input.send", { text: encode(t), raw: true, ptyId, workspaceId: ws });
       if (CR_PASTE) {
-        try { await sendChunk(BP_START + text.replace(/\r\n|\n/g, "\r") + BP_END); }
-        catch (error) {
-          if (error.fromServer) error.handoff = "not_written";
+        const crText = text.replace(/\r\n|\n/g, "\r");
+        if (!CR_CHUNK_BYTES || Buffer.byteLength(crText, "utf8") <= CR_CHUNK_BYTES) {
+          try { await sendChunk(BP_START + crText + BP_END); }
+          catch (error) {
+            if (error.fromServer) error.handoff = "not_written";
+            throw error;
+          }
+          out = { pasted: text.length, chunks: 1 };
+          break;
+        }
+        const chunks = [];
+        let cur = "";
+        let curBytes = 0;
+        for (const ch of Array.from(crText)) {
+          const b = Buffer.byteLength(ch, "utf8");
+          if (cur && curBytes + b > CR_CHUNK_BYTES) {
+            chunks.push(cur);
+            cur = ch;
+            curBytes = b;
+          } else {
+            cur += ch;
+            curBytes += b;
+          }
+        }
+        if (cur) chunks.push(cur);
+        let started = false, written = "", n = 0;
+        try {
+          for (let idx = 0; idx < chunks.length; idx++) {
+            const isFirst = idx === 0;
+            const isLast = idx === chunks.length - 1;
+            const wire = (isFirst ? BP_START : "") + chunks[idx] + (isLast ? BP_END : "");
+            await sendChunk(wire);
+            written += chunks[idx];
+            n++;
+            started = !isLast;
+            if (!isLast) await sleep(80);
+          }
+        } catch (error) {
+          if (!started && !written && error.fromServer) error.handoff = "not_written";
+          if (started) { try { await sendChunk(BP_END); } catch {} }
           throw error;
         }
-        out = { pasted: text.length, chunks: 1 };
+        out = { pasted: text.length, chunks: n };
         break;
       }
       if (WIN32_INPUT && process.platform === "win32") {

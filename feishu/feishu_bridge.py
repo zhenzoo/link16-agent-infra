@@ -50,7 +50,7 @@ import turn_delivery_guard
 # ---------- 路径 / 常量 ----------
 ENV_PATH = resolve_env_path()                             # 跨机解析(VIBECODING_ROOT / 上溯找 .env / legacy 兜底)·不写死盘符
 PROJECT = Path(__file__).resolve().parent.parent          # 仓库根
-WMUX_RPC = resolve_wmux_rpc(PROJECT)                      # ~/wmux-rpc.js 优先·兜底仓库副本 orchestrator/wmux-rpc.js·不写死(WMUX_RPC_PATH 可 override)
+WMUX_RPC = resolve_wmux_rpc(PROJECT)
 BOTS_CONFIG = PROJECT / "feishu" / "bridge-bots.json"  # committed 共享名册(default)·实际用 bots_config_path() 选本地 overlay · link16: orchestrator→feishu
 CD_BOOKMARKS = PROJECT / "feishu" / "bridge-cd-bookmarks.json"
 STATE_DIR = PROJECT / "feishu" / "_state"   # 桥运行态(hooks/会话/outbox/收据/inbox)·link16 通用名(xhs 里曾借住 _autopilot=巡航目录·搬出后正名)
