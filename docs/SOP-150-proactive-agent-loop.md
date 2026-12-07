@@ -70,6 +70,7 @@ last_reviewed: 2026-12-07
 - **常规跨机派单零群探针**：`proactive_dispatch.py check` 与 `send_feishu_msg.py` 对跨机受管目标默认走 `session_controls` 被动核验，不再自动触发 `bot_control.py inspect` 发 `/account` 和 `/screen`；0 号位常规派单默认禁用 `--verify-start`，由 `send_feishu_msg.py`、`proactive_dispatch.py`、`bot_control.py` 及四平台 `PreToolUse` 钩子 `bridge_zero_seat_pretool.py` 共同拦截。
 - **单目标 30 分钟冷却与全局 10 分钟滑动窗口硬上限**：`zero_seat_guard.py` 在 `feishu/_state/proactive/<bot>/probe_cooldown.json` 持久化每个目标的派单、回复与探测时间戳，并结合本地收发账本裁决。同一目标距上次派单、上次探测或上次正常回复不足 30 分钟（1800 秒）时，机械拒绝一切 `/account`、`/screen`、`/status` 探测并回报剩余解禁秒数；全局任意 10 分钟滑动窗口内探针硬上限为 2 条、总群控命令硬上限为 6 条（禁止一次批量 `inspect` 多个目标），物理阻断 100+ 刷屏。`proactive_followup.py` 对 0 号位强制最小巡检间隔 30 分钟。
 - **群带宽对齐度 Formal Verification 检查器**：`python feishu/check_group_bandwidth_fv.py` 直接读取 `obsagent 大乱斗` 本地原始收发账本，比对业务派单与实际群发消息，对 10 分钟探针/群控峰值超限、同目标 30 分钟内重复探测、派后 30 分钟内探屏、跨机自动预检探针及噪声占比超 40% 判 FAIL，并自报 `covers`、`caught` 与 `judge`。
+- **0 号位二元验收产物门禁（`feishu/check_zero_seat_report_fv.py`）**：0 号位向主人做任何进度汇报或完工转发，保持按任务逐项汇报的自然结构，严禁单独拆出重复的「二元验收状态」章节、模块或汇总表；只在每项任务末尾补一句明确二元验收状态与链接（有成品补 `验收：✅ **本机真实可点路径**`，已 `open-local` 打开仍须把可点本机路径发给主人；纯调研写 `验收：✅ 以上正文即验收结果`；未做出补 `验收：❌ 未出成品，预计 HH:MM` 或明确等待拍板条件）。检查器同时接入 `proactive_report.py`、`owner_card_guard.py` 与四平台 Stop/outbox 门禁，机械拦截 `scratch/` 中间笔记冒充交付物、未落盘本机的远端路径标 `✅`、产物路径未加粗、`❌` 缺 ETA 或拍板条件、重复验收总表，以及**本轮未改在线却贴在线链接**（实际改了在线文档/表格才发对应在线链接，实际交付是什么就发什么），并自报 `covers`、`caught` 与 `judge`。
 - **防 AGY 误报引发连环查屏**：`a2a_delivery_guard.py` 识别四平台运行态活标（`esc to cancel`、`esc to interrupt`、旋转指示符、`Working (`），避免 AGY 常驻底部 `>` 输入框触发「派单后无开跑/静默中止」误报；四平台 `[NO_REPLY]` 静默结单经 `a2a_anti_loop.py` 与 `feishu_bridge.py` 自动关闭未结 A2A 追踪。
 - **跨机源码与 HTML 同步走 Git 不走 OSS**：跨机交付的仓库代码、HTML 与原位集成模块一律在目标机 `git commit + push` 后由本机 `git pull` 验读，严禁拿 OSS 中转仓库版本化源码或单造 standalone HTML 替代既定原位集成（如 STEP0930）。
 - **控制回执豁免与超时基线**：`feishu_bridge.py` 与 `a2a_anti_loop.py` 豁免 0 号位认证控制命令回执（`control_reply` 与 `peer-command:*`）；`bot_control.py` 单条控制命令默认超时 60 秒并按大小写不敏感解析目标名。
@@ -137,7 +138,7 @@ python feishu/proactive_scanner.py --bot <bot> --preflight-only
 
    主号用私有目录存原始记录、恢复点和预览。执行者完工或遇阻，用当前派单的正常终答回主号，报告成品入口、实测结果、剩余限制或卡点。执行者回报业务验收结论、范围、定量结果和预览。主号按原请求 ID 核作者已回填的行与双端实读结果；缺项交原作者沿原单补，独立验收另派。跨租户中转也保存目标机实际收到的请求 ID，与回信及同一任务标识关联。
 
-   **向本人交付。** 同批已验成果合成一张私聊交互卡。正文逐项编号，点间留一空行，附原件与待定项。本人直接私聊提问时先给结论和可量化的结果，提案在同一对话给决定点和工作台预览。收到执行者回执或后台完工，使用 `python feishu/proactive_report.py --bot <主号> --batch <稳定批次> --file <私有汇报正文>` 预览，同一命令加 `--send` 才投递。此命令使用绑定本人，核对私聊、真实消息 ID 和卡片类型。同一批次恢复时复用已有记录，失败保留实际状态；不要把群内回执当成本人已收到。迟到结果补进原条目，每日巡检补漏。详见[出站交付合同](SPEC-210-outbound-delivery.md)。
+   **向本人交付。** 同批已验成果合成一张私聊交互卡。正文逐项编号，点间留一空行，并在每项末尾直接落一句二元验收状态与可点产物路径（不另起重复的「二元验收状态」章节或总表，已 `open-local` 打开仍须附本机可点路径，实际改了在线才附在线链接）。本人直接私聊提问时先给结论和可量化的结果，提案在同一对话给决定点和工作台预览。收到执行者回执或后台完工，使用 `python feishu/proactive_report.py --bot <主号> --batch <稳定批次> --file <私有汇报正文>` 预览（自动执行 `check_zero_seat_report_fv.py` 门禁，支持 `--online-modified` / `--no-online-modified`），同一命令加 `--send` 才投递。此命令使用绑定本人，核对私聊、真实消息 ID 和卡片类型。同一批次恢复时复用已有记录，失败保留实际状态；不要把群内回执当成本人已收到。迟到结果补进原条目，每日巡检补漏。详见[出站交付合同](SPEC-210-outbound-delivery.md)。
    ```powershell
    python feishu/proactive_scanner.py --bot <bot> --days 7 `
      --actions-json feishu/_state/proactive/<bot>/workbench.json `

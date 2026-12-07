@@ -39,7 +39,6 @@ def owner_dm(bot):
             if legacy is None and not sender.get("type"):
                 legacy = row
     if legacy:
-        # Older SDK records kept open_id but dropped the original sender_type.
         token = bridge._tenant_token(*_bot_creds(bot))
         msg = read_message(token, legacy["message_id"])
         sender = msg.get("sender") or {}
@@ -112,7 +111,7 @@ def recover_mid(token, app, row):
         query["page_token"] = cursor
 
 
-def report(bot, batch, body, send=False):
+def report(bot, batch, body, send=False, *, online_modified=None, no_online_modified=False):
     bot = local_name(bot, required=True)
     bridge.assert_sender_identity(bot)
     body = body.strip()
@@ -120,6 +119,16 @@ def report(bot, batch, body, send=False):
         raise ValueError(f"需要稳定批次号与 1–{bridge.CARD_SAFE_CHARS} 字的总结正文")
     from user_text import require_text
     require_text(body)
+    import zero_seat_guard
+    if zero_seat_guard.is_zero_seat(bot):
+        import check_zero_seat_report_fv
+        check_zero_seat_report_fv.require_zero_seat_report(
+            body,
+            bot=bot,
+            require_report=True,
+            online_modified=online_modified,
+            no_online_modified=no_online_modified,
+        )
     owner, chat = owner_dm(bot)
     batch_key = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([bot, batch], ensure_ascii=False))
     marker = "r" + batch_key.hex[:19]
@@ -166,10 +175,19 @@ def main():
     parser.add_argument("--bot", required=True)
     parser.add_argument("--batch", required=True)
     parser.add_argument("--file", type=Path, required=True)
+    parser.add_argument("--online-modified", action="append", default=[], help="本轮实际改过的在线链接（可多次）")
+    parser.add_argument("--no-online-modified", action="store_true", help="声明本轮未修改任何在线文档/表格")
     parser.add_argument("--send", action="store_true")
     args = parser.parse_args()
     try:
-        result = report(args.bot, args.batch, args.file.read_text(encoding="utf-8-sig"), args.send)
+        result = report(
+            args.bot,
+            args.batch,
+            args.file.read_text(encoding="utf-8-sig"),
+            args.send,
+            online_modified=args.online_modified,
+            no_online_modified=args.no_online_modified,
+        )
     except (KeyError, OSError, ValueError, RuntimeError) as exc:
         parser.exit(2, f"{exc}\n")
     print(json.dumps(result, ensure_ascii=False))

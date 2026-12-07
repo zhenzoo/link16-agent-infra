@@ -21,7 +21,7 @@ from pathlib import Path
 import a2a_anti_loop
 import session_work
 import card_tables
-from user_text import problems as text_problems
+from user_text import problems as text_problems, zero_seat_report_problems
 
 PROGRESS_TAIL = 20          # 合并进度卡最多显示最近 N 步（旧·已不用）
 
@@ -917,7 +917,8 @@ class RetrySend(Exception):
 
 async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_sec, clock,
                       force_flush=False, on_ask=None, on_resume=None, persist_answer=None,
-                      persist_progress=None, workline_gate=None, on_text_rejected=None):
+                      persist_progress=None, workline_gate=None, on_text_rejected=None,
+                      bot_name=None):
     """统一卡片流：progress 当前卡 edit_card 原地长大 → 满 CARD_BUDGET 或 edit 失败 → 冻结开新卡接着写(不截断)；
     answer 拆 ≤BUDGET 连续多卡(new_card·失败退 send_plain)·发前先把进度卡刷到最新·保序。
     deps（均 coroutine）：new_card(text)->mid|{ok,message_id}|None · edit_card(mid,text)->bool · send_plain(text)。
@@ -927,7 +928,9 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
     def rejected(record, text):
         if not text.strip():
             return False
-        issues = text_problems(text)
+        issues = list(text_problems(text))
+        if bot_name and record.get("kind") == "answer":
+            issues.extend(zero_seat_report_problems(text, bot=bot_name, route=record.get("route")))
         if not issues:
             return False
         if on_text_rejected is None:
@@ -1606,7 +1609,7 @@ async def outbox_drainer(bot, *, state_dir, new_card, edit_card, send_plain, asl
             if recs:
                 try:
                     await drain_batch(recs, state=state, coalesce_sec=coalesce_sec, clock=clock,
-                                      on_ask=on_ask, on_resume=on_resume, **deps)
+                                      on_ask=on_ask, on_resume=on_resume, bot_name=bot, **deps)
                 except RetrySend:                          # 送达失败(网络抽) → 不推 HWM·下轮重发(去重不重复)
                     save_delivery_state(state_dir, bot, state.get("pending_docs") or [])
                     save_progress_state(state_dir, bot, state)
@@ -1628,7 +1631,7 @@ async def outbox_drainer(bot, *, state_dir, new_card, edit_card, send_plain, asl
                     last_error_signature = None
             elif _has_pending(state) and clock() - state["last_flush"] >= coalesce_sec:
                 await drain_batch([], state=state, coalesce_sec=coalesce_sec, clock=clock,
-                                  on_ask=on_ask, on_resume=on_resume, **deps)
+                                  on_ask=on_ask, on_resume=on_resume, bot_name=bot, **deps)
                 save_delivery_state(state_dir, bot, state.get("pending_docs") or [])
                 save_progress_state(state_dir, bot, state)
         except Exception as exc:                     # noqa: BLE001 — drainer 绝不崩

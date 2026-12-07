@@ -589,9 +589,11 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
         return
 
     if term_reason == "NO_TOOL_CALL" and not continuation_active:
-        from user_text import problems
+        from user_text import problems, zero_seat_report_problems
         lint_target = str(answer.get("latest_text") or a2a_anti_loop.strip_bridge_footer(answer.get("text")))
         issues = problems(lint_target) if lint_target else []
+        if lint_target:
+            issues = list(issues) + zero_seat_report_problems(lint_target, bot=bot, route=public_route)
         if issues and _allow_lint_block(sd, bot, cid, user_step, issues):
             _emit({"decision": "continue", "reason": "text-lint\n" + "\n".join(issues[:12])})
             return

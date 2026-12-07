@@ -58,7 +58,7 @@ def main():
 
     if isinstance(answer, str) and answer.strip():
         from user_text import stop_feedback
-        feedback = stop_feedback(answer)
+        feedback = stop_feedback(answer, bot=bot, route=public_route)
         if feedback:
             print(json.dumps(feedback, ensure_ascii=False))
             if feedback.get("decision") == "block":

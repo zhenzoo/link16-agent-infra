@@ -66,13 +66,38 @@ def _stuck_delivery(bot, turn_key, state_dir):
     try:
         from bridge_userprompt import _delivery_context
         ctx = _delivery_context(bot, state_dir)
-    except Exception:  # noqa: BLE001 — 检查挂了不能挡住回合结束
+    except Exception:  # noqa: BLE001
         return ""
     if not ctx.startswith("Delivery check: STUCK"):
         return ""
     if not session_work.hold_for_delivery(bot, turn_key, state_dir=state_dir):
         return ""
     return ctx.replace("Before continuing this turn", "Before ending this turn")
+
+
+def _zero_seat_report_block(bot: str, turn_key: str, state_dir: Path, latest: str, route: dict) -> str:
+    if not latest or (route.get("kind") or "p2a") != "p2a":
+        return ""
+    from user_text import zero_seat_report_problems
+    issues = zero_seat_report_problems(latest, bot=bot, route=route)
+    if not issues:
+        return ""
+    guard_file = state_dir / f"zero-seat-report-stop-{bot}.json"
+    count = 0
+    try:
+        prev = json.loads(guard_file.read_text(encoding="utf-8")) if guard_file.is_file() else {}
+        if isinstance(prev, dict) and prev.get("turn_key") == turn_key:
+            count = int(prev.get("count") or 0)
+    except (OSError, ValueError):
+        count = 0
+    if count >= 2:
+        return ""
+    try:
+        guard_file.parent.mkdir(parents=True, exist_ok=True)
+        guard_file.write_text(json.dumps({"turn_key": turn_key, "count": count + 1}), encoding="utf-8")
+    except OSError:
+        pass
+    return "zero-seat-report-fv\n" + "\n".join(issues[:12])
 
 
 def main():
@@ -85,20 +110,24 @@ def main():
         _inp = {}
     from bridge_env import nested_agent
     if nested_agent(_inp):
-        return  # bot 里再起的智能体不是 bot 本身，不能替 bot 判工作行失败
+        return
     state_dir = Path(os.environ.get("FEISHU_BRIDGE_OUTBOX_DIR") or
                      (Path(__file__).resolve().parents[2] / "_autopilot"))
     route = turn_delivery_guard.read_route(state_dir, bot)
-    if not isinstance(route, dict) or route.get("workline_gate") != session_work.GATE_CONTRACT:
+    if not isinstance(route, dict):
         return
+    latest = _latest_assistant_preview(_inp)
     if route.get("kind") in a2a_anti_loop.GROUP_ROUTE_KINDS:
-        latest = _latest_assistant_preview(_inp)
         if a2a_anti_loop.should_suppress_no_reply(latest, route):
             return
     turn_key = str(route.get("turn_key") or "")
-    reason = session_work.request_stop_repair(bot, turn_key, state_dir=state_dir)
+    reason = ""
+    if route.get("workline_gate") == session_work.GATE_CONTRACT:
+        reason = session_work.request_stop_repair(bot, turn_key, state_dir=state_dir)
+        if not reason:
+            reason = _stuck_delivery(bot, turn_key, state_dir)
     if not reason:
-        reason = _stuck_delivery(bot, turn_key, state_dir)
+        reason = _zero_seat_report_block(bot, turn_key, state_dir, latest, route)
     if reason:
         print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
 

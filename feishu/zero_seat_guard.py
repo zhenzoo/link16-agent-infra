@@ -108,6 +108,7 @@ ALLOWED_COORD_SCRIPTS = frozenset({
     "open_local.py",
     "zero_seat_guard.py",
     "check_group_bandwidth_fv.py",
+    "check_zero_seat_report_fv.py",
 })
 
 BENIGN_SHELL_PREFIXES = frozenset({

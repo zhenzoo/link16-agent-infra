@@ -321,6 +321,7 @@ def build_owner_card_payloads(
     workline: dict | None = None,
     state_dir: Path | str | None = None,
     enforce_text_lint: bool = True,
+    enforce_zero_seat_report: bool = True,
     budget: int | None = None,
 ) -> list[dict]:
     body = (text or "").strip()
@@ -332,6 +333,16 @@ def build_owner_card_payloads(
             require_text(body)
         except ValueError as exc:
             raise OwnerCardEnforcementError(f"发给主人的消息未通过文本检查：{exc}") from exc
+    if enforce_zero_seat_report and bot_name:
+        import zero_seat_guard
+        if zero_seat_guard.is_zero_seat(bot_name):
+            import check_zero_seat_report_fv
+            try:
+                check_zero_seat_report_fv.require_zero_seat_report(
+                    body, bot=bot_name, require_report=False,
+                )
+            except ValueError as exc:
+                raise OwnerCardEnforcementError(f"0 号位汇报未通过二元验收门禁：{exc}") from exc
 
     import bridge_outbox
     import feishu_bridge

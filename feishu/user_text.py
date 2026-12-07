@@ -9,9 +9,24 @@ def problems(text, fmt="markdown"):
     return inspect(text, fmt)
 
 
-def stop_feedback(text):
+def zero_seat_report_problems(text, *, bot=None, route=None, require_report=False):
+    if not bot or not str(text or "").strip():
+        return []
+    if isinstance(route, dict) and route.get("kind") and route.get("kind") != "p2a":
+        return []
+    import zero_seat_guard
+    if not zero_seat_guard.is_zero_seat(bot):
+        return []
+    import check_zero_seat_report_fv
+    res = check_zero_seat_report_fv.check_report(text, bot=str(bot), require_report=require_report)
+    return list(res.get("issues") or [])
+
+
+def stop_feedback(text, *, bot=None, route=None):
     review = []
     errors = inspect(text, review=review)
+    if bot:
+        errors = list(errors) + zero_seat_report_problems(text, bot=bot, route=route, require_report=False)
     if errors:
         return {"decision": "block", "reason": "text-lint\n" + "\n".join(errors[:12])}
     if review:
