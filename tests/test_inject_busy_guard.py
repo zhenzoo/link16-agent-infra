@@ -81,6 +81,29 @@ class InjectBusyGuardTest(unittest.TestCase):
         self.assertFalse(fb._composer_holds_paste("› " + MARK + "\nanswer\n›\nstatus", MARK))
         self.assertFalse(fb._composer_holds_paste("❯ " + MARK + "\nanswer\n›\nstatus", MARK))
 
+    def test_wmux_paste_upgrades_to_stdin_and_scales_timeout(self):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return mock.Mock(returncode=0, stdout='{"pasted":35000}', stderr="")
+
+        big = "测" * 35000
+        with mock.patch.object(fb.subprocess, "run", side_effect=fake_run):
+            fb.wmux("paste", "pty-1", big, "--allow-ws", "ws-1", "--cr-paste")
+        self.assertEqual(captured["cmd"][2:7], ["paste", "pty-1", "--stdin", "--allow-ws", "ws-1"])
+        self.assertEqual(captured["cmd"][7], "--cr-paste")
+        self.assertEqual(captured["kwargs"]["input"], big)
+        self.assertGreaterEqual(captured["kwargs"]["timeout"], 180)
+
+    def test_agy_composer_matches_folded_pasted_text_line_count(self):
+        prompt = "\n".join(f"行 {i}" for i in range(135))
+        folded_screen = "────────────────\n> [Pasted text #1 +135 lines]\n────────────────"
+        wrong_screen = "────────────────\n> [Pasted text #1 +12 lines]\n────────────────"
+        self.assertTrue(fb._agy_composer_matches_prompt(folded_screen, prompt))
+        self.assertFalse(fb._agy_composer_matches_prompt(wrong_screen, prompt))
+
     def test_paste_failure_requires_explicit_safe_retry_proof(self):
         for state in ('not_written', 'cleared_unsubmitted', 'unknown'):
             with self.subTest(state=state):
@@ -196,6 +219,8 @@ class InjectBusyGuardTest(unittest.TestCase):
                     expected = ("paste", "pty", MARK, "--allow-ws", "ws")
                     if os.name == "nt" and runtime == "codex":
                         expected += ("--win32-input",)
+                    elif os.name == "nt" and runtime in ("agy", "kimi"):
+                        expected += ("--cr-paste",)
                     self.assertEqual(calls[0], expected)
 
     def test_agy_composer_holds_paste_and_ignores_submitted_history(self):

@@ -70,9 +70,9 @@ CARD_SAFE_CHARS = 3000            # 答案单卡安全容量：≤ 此值 card_s
 #   裸 send 把多千字一次性灌进去会丢字 → 截断（2026-06-28 实证：几千字真实消息走 send 被截。早前"send 4199字
 #   OK / 吞吐截断是 warmup 假象"的结论是错的·已被真实截断推翻——别再据此放行裸 send）。
 #   普通换行原文直发；含 TAB 或超长文本才在 on_message 上游落盘转 Read，TUI 只接收单行短指令。
-SEND_MAX_CHARS = 16000   # marker 作 node 命令行参传递的天花板(~Windows CreateProcess 32767 留余量·send/paste 共用·与截断无关)
-AGY_INLINE_MAX_CHARS = 4000
-CODEX_INLINE_MAX_CHARS = 4000
+INLINE_HARD_LIMIT_CHARS = 35000
+INLINE_OVERFLOW_PREVIEW_CHARS = 1200
+SEND_MAX_CHARS = INLINE_HARD_LIMIT_CHARS
 # 注入投递保证（§2.12b · 2026-07-16）：paste 后别盲等 0.3s 就 enter——settle 按字数线性伸缩 + 回车后读屏闭环校验重按。
 INJECT_SETTLE_BASE = 0.2         # settle 基线秒（短消息 1 块 ≈ 这个值·闭环兜底→可略激进）
 INJECT_SETTLE_PER_CHUNK = 0.03   # 每 100 字块 + 这么多秒（长文本 TUI 消化更久·线性给）
@@ -1080,27 +1080,31 @@ def _cmdline_units(s):
     return len(s.encode("utf-16-le")) // 2
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))?")
+_DANGEROUS_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_MENU_CURSOR_RE = re.compile(r"(?m)^([ ]*)(?:[›❯▸][ ]+|>[ ]+(?=\d+[.)]))")
+
+
+def sanitize_tui_text(text):
+    raw = str(text or "")
+    cleaned = raw.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _ANSI_ESCAPE_RE.sub("", cleaned)
+    cleaned = _DANGEROUS_CTRL_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\t", "    ")
+    cleaned = _MENU_CURSOR_RE.sub(r"\1· ", cleaned)
+    if raw.strip() and not cleaned.strip():
+        return "[已过滤终端控制字符]"
+    return cleaned
+
+
 def _prepare_tui_text(bot_name, message_id, text, *, runtime_bot=None):
-    """Reuse the inbox-file handoff for text a terminal cannot preserve reliably."""
-    reason = ""
-    if "\t" in text:
-        reason = "含制表符 TAB·内联会损坏"
-    elif _cmdline_units(text) > SEND_MAX_CHARS:
-        reason = "超长·内联会撑爆命令行上限"
-    elif (sys.platform == 'win32' and runtime_bot
-          and agent_runtime.uses_app_server(runtime_bot)
-          and _cmdline_units(text) > CODEX_INLINE_MAX_CHARS):
-        reason = "超长消息按编号保存，直接提交原文引用"
-    elif (sys.platform == 'win32' and runtime_bot
-          and agent_runtime.runtime_name(runtime_bot) == 'agy'
-          and _cmdline_units(text) > AGY_INLINE_MAX_CHARS):
-        reason = "超长消息按编号保存，直接提交原文引用"
-    if not reason:
-        return text, ""
+    clean = sanitize_tui_text(text)
+    if _cmdline_units(clean) <= INLINE_HARD_LIMIT_CHARS:
+        return clean, ""
     try:
         STATE_DIR.mkdir(exist_ok=True)
-        raw = text.encode("utf-8")
-        key = hashlib.sha256(message_id.encode("utf-8") + b'\0' + raw).hexdigest()[:24]
+        raw = str(text or "").encode("utf-8")
+        key = hashlib.sha256(message_id.encode("utf-8") + b"\0" + raw).hexdigest()[:24]
         inbox = STATE_DIR / f"bridge-inbox-{bot_name}-{key}.txt"
         if not inbox.exists() or inbox.read_bytes() != raw:
             temp = inbox.with_suffix(f".{uuid.uuid4().hex}.tmp")
@@ -1111,20 +1115,25 @@ def _prepare_tui_text(bot_name, message_id, text, *, runtime_bot=None):
                 temp.unlink(missing_ok=True)
     except OSError as exc:
         raise RuntimeError("完整原文尚未保存，消息保留待办；没有截断提交") from exc
-    return (f"[桥转交] 请先读取 UTF-8 文件 {inbox.as_posix()} "
-            f"中的完整用户原文（{len(text)} 字），按原文处理本条消息。"), reason
+    preview = clean[:INLINE_OVERFLOW_PREVIEW_CHARS].rstrip()
+    return (
+        f"（消息共 {len(clean)} 字，超出 {INLINE_HARD_LIMIT_CHARS} 字终端直贴极限，完整原件已存至 {inbox.as_posix()}；前段摘要如下，需要完整细节请读取原件）\n{preview}",
+        "超长消息已附前段摘要并保存原件",
+    )
 
 
 def wmux(*cmd_args):
     timeout = 30
-    if cmd_args and cmd_args[0] == "paste" and len(cmd_args) >= 3:
-        # Budget multi-chunk pastes against transient Wmux renderer parse-barrier
-        # stalls so Python does not SIGKILL mid-paste before BP_END and Enter.
-        chunks = max(1, -(-len(str(cmd_args[2])) // 100))
-        timeout = min(120, max(45, 15 + chunks * 8))
-    r = subprocess.run(["node", str(WMUX_RPC), *cmd_args], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=timeout,   # 读取侧：解不了的字节打问号，不崩
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # 别闪黑窗抢鼠标焦点
+    stdin_text = None
+    args = list(cmd_args)
+    if args and args[0] == "paste" and len(args) >= 3 and args[2] != "--stdin":
+        stdin_text = str(args[2])
+        args[2] = "--stdin"
+        chunks = max(1, -(-len(stdin_text) // 100))
+        timeout = min(240, max(45, 20 + int(chunks * 1.2)))
+    r = subprocess.run(["node", str(WMUX_RPC), *args], input=stdin_text, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=timeout,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if r.returncode != 0:
         # Keep the actionable server reason before guard diagnostics, so the
         # Inbox's bounded error field does not truncate it behind OVERRIDE.
@@ -2142,7 +2151,13 @@ def _agy_composer_matches_prompt(screen, prompt):
     draft = _agy_composer_draft(screen)
     if not draft or not prompt:
         return False
-    return "".join(draft.split()) == "".join(str(prompt).split())
+    if "".join(draft.split()) == "".join(str(prompt).split()):
+        return True
+    folded = re.fullmatch(r"\[Pasted text #\d+ \+(\d+) lines\]", draft.strip())
+    if folded:
+        expected_lines = len(str(prompt).replace("\r\n", "\n").split("\n"))
+        return abs(int(folded.group(1)) - expected_lines) <= 1
+    return False
 
 
 def _close_bracketed_paste(pty, workspace_id, allow):
@@ -2373,7 +2388,7 @@ def _inject_unlocked(pty, workspace_id, marker, *, runtime_bot=None, require_nat
     is_agy = bool(runtime_bot and agent_runtime.runtime_name(runtime_bot) == "agy")
     steer_kimi = _kimi_active_turn(runtime_bot)
     win32_input = os.name == "nt" and runtime_bot and agent_runtime.runtime_name(runtime_bot) == "codex"
-    cr_paste = os.name == "nt" and runtime_bot and agent_runtime.runtime_name(runtime_bot) == "agy"
+    cr_paste = os.name == "nt" and runtime_bot and agent_runtime.runtime_name(runtime_bot) in ("agy", "kimi")
     is_codex = bool(runtime_bot and agent_runtime.uses_app_server(runtime_bot))
     if is_codex:
         import cron_delivery
@@ -2430,8 +2445,7 @@ def _inject_unlocked(pty, workspace_id, marker, *, runtime_bot=None, require_nat
     chunks = max(1, -(-len(marker) // 100))
     time.sleep(min(INJECT_SETTLE_CAP, INJECT_SETTLE_BASE + INJECT_SETTLE_PER_CHUNK * chunks))
     if is_codex:
-        # Enter submits to the current turn even when the TUI offers deferred follow-ups.
-        deadline = time.monotonic() + (30 if win32_input and len(marker) > 1000 else 3)
+        deadline = time.monotonic() + (min(90, max(30, 15 + len(marker) // 500)) if win32_input and len(marker) > 1000 else 3)
         while True:
             screen = read_screen(pty, None)
             if cron_delivery.initial_paste_visible(screen, marker):

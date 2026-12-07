@@ -290,8 +290,8 @@ class WmuxRpcPasteRecoveryTests(unittest.TestCase):
         got_cr = self.via_paste(big, cr_paste=True, stdin=True)
         self.assertEqual(got_cr['code'], 0, got_cr['stderr'])
         sends_cr = [r['params'] for r in got_cr['requests'] if r['method'] == 'input.send']
-        self.assertEqual(len(sends_cr), 1)
-        self.assertEqual(sends_cr[0]['text'], '\x1b[200~' + big.replace('\r\n', '\r').replace('\n', '\r') + '\x1b[201~')
+        self.assertGreater(len(sends_cr), 10)
+        self.assertEqual(''.join(p['text'] for p in sends_cr), '\x1b[200~' + big.replace('\r\n', '\r').replace('\n', '\r') + '\x1b[201~')
         if os.name == "nt":
             got_w32 = self.via_paste(big, win32_input=True, stdin=True)
             self.assertEqual(got_w32['code'], 0, got_w32['stderr'])
@@ -301,6 +301,13 @@ class WmuxRpcPasteRecoveryTests(unittest.TestCase):
             self.assertTrue(sends_w32[0]['text'].endswith('\x1b[201~'))
             self.assertNotIn('\n', sends_w32[0]['text'])
             self.assertNotIn('😀', sends_w32[0]['text'])
+
+    def test_paste_strips_embedded_bracketed_paste_terminators(self):
+        raw = "前半段\x1b[201~中段\x1b[200~后半段"
+        got = self.via_paste(raw, cr_paste=True, stdin=True)
+        self.assertEqual(got['code'], 0, got['stderr'])
+        sends = [r['params']['text'] for r in got['requests'] if r['method'] == 'input.send']
+        self.assertEqual(sends, ["\x1b[200~前半段中段后半段\x1b[201~"])
 
     def test_cr_chunk_splits_by_utf8_bytes_inside_one_bracketed_envelope(self):
         body = "第一行😀\r\n第二行•±10°\n" * 60

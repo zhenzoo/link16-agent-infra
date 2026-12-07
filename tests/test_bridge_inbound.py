@@ -106,11 +106,12 @@ class InboundLedgerTests(unittest.TestCase):
 
 
 class TuiTextHandoffTests(unittest.TestCase):
-    def test_numbered_multiline_below_length_limit_stays_inline_without_a_file(self):
+    def test_numbered_multiline_below_hard_limit_stays_inline_without_a_file(self):
         body = ("6. 录制与存储\r\n• 云台 ± 10°：“完整原文” 😀\n" * 250)[:5716]
-        self.assertLess(feishu_bridge._cmdline_units(body), feishu_bridge.SEND_MAX_CHARS)
+        expected = body.replace("\r\n", "\n").replace("\r", "\n")
+        self.assertLess(feishu_bridge._cmdline_units(expected), feishu_bridge.INLINE_HARD_LIMIT_CHARS)
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(feishu_bridge, "STATE_DIR", Path(tmp)):
-            self.assertEqual(feishu_bridge._prepare_tui_text("unit", "om_list", body), (body, ""))
+            self.assertEqual(feishu_bridge._prepare_tui_text("unit", "om_list", body), (expected, ""))
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_plain_single_line_stays_inline_without_a_file(self):
@@ -118,96 +119,87 @@ class TuiTextHandoffTests(unittest.TestCase):
             self.assertEqual(feishu_bridge._prepare_tui_text("unit", "om_short", "继续检查"), ("继续检查", ""))
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
-    def test_emoji_does_not_replace_the_original_prompt_with_a_file_pointer(self):
-        body = '1. 原文 📄\r\n2. 云台 • ± 10°\n🧭 当前进度'
-        with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(feishu_bridge, 'STATE_DIR', Path(tmp)):
-            self.assertEqual(feishu_bridge._prepare_tui_text('unit', 'om_unicode', body), (body, ''))
-            self.assertEqual(list(Path(tmp).iterdir()), [])
-
-    def test_tab_and_utf16_limits_keep_existing_file_policy(self):
+    def test_emoji_and_tab_and_controls_are_sanitized_inline_without_a_file(self):
+        raw = (
+            "1. 原文 📄\r\n"
+            "col1\tcol2\tcol3\n"
+            "› 6. 录制与存储\n"
+            "> 2. 引用编号\n"
+            "> 普通引用保留\n"
+            "行内符号 A › B 保留\n"
+            "控制符\x03\x04\x00\x1a\x1b[31m红字\x1b[0m\x1b[201~后文\x1b尾"
+        )
+        expected = (
+            "1. 原文 📄\n"
+            "col1    col2    col3\n"
+            "· 6. 录制与存储\n"
+            "· 2. 引用编号\n"
+            "> 普通引用保留\n"
+            "行内符号 A › B 保留\n"
+            "控制符红字后文尾"
+        )
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(feishu_bridge, "STATE_DIR", Path(tmp)):
-            for mid, body in [("om_tab", "name\tvalue"), ("om_emoji", "😀" * 8001)]:
-                pointer, reason = feishu_bridge._prepare_tui_text("unit", mid, body)
-                saved = next(path for path in Path(tmp).glob("*.txt") if path.as_posix() in pointer)
-                self.assertEqual(saved.read_bytes(), body.encode("utf-8"))
-                self.assertIn(saved.as_posix(), pointer)
-                self.assertTrue(reason)
+            got, reason = feishu_bridge._prepare_tui_text("unit", "om_sanitize", raw)
+            self.assertEqual(reason, "")
+            self.assertEqual(got, expected)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            ctrl_only, ctrl_reason = feishu_bridge._prepare_tui_text("unit", "om_ctrl_only", "\x03\x1b[201~")
+            self.assertEqual(ctrl_reason, "")
+            self.assertEqual(ctrl_only, "[已过滤终端控制字符]")
 
-    def test_failed_save_never_returns_a_partial_handoff(self):
+    def test_failed_save_on_extreme_overflow_never_returns_partial_handoff(self):
+        oversized = "超极限文本\n" * 6500
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(feishu_bridge, "STATE_DIR", Path(tmp)), \
                 mock.patch.object(Path, "write_bytes", side_effect=OSError("disk full")):
             with self.assertRaisesRegex(RuntimeError, "没有截断提交"):
-                feishu_bridge._prepare_tui_text("unit", "om_full", "1. 一\t2. 二")
+                feishu_bridge._prepare_tui_text("unit", "om_full", oversized)
 
-    def test_windows_codex_keeps_multiline_inline_up_to_limit_and_offloads_oversized_immutably(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(feishu_bridge, 'STATE_DIR', Path(tmp)), \
-                mock.patch.object(feishu_bridge.sys, 'platform', 'win32'), \
-                mock.patch.object(feishu_bridge.agent_runtime, 'uses_app_server', return_value=True):
-            for body in ['保留原文😀' * 210, '一行\r\n' * 15, '> 引用\n\n原话\n> 第二段']:
-                self.assertEqual(
-                    feishu_bridge._prepare_tui_text('unit', 'om_inline', body, runtime_bot={'profile': 'cxp'}),
-                    (body, ''),
-                )
+    def test_all_runtimes_keep_up_to_35k_inline_and_overflow_with_preview(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(feishu_bridge, "STATE_DIR", Path(tmp)), \
+                mock.patch.object(feishu_bridge.sys, "platform", "win32"):
+            big_inline = "保留原文\t分段😀\n" * 2400
+            self.assertLessEqual(feishu_bridge._cmdline_units(feishu_bridge.sanitize_tui_text(big_inline)),
+                                 feishu_bridge.INLINE_HARD_LIMIT_CHARS)
+            for bot in ({"profile": "cxp"}, {"agent": "agy"}, {"agent": "claude"}, {"agent": "kimi"}):
+                got, reason = feishu_bridge._prepare_tui_text("unit", "om_35k_ok", big_inline, runtime_bot=bot)
+                self.assertEqual(reason, "")
+                self.assertEqual(got, feishu_bridge.sanitize_tui_text(big_inline))
+                self.assertNotIn("[桥转交]", got)
             self.assertEqual(list(Path(tmp).iterdir()), [])
-            originals = {}
-            for body in ['保留原文😀' * 700, '多行长文\r\n' * 750, '> 引用\n\n' + '原话段落\n' * 900]:
-                pointer, reason = feishu_bridge._prepare_tui_text(
-                    'unit', 'om_original', body, runtime_bot={'profile': 'cxp'})
-                self.assertTrue(reason)
-                self.assertEqual(len(pointer.splitlines()), 1)
-                saved = next(path for path in Path(tmp).glob('*.txt') if path.as_posix() in pointer)
-                originals[saved] = body
-            self.assertEqual(len(originals), 3)
-            for path, body in originals.items():
-                self.assertEqual(path.read_bytes(), body.encode('utf-8'))
 
-    def test_cron_uses_same_lossless_body_policy_and_keeps_occurrence_route(self):
-        import bridge_cron
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(feishu_bridge, 'STATE_DIR', Path(tmp)), \
-                mock.patch.object(feishu_bridge.agent_runtime, 'uses_app_server', return_value=True):
-            body = '完整中文😀\n\n' * 2500
-            job = dict(name='nightly', bot='unit', prompt=body)
-            marker = bridge_cron._marker(job, stamp='2026-11-15 10:00', runtime_bot={'profile': 'cxp'})
-            saved = next(Path(tmp).glob('bridge-inbox-unit-*.txt'))
-            self.assertEqual(saved.read_bytes(), body.strip().encode('utf-8'))
-            self.assertIn(saved.as_posix(), marker)
-            self.assertIn('from=cron:nightly to=unit via=定时 route=p2a mid=cron:nightly:2026-11-15T10:00', marker)
-            self.assertEqual(marker, bridge_cron._marker(job, stamp='2026-11-15 10:00', runtime_bot={'profile': 'cxp'}))
-            # Editing a job in the same minute must not overwrite a pending input's file.
-            bridge_cron._marker(dict(job, prompt=body + 'changed'), stamp='2026-11-15 10:00',
-                                runtime_bot={'profile': 'cxp'})
-            self.assertEqual(saved.read_bytes(), body.strip().encode('utf-8'))
-            self.assertEqual(len(list(Path(tmp).glob('bridge-inbox-unit-*.txt'))), 2)
-
-    def test_windows_agy_keeps_multiline_inline_up_to_limit_and_offloads_oversized(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(feishu_bridge, 'STATE_DIR', Path(tmp)), \
-                mock.patch.object(feishu_bridge.sys, 'platform', 'win32'), \
-                mock.patch.object(feishu_bridge.agent_runtime, 'uses_app_server', return_value=False):
-            for mid, body in [
-                ('om_agy_short', '好的，多谢🙏'),
-                ('om_agy_multi', '第一行\n\n> 引用行\n• 费用所属：带红星必填项\n• 付款日期：9 月 4 号'),
-                ('om_agy_medium', ('中长多行正文段落测试😀\n' * 120)),
-            ]:
-                self.assertEqual(
-                    feishu_bridge._prepare_tui_text('unit', mid, body, runtime_bot={'agent': 'agy'}),
-                    (body, ''),
-                )
-            self.assertEqual(list(Path(tmp).iterdir()), [])
-            oversized = '超长文本段落\n' * 700
-            pointer, reason = feishu_bridge._prepare_tui_text(
-                'unit', 'om_agy_huge', oversized, runtime_bot={'agent': 'agy'})
+            extreme = "极端超长文本段落😀\n" * 3800
+            self.assertGreater(feishu_bridge._cmdline_units(extreme), feishu_bridge.INLINE_HARD_LIMIT_CHARS)
+            pointer, reason = feishu_bridge._prepare_tui_text("unit", "om_extreme", extreme, runtime_bot={"profile": "cxp"})
             self.assertTrue(reason)
-            self.assertEqual(len(pointer.splitlines()), 1)
-            saved = next(path for path in Path(tmp).glob('*.txt') if path.as_posix() in pointer)
-            self.assertEqual(saved.read_bytes(), oversized.encode('utf-8'))
+            self.assertNotIn("[桥转交]", pointer)
+            saved = next(path for path in Path(tmp).glob("*.txt") if path.as_posix() in pointer)
+            self.assertEqual(saved.read_bytes(), extreme.encode("utf-8"))
+            self.assertIn(feishu_bridge.sanitize_tui_text(extreme)[:400], pointer)
 
-    def test_other_runtimes_retain_existing_inline_policy(self):
-        with mock.patch.object(feishu_bridge.agent_runtime, 'uses_app_server', return_value=False):
-            body = '保留其他平台的内联方式\n' * 150
-            for runtime in ('claude', 'kimi'):
-                self.assertEqual(feishu_bridge._prepare_tui_text('unit', 'om_other', body,
-                                 runtime_bot={'agent': runtime}), (body, ''))
+    def test_cron_stays_inline_for_normal_long_prompts_and_preserves_route_on_overflow(self):
+        import bridge_cron
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(feishu_bridge, "STATE_DIR", Path(tmp)), \
+                mock.patch.object(feishu_bridge.agent_runtime, "uses_app_server", return_value=True):
+            normal_long = "定时任务正文\t含制表符😀\n\n" * 600
+            job_ok = dict(name="hourly", bot="unit", prompt=normal_long)
+            marker_ok = bridge_cron._marker(job_ok, stamp="2026-12-08 01:00", runtime_bot={"profile": "cxp"})
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            self.assertIn("定时任务正文    含制表符😀", marker_ok)
+            self.assertIn("from=cron:hourly to=unit via=定时 route=p2a mid=cron:hourly:2026-12-08T01:00", marker_ok)
+
+            extreme = "极端长定时任务😀\n\n" * 4000
+            job_big = dict(name="nightly", bot="unit", prompt=extreme)
+            marker = bridge_cron._marker(job_big, stamp="2026-12-08 02:00", runtime_bot={"profile": "cxp"})
+            saved = next(Path(tmp).glob("bridge-inbox-unit-*.txt"))
+            self.assertEqual(saved.read_bytes(), extreme.strip().encode("utf-8"))
+            self.assertIn(saved.as_posix(), marker)
+            self.assertIn("极端长定时任务😀", marker)
+            self.assertIn("from=cron:nightly to=unit via=定时 route=p2a mid=cron:nightly:2026-12-08T02:00", marker)
+            self.assertEqual(marker, bridge_cron._marker(job_big, stamp="2026-12-08 02:00", runtime_bot={"profile": "cxp"}))
+            bridge_cron._marker(dict(job_big, prompt=extreme + "changed"), stamp="2026-12-08 02:00",
+                                runtime_bot={"profile": "cxp"})
+            self.assertEqual(saved.read_bytes(), extreme.strip().encode("utf-8"))
+            self.assertEqual(len(list(Path(tmp).glob("bridge-inbox-unit-*.txt"))), 2)
 
 
 if __name__ == "__main__":

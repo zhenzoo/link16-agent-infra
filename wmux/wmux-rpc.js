@@ -190,11 +190,14 @@ const WIN32_INPUT = process.argv.includes("--win32-input");
 if (WIN32_INPUT) process.argv.splice(process.argv.indexOf("--win32-input"), 1);
 const CR_PASTE = process.argv.includes("--cr-paste");
 if (CR_PASTE) process.argv.splice(process.argv.indexOf("--cr-paste"), 1);
-let CR_CHUNK_BYTES = 0;
+const CR_ATOMIC_LIMIT_BYTES = 2048;
+let CR_CHUNK_BYTES = 1024;
+let CR_CHUNK_EXPLICIT = false;
 {
   const i = process.argv.indexOf("--cr-chunk");
   if (i !== -1) {
     CR_CHUNK_BYTES = Math.max(0, parseInt(process.argv[i + 1] || "0", 10) || 0);
+    CR_CHUNK_EXPLICIT = true;
     process.argv.splice(i, 2);
   }
 }
@@ -307,7 +310,8 @@ async function main() {
       // 缘由：Claude 输入框有吞吐速率上限，一次灌太快/太多会丢字符（实测 200字/40ms 丢、120字/80ms 全到；
       // 这里用 100字/90ms 留余量）。桥 _inject 用它取代直接 send，根治长消息截断（2026-06-23）。
       const [ptyId, ...textParts] = rest;
-      const text = READ_STDIN ? await readStdinUtf8() : textParts.join(" ");
+      const rawText = READ_STDIN ? await readStdinUtf8() : textParts.join(" ");
+      const text = rawText.replace(/\x1b\[20[01]~/g, "");
       let ws;
       try { ws = await guardPty(ptyId, "paste"); }
       catch (error) { error.handoff = "not_written"; throw error; }
@@ -331,7 +335,9 @@ async function main() {
       const sendChunk = (t) => rpc("input.send", { text: encode(t), raw: true, ptyId, workspaceId: ws });
       if (CR_PASTE) {
         const crText = text.replace(/\r\n|\n/g, "\r");
-        if (!CR_CHUNK_BYTES || Buffer.byteLength(crText, "utf8") <= CR_CHUNK_BYTES) {
+        const crBytes = Buffer.byteLength(crText, "utf8");
+        const chunkThreshold = CR_CHUNK_EXPLICIT ? CR_CHUNK_BYTES : CR_ATOMIC_LIMIT_BYTES;
+        if (!CR_CHUNK_BYTES || crBytes <= chunkThreshold) {
           try { await sendChunk(BP_START + crText + BP_END); }
           catch (error) {
             if (error.fromServer) error.handoff = "not_written";

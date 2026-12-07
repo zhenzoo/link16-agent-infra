@@ -12,7 +12,7 @@ does_not_own:
   - 运行时协议字段
 read_when:
   - 升级或回滚 Link16
-last_reviewed: 2026-12-01
+last_reviewed: 2026-12-08
 ---
 
 # CHANGELOG · link16-agent-infra
@@ -21,6 +21,16 @@ last_reviewed: 2026-12-01
 
 > 版本历史 · 每条「why + what」。语义化：大=架构重构 / 中=新能力或显著重构 / 小=修复。
 > **git tag 与本表一一对应**（2026-07-02 补建·此前只有 CHANGELOG 无 tag）——回退点看 `git tag`。
+
+## v0.50.0 — 2026-12-08 · 退役常规「桥转交」、四平台统一 `--stdin` 粘贴净化架构与 AGY/Cron 加固
+
+- **退役常规 `[桥转交]` 与四平台统一粘贴净化架构（`PLAN-1330`）**：
+  - `feishu/feishu_bridge.py` 新增统一 `sanitize_tui_text()`（归一 CRLF/CR、剥离 ANSI CSI/OSC 及 `\x03`/`\x04`/`\x00`/`\x1a`/`\x1b` 等危险控制字节、`\t` 转 4 空格、行首游标 `›`/`❯`/`▸` 与 `> 数字.` 规范为 `· ` 避免官方 Wmux `autonomy-off` 审批误判），取消 TAB、4,000 字与 16,000 命令行门槛，**35,000 UTF-16 单元以内全部原文直贴**；仅超 35,000 单元极端大文本原子落盘原件并附前 1,200 字内联预览防上下文压缩归零。
+  - `wmux/wmux-rpc.js` 新增 `--stdin` 标准输入管道、按长度自适应 RPC 超时、传输边界剥离裸 `\x1b[200~`/`\x1b[201~`，并为 `--cr-paste` 增加 >2048B 自动 `≤1024B UTF-8 / 80ms` 码点安全分块（根治 Windows ConPTY 4KB 输入缓冲溢出乱序）；`feishu_bridge.wmux()` 对所有 `paste` 调用透明升级走 `--stdin` 与自适应超时；Windows Kimi 同步启用 `--cr-paste`（根治 Kimi 2.5.3 裸 LF 吐出 `[13;5u[57442;1:3u` 乱码并提速 9×）；AGY 补齐折叠草稿 `[Pasted text #N +K lines]` 行数匹配，Codex 补齐超长粘贴渲染等待上限。
+- **彻底移除主目录 `~/wmux-rpc.js` 影子副本与查找顺序（`adaddc5`、`46a32f8`）**：`feishu/bridge_env.py:resolve_wmux_rpc()` 固定只解析仓库正本 `wmux/wmux-rpc.js`（仅保留测试用 `WMUX_RPC_PATH`），删除本机遗留 `~/wmux-rpc.js` 与过时注释，同步修复 `tests/eval_plan931.py`。
+- **AGY 滞留草稿自愈与 Cron 卡片告警修复（`adaddc5`）**：`bridge_inbox.py` 持久化 `submitted_prompt` 并支持有界（最多 2 次、排除 `cron:%`）清除重排；`_recover_stuck_agy_uncertain_prompt` 覆盖 AGY 无 `handoff` 场景与截断/`--cr-paste` 污染草稿清理；`cron_due._alert` 改走 Card 2.0 卡片与 `message_uuid` 幂等及 60s 退避，消除 `bridge_cron.py` 禁令静默告警循环。
+- **四平台真机与全量验证**：隔离真机逐字 SHA-256 验收覆盖全部 4 个平台——`agy` 1.5.25（1K–35,011 字 + 9 组极限 corner case 全绿）、`codex/cxp2` 0.174.0（1K–35,017 字 + 9 组极限 corner case 全绿）、`kimi/kp` 2.5.3（5/5 全绿，16K 2.11s 零乱码）、`claude/ccp` 2.1.312（5/5 内文 SHA-256 100% 一致）；10 组核心测试套件 399 passed / 73 subtests passed。
+- **升级与生效**：拉取 `v0.50.0` 后重载本机 `bridge_cron.py`、`bridge_watchdog.py` 及全部 `feishu_bridge.py` 进程即可生效，无需重启 Wmux 或业务会话；旧会话历史中的 `[桥转交]` 指针仍由 `bridge_watchdog.py` 兼容展开。
 
 ## v0.49.0 — 2026-12-01 · 表格与 PRD 评审改动样式 SOP-153、四平台技能与轻量 Formal Verification Lint
 
