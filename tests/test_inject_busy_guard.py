@@ -385,6 +385,157 @@ class InjectBusyGuardTest(unittest.TestCase):
         self.assertEqual(calls[2], ("enter", "pty", "--allow-ws", "ws"))
         self.assertIn(30, read_tails)
 
+    def test_resolve_wmux_rpc_prefers_repo_copy_over_stale_home_copy(self):
+        import tempfile
+        from pathlib import Path
+        import bridge_env
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            repo_rpc = root / "wmux" / "wmux-rpc.js"
+            repo_rpc.parent.mkdir(parents=True)
+            repo_rpc.write_text("// repo latest", encoding="utf-8")
+            home = Path(tmp) / "home"
+            home.mkdir(parents=True)
+            stale_home = home / "wmux-rpc.js"
+            stale_home.write_text("// stale home", encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if k != "WMUX_RPC_PATH"}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(Path, "home", return_value=home):
+                self.assertEqual(bridge_env.resolve_wmux_rpc(root), repo_rpc)
+                repo_rpc.unlink()
+                self.assertEqual(bridge_env.resolve_wmux_rpc(root), stale_home)
+            override = str(Path(tmp) / "custom-rpc.js")
+            with mock.patch.dict(os.environ, {"WMUX_RPC_PATH": override}, clear=False), \
+                 mock.patch.object(Path, "home", return_value=home):
+                self.assertEqual(bridge_env.resolve_wmux_rpc(root), Path(override))
+
+    def test_agy_recovers_wrapped_uncertain_prompt_without_codex_handoff(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            bot_name = "unit-agy-wrap"
+            mid = "om_wrap_001"
+            inbox = fb.bridge_inbox.Inbox(sd, bot_name)
+            inbox.receive({"message": {"message_id": mid, "chat_id": "oc_1"}})
+            inbox.claim()
+            full_prompt = (
+                "[桥转交] 请先读取 UTF-8 文件 "
+                "D:/410_VibeCoding/Post/tools/link16-agent-infra/feishu/_state/"
+                "bridge-inbox-unit-agy-wrap-fe76e404113e49d2d48ab742.txt 中的完整用户原文（155 字），"
+                f"按原文处理本条消息。 [飞书 from=tb25-link16 to={bot_name} via=群:tb24-25交流水吧 route=a2a mid={mid}]"
+            )
+            inbox.boundary(mid, prompt=full_prompt, session=None, handoff=None)
+            inbox.fail(mid, RuntimeError("TimeoutExpired"), retryable=True)
+            self.assertEqual(inbox.get(mid)["state"], "uncertain")
+            self.assertIsNone(inbox.get(mid)["handoff"])
+
+            wrapped_screen = (
+                "────────────────────────────────────────\n"
+                "> [桥转交] 请先读取 UTF-8 文件 D:/410_VibeCoding/Post/tools/link16-agent-\n"
+                "  infra/feishu/_state/bridge-inbox-unit-agy-wrap-fe76e404113e49d2d48ab742.txt\n"
+                "  中的完整用户原文（155 字），按原文处理本条消息。 [飞书 from=tb25-link16\n"
+                f"  to={bot_name} via=群:tb24-25交流水吧 route=a2a mid={mid}]\n"
+                "────────────────────────────────────────\n"
+                "? for shortcuts\n"
+            )
+            empty_screen = (
+                "────────────────────────────────────────\n"
+                ">\n"
+                "────────────────────────────────────────\n"
+                "? for shortcuts\n"
+            )
+            calls = []
+            with mock.patch.object(fb, "STATE_DIR", sd), \
+                 mock.patch.object(fb.bridge_activity, "read_activity", return_value={"state": "idle"}), \
+                 mock.patch.object(fb, "wmux", side_effect=lambda *a: calls.append(a)), \
+                 mock.patch.object(fb, "read_screen", return_value=empty_screen), \
+                 mock.patch("time.sleep"):
+                res = fb._recover_stuck_agy_uncertain_prompt(
+                    "pty", "ws", {"name": bot_name, "agent": "agy"}, wrapped_screen,
+                )
+            self.assertEqual(res, (mid, "submitted"))
+            self.assertEqual(calls[0][0], "rpc")
+            self.assertEqual(calls[1][0], "enter")
+
+    def test_agy_clears_and_requeues_truncated_uncertain_prompt_only(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            bot_name = "unit-agy-trunc"
+            mid = "om_trunc_001"
+            inbox = fb.bridge_inbox.Inbox(sd, bot_name)
+            inbox.receive({"message": {"message_id": mid, "chat_id": "oc_1"}})
+            inbox.claim()
+            full_prompt = (
+                "[桥转交] 请先读取 UTF-8 文件 "
+                "D:/410_VibeCoding/Post/tools/link16-agent-infra/feishu/_state/"
+                "bridge-inbox-unit-agy-trunc-abcd1234.txt 中的完整用户原文（155 字），"
+                f"按原文处理本条消息。 [飞书 from=tb25-link16 to={bot_name} via=DM route=p2a mid={mid}]"
+            )
+            inbox.boundary(mid, prompt=full_prompt, session=None, handoff=None)
+            inbox.fail(mid, RuntimeError("TimeoutExpired"), retryable=True)
+
+            truncated_screen = (
+                "────────────────────────────────────────\n"
+                "> [桥转交] 请先读取 UTF-8 文件 D:/410_VibeCoding/Post/tools/link16-agent-\n"
+                "  infra/feishu/_state/bridge-inbox-unit-agy-trunc\n"
+                "────────────────────────────────────────\n"
+                "? for shortcuts\n"
+            )
+            empty_screen = (
+                "────────────────────────────────────────\n"
+                ">\n"
+                "────────────────────────────────────────\n"
+                "? for shortcuts\n"
+            )
+            calls = []
+            with mock.patch.object(fb, "STATE_DIR", sd), \
+                 mock.patch.object(fb.bridge_activity, "read_activity", return_value={"state": "idle"}), \
+                 mock.patch.object(fb, "wmux", side_effect=lambda *a: calls.append(a)), \
+                 mock.patch.object(fb, "read_screen", return_value=empty_screen), \
+                 mock.patch("time.sleep"):
+                res = fb._recover_stuck_agy_uncertain_prompt(
+                    "pty", "ws", {"name": bot_name, "agent": "agy"}, truncated_screen,
+                )
+            self.assertEqual(res, (mid, "cleared"))
+            self.assertEqual(calls[0][0], "rpc")
+            self.assertEqual(calls[1], ("key", "pty", "ctrl+c", "--allow-ws", "ws"))
+            self.assertEqual(inbox.get(mid)["state"], "queued")
+
+            human_screen = (
+                "────────────────────────────────────────\n"
+                "> 这是主人自己打到一半还没发出去的一段很长的草稿内容，绝对不能自动清理\n"
+                "────────────────────────────────────────\n"
+                "? for shortcuts\n"
+            )
+            human_calls = []
+            with mock.patch.object(fb, "STATE_DIR", sd), \
+                 mock.patch.object(fb.bridge_activity, "read_activity", return_value={"state": "idle"}), \
+                 mock.patch.object(fb, "wmux", side_effect=lambda *a: human_calls.append(a)), \
+                 mock.patch.object(fb, "read_screen", return_value=empty_screen), \
+                 mock.patch("time.sleep"):
+                res_human = fb._recover_stuck_agy_uncertain_prompt(
+                    "pty", "ws", {"name": bot_name, "agent": "agy"}, human_screen,
+                )
+            self.assertIsNone(res_human)
+            self.assertEqual(human_calls, [])
+
+    def test_idle_wedged_surface_alert_includes_diagnostic_and_recovery_hint(self):
+        wedged_msg = fb._format_surface_unavailable_alert(
+            "tb25-lab-3", 174, "未识别到输入框边界（末行：esc to cancel）", idle_wedged=True,
+        )
+        self.assertIn("底层会话已空闲", wedged_msg)
+        self.assertIn("/close", wedged_msg)
+        normal_msg = fb._format_surface_unavailable_alert(
+            "tb25-lab-0", 12, "已有未提交草稿", idle_wedged=False,
+        )
+        self.assertNotIn("底层会话已空闲", normal_msg)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

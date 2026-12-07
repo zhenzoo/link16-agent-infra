@@ -11,6 +11,8 @@ import turn_recovery
 MAX_STARTS = 3
 RETRY_SEC = 20
 MAX_AGE_SEC = 24 * 60 * 60
+ALERT_RETRY_BACKOFF_SEC = 60.0
+_ALERT_RETRY_AFTER = {}
 
 
 def spec(job):
@@ -163,7 +165,10 @@ def _alert(fb, bot, inbox, row, reason, log, *, pending=False):
         inbox.due_update(row['id'], error=reason, failed=True, phase='stopped')
     if inbox.get(row['id'])['state'] in ('done', 'cancelled'):
         return
-    # Same idempotency key across a crash between the HTTP ack and local commit.
+    backoff_key = (bot['name'], row['id'], notice_key)
+    now_mono = time.monotonic()
+    if ALERT_RETRY_BACKOFF_SEC > 0 and now_mono < _ALERT_RETRY_AFTER.get(backoff_key, 0.0):
+        return
     kind = 'cron-pending' if pending else 'cron-alert'
     key = hashlib.sha256(f"{kind}:{bot['name']}:{row['id']}".encode()).hexdigest()[:40]
     target = fb.load_owner(bot['name'])
@@ -174,13 +179,31 @@ def _alert(fb, bot, inbox, row, reason, log, *, pending=False):
               '已停止自动提交，原任务和现场记录保留，可按记录排障恢复。')
     message = f"⚠️ 定时任务 {context['job']['name']}（{context['stamp']}）未完成接收确认：{reason}。{status}"
     try:
-        sent = fb._send_text_message(bot['app_id'], bot['app_secret'], target, message, message_uuid=key)
+        if hasattr(fb, '_send_owner_card_message'):
+            sent = fb._send_owner_card_message(
+                bot['app_id'], bot['app_secret'], target, message,
+                bot_name=bot['name'], message_uuid=key,
+            )
+        elif hasattr(fb, '_send_interactive_message') and hasattr(fb, '_card_payload'):
+            payload = fb._card_payload(message, bot_name=bot['name'])
+            sent = fb._send_interactive_message(
+                bot['app_id'], bot['app_secret'], target, payload, message_uuid=key,
+            )
+        else:
+            raise RuntimeError('feishu_bridge 缺少交互卡片发送接口，拒绝向主人降级纯文本')
         if sent:
+            _ALERT_RETRY_AFTER.pop(backoff_key, None)
             inbox.due_update(row['id'], **{notice_key: sent})
         else:
+            if ALERT_RETRY_BACKOFF_SEC > 0:
+                _ALERT_RETRY_AFTER[backoff_key] = time.monotonic() + ALERT_RETRY_BACKOFF_SEC
             log(f"due[{row['id']}] 告警发送未确认")
     except Exception as exc:
-        log(f"due[{row['id']}] 告警待重试：{type(exc).__name__}")
+        if ALERT_RETRY_BACKOFF_SEC > 0:
+            _ALERT_RETRY_AFTER[backoff_key] = time.monotonic() + ALERT_RETRY_BACKOFF_SEC
+        detail = str(exc).strip()[:120]
+        suffix = f": {detail}" if detail else ""
+        log(f"due[{row['id']}] 告警待重试：{type(exc).__name__}{suffix}")
 
 
 def alert_pending(fb, bot, log):

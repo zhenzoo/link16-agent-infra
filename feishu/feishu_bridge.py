@@ -2154,6 +2154,29 @@ def _close_bracketed_paste(pty, workspace_id, allow):
         pass
 
 
+def _saved_prompt_for_inbox_row(inbox, row):
+    if not row or not row.get("digest"):
+        return ""
+    expected_digest = row["digest"]
+    candidates = []
+    if row.get("submitted_prompt"):
+        candidates.append(row["submitted_prompt"])
+    if row.get("handoff"):
+        try:
+            saved_prompt = json.loads(row["handoff"]).get("prompt") or ""
+            if saved_prompt:
+                candidates.append(saved_prompt)
+        except ValueError:
+            pass
+    last_prompt = inbox.last_prompt()
+    if last_prompt:
+        candidates.append(last_prompt)
+    for text in candidates:
+        if bridge_inbox.prompt_digest(text) == expected_digest:
+            return text
+    return ""
+
+
 def _recover_stuck_agy_uncertain_prompt(pty, workspace_id, runtime_bot, screen):
     if not runtime_bot or agent_runtime.runtime_name(runtime_bot) != "agy":
         return None
@@ -2166,50 +2189,114 @@ def _recover_stuck_agy_uncertain_prompt(pty, workspace_id, runtime_bot, screen):
     if not draft:
         return None
     collapsed = re.sub(r"\s+", " ", draft).strip()
-    envelopes = re.findall(r"\[飞书 [^\]\r\n]*\]", collapsed)
-    if not envelopes:
-        return None
-    fields = dict(re.findall(r"(?:^|\s)(to|mid|route)=([^\]\s]+)", envelopes[-1]))
-    if fields.get("to") != bot_name or fields.get("route") not in {"p2a", "p2a-ext", "a2a"}:
-        return None
-    stuck_mid = fields.get("mid")
-    if not stuck_mid:
-        return None
+    compact_draft = "".join(draft.split())
     try:
         inbox = bridge_inbox.Inbox(STATE_DIR, bot_name)
-        row = inbox.get(stuck_mid)
     except Exception:
         return None
-    if not row or row.get("state") not in {"submitting", "uncertain"} or not row.get("digest"):
-        return None
-    expected_digest = row["digest"]
-    matched = (
-        bridge_inbox.prompt_digest(draft) == expected_digest
-        or bridge_inbox.prompt_digest(collapsed) == expected_digest
-    )
-    if not matched and row.get("handoff"):
-        try:
-            saved_prompt = json.loads(row["handoff"]).get("prompt") or ""
-        except ValueError:
-            saved_prompt = ""
-        if saved_prompt and bridge_inbox.prompt_digest(saved_prompt) == expected_digest:
-            matched = "".join(draft.split()) == "".join(saved_prompt.split())
-    if not matched:
+    candidates = []
+    seen_ids = set()
+    envelopes = re.findall(r"\[飞书 [^\]\r\n]*\]", collapsed)
+    if envelopes:
+        fields = dict(re.findall(r"(?:^|\s)(to|mid|route)=([^\]\s]+)", envelopes[-1]))
+        if fields.get("to") == bot_name and fields.get("route") in {"p2a", "p2a-ext", "a2a"} and fields.get("mid"):
+            try:
+                direct = inbox.get(fields["mid"])
+            except Exception:
+                direct = None
+            if direct and direct.get("state") in {"submitting", "uncertain"} and direct.get("digest"):
+                candidates.append(direct)
+                seen_ids.add(direct["id"])
+    try:
+        recent = inbox.latest_uncertain_submissions(limit=3)
+    except Exception:
+        recent = []
+    for row in recent:
+        if row.get("id") and row["id"] not in seen_ids:
+            candidates.append(row)
+            seen_ids.add(row["id"])
+    if not candidates:
         return None
     allow = ["--allow-ws", workspace_id]
-    _close_bracketed_paste(pty, workspace_id, allow)
-    time.sleep(0.2)
-    for i in range(INJECT_VERIFY_TRIES):
-        wmux("enter", pty, *allow)
-        time.sleep(INJECT_VERIFY_FIRST if i == 0 else INJECT_VERIFY_POLL)
-        try:
-            after = read_screen(pty, None)
-        except RuntimeError:
-            after = ""
-        if _agy_empty_composer(after):
-            blog(bot_name, f"🔧 已自动提交输入框中滞留的未提交桥消息 mid={stuck_mid}")
-            return stuck_mid
+    for row in candidates:
+        expected_digest = row["digest"]
+        saved_prompt = _saved_prompt_for_inbox_row(inbox, row)
+        compact_saved = "".join(saved_prompt.split()) if saved_prompt else ""
+        matched = (
+            bridge_inbox.prompt_digest(draft) == expected_digest
+            or bridge_inbox.prompt_digest(collapsed) == expected_digest
+            or bool(compact_saved and compact_draft == compact_saved)
+        )
+        if not matched:
+            continue
+        _close_bracketed_paste(pty, workspace_id, allow)
+        time.sleep(0.2)
+        for i in range(INJECT_VERIFY_TRIES):
+            wmux("enter", pty, *allow)
+            time.sleep(INJECT_VERIFY_FIRST if i == 0 else INJECT_VERIFY_POLL)
+            try:
+                after = read_screen(pty, None)
+            except RuntimeError:
+                after = ""
+            if _agy_empty_composer(after):
+                blog(bot_name, f"🔧 已自动提交输入框中滞留的未提交桥消息 mid={row['id']}")
+                return row["id"], "submitted"
+        return None
+    if len(compact_draft) < 24:
+        return None
+    for row in candidates:
+        saved_prompt = _saved_prompt_for_inbox_row(inbox, row)
+        compact_saved = "".join(saved_prompt.split()) if saved_prompt else ""
+        if not compact_saved:
+            continue
+        is_truncated = compact_saved.startswith(compact_draft) and compact_draft != compact_saved
+        is_cr_paste_polluted = compact_draft == compact_saved + "--cr-paste"
+        if not (is_truncated or is_cr_paste_polluted):
+            continue
+        _close_bracketed_paste(pty, workspace_id, allow)
+        time.sleep(0.15)
+        cleared = False
+        for key in ("ctrl+c", "esc"):
+            try:
+                wmux("key", pty, key, *allow)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                continue
+            time.sleep(0.3)
+            try:
+                after = read_screen(pty, None)
+            except RuntimeError:
+                after = ""
+            if _agy_empty_composer(after):
+                cleared = True
+                break
+        if cleared:
+            requeued = inbox.requeue_cleared_uncertain(row["id"], "已清除滞留未提交残缺桥草稿并重新排队")
+            blog(
+                bot_name,
+                f"🔧 已清除输入框中滞留的未提交残缺桥草稿 mid={row['id']}（{'已重新入队' if requeued else '已释放输入面'}）",
+            )
+            return row["id"], "cleared"
+        return None
     return None
+
+
+def _format_surface_unavailable_alert(bname, attempts, err_text, *, idle_wedged=False):
+    diag_line = (
+        "- 诊断：底层会话已空闲，但 wmux 终端屏面持续无法识别输入框边界（疑似 wmux 渲染缓冲卡滞或 TUI 停留在非输入层）。\n"
+        if idle_wedged else ""
+    )
+    disposal_line = (
+        "- 处置：可发 `/screen` 查看现场；若确认无进行中任务，发 `/close` 后 `/new` 重建该面板即可恢复。"
+        if idle_wedged else
+        "- 处置：可发 `/screen` 查看现场或在终端处理后自动续投。"
+    )
+    return (
+        f"⚠️ **[{bname}] 终端输入框持续不可注入（第 {attempts} 次重试）**\n\n"
+        f"- 原因：{err_text}\n"
+        f"{diag_line}"
+        "- 状态：原消息已保存在收件队列，零丢失并将继续自动重试。\n"
+        f"{disposal_line}"
+    )
 
 
 def _composer_holds_paste(screen, marker):
@@ -2313,11 +2400,15 @@ def _inject_unlocked(pty, workspace_id, marker, *, runtime_bot=None, require_nat
                 raise bridge_inbox.InputSurfaceUnavailable('输入框无法读取；本次零写入') from exc
             empty, diag = _agy_surface_diagnosis(screen)
         if not empty:
-            recovered_mid = _recover_stuck_agy_uncertain_prompt(pty, workspace_id, runtime_bot, screen)
-            if recovered_mid:
-                raise bridge_inbox.InputSurfaceUnavailable(
+            recovered = _recover_stuck_agy_uncertain_prompt(pty, workspace_id, runtime_bot, screen)
+            if recovered:
+                recovered_mid, action = recovered if isinstance(recovered, tuple) else (recovered, "submitted")
+                notice = (
+                    f'已清除粘贴超时残留的未提交残缺桥草稿 {recovered_mid}，等待重新投递'
+                    if action == "cleared" else
                     f'已自动提交滞留的未提交桥消息 {recovered_mid}，等待其接手后再投递本条'
                 )
+                raise bridge_inbox.InputSurfaceUnavailable(notice)
             detail = "AGY 评分条遮挡输入框且自动 Skip 后仍未恢复" if diag == "feedback_survey" else diag
             raise bridge_inbox.InputSurfaceUnavailable(
                 f'输入框已有未提交草稿或画面未就绪；本次零写入（{detail}）'
@@ -3144,14 +3235,18 @@ def _send_interactive_message(app_id, app_secret, target, payload, message_uuid=
     return (result.get("data") or {}).get("message_id") if result.get("code") == 0 else None
 
 
+def _send_owner_card_message(app_id, app_secret, target, text, *, bot_name=None, message_uuid=None):
+    payload = _card_payload(text, bot_name=bot_name)
+    return _send_interactive_message(app_id, app_secret, target, payload, message_uuid=message_uuid)
+
+
 def _send_owner_outage_notice(bot, target, text):
     bname = bot["name"]
     if not target:
         blog(bname, f"未能通知主人：{text}")
         return False
     try:
-        payload = _card_payload(f"[{bname}] {text}", bot_name=bname)
-        sent = _send_interactive_message(bot["app_id"], bot["app_secret"], target, payload)
+        sent = _send_owner_card_message(bot["app_id"], bot["app_secret"], target, f"[{bname}] {text}", bot_name=bname)
     except Exception as exc:  # noqa: BLE001
         sent = None
         blog(bname, f"通知主人失败：{str(exc)[:120] or type(exc).__name__}")
@@ -5584,11 +5679,15 @@ def _run_bot(bot_name=None):
                         owner_tgt = load_owner(bname) or sess.get('open_id') or sess.get('chat_id')
                         if owner_tgt:
                             surface_alert_at[bname] = now_ts
-                            alert_text = (
-                                f"⚠️ **[{bname}] 终端输入框持续不可注入（第 {attempts} 次重试）**\n\n"
-                                f"- 原因：{str(exc)[:180]}\n"
-                                "- 状态：原消息已保存在收件队列，零丢失并将继续自动重试。\n"
-                                "- 处置：可发 `/screen` 查看现场或在终端处理后自动续投。"
+                            err_text = str(exc)[:180]
+                            idle_wedged = False
+                            if "未识别到输入框边界" in err_text:
+                                try:
+                                    idle_wedged = bridge_activity.read_activity(STATE_DIR, bot).get("state") == "idle"
+                                except Exception:  # noqa: BLE001
+                                    idle_wedged = False
+                            alert_text = _format_surface_unavailable_alert(
+                                bname, attempts, err_text, idle_wedged=idle_wedged,
                             )
                             try:
                                 await card_send(ch, owner_tgt, alert_text, bname)

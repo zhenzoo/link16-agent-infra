@@ -9,6 +9,7 @@ import pytest
 import bridge_cron as cron
 import bridge_inbox
 import cron_due as due
+import feishu_bridge as REAL_FB
 from tests.test_cron_session_reuse import scene
 
 DELIVER = cron._deliver
@@ -16,11 +17,13 @@ DELIVER = cron._deliver
 
 @pytest.fixture
 def scheduled(scene, monkeypatch):
+    due._ALERT_RETRY_AFTER.clear()
     s = scene
     s.fb.bridge_inbox = bridge_inbox
     s.fb.load_owner = Mock(return_value='owner')
     s.fb.load_session = Mock(return_value={})
-    s.fb._send_text_message = Mock(return_value='alert-id')
+    s.fb._send_owner_card_message = Mock(return_value='alert-id')
+    s.fb._send_text_message = Mock(side_effect=AssertionError('owner cron alert must use interactive card'))
     s.bot.update(app_id='test', app_secret='test')
     s.job.update(cron='0 0 * * *', enabled=True, _scheduled_stamp='2026-11-05 00:00')
     s.inbox = bridge_inbox.Inbox(s.fb.STATE_DIR, s.bot['name'])
@@ -149,8 +152,9 @@ def test_delayed_cron_alert_is_read_free_once_and_does_not_stop_recovery(schedul
     for _ in range(2):
         due.alert_pending(s.fb, s.bot, lambda m: None)
     after = s.inbox.get(s.row['id'])
-    s.fb._send_text_message.assert_called_once()
-    assert '仍按原记录检查和有界恢复' in s.fb._send_text_message.call_args.args[3]
+    s.fb._send_owner_card_message.assert_called_once()
+    assert '仍按原记录检查和有界恢复' in s.fb._send_owner_card_message.call_args.args[3]
+    s.fb._send_text_message.assert_not_called()
     assert after['state'] == before['state']
     assert after['attempts'] == before['attempts']
     assert after['retry_at'] == before['retry_at']
@@ -167,7 +171,7 @@ def test_delayed_cron_alert_is_read_free_once_and_does_not_stop_recovery(schedul
     s.fb._close_session_unlocked.assert_not_called()
 
 
-@pytest.mark.parametrize('runtime', ['claude', 'codex', 'kimi'])
+@pytest.mark.parametrize('runtime', ['claude', 'codex', 'kimi', 'agy'])
 def test_start_failure_is_bounded_persisted_and_alerted_once(scheduled, runtime):
     s = scheduled
     s.bot['agent'] = runtime
@@ -180,8 +184,8 @@ def test_start_failure_is_bounded_persisted_and_alerted_once(scheduled, runtime)
     assert json.loads(row['schedule'])['starts'] == 3
     assert s.fb._ensure_session_unlocked.call_count == 3
     s.fb._inject.assert_not_called()
-    s.fb._send_text_message.assert_called_once()
-    assert 'launcher failed' in s.fb._send_text_message.call_args.args[3]
+    s.fb._send_owner_card_message.assert_called_once()
+    assert 'launcher failed' in s.fb._send_owner_card_message.call_args.args[3]
     assert row['payload']
 
 
@@ -205,7 +209,7 @@ def test_crash_in_start_transaction_is_not_blindly_recreated(scheduled):
     s.process()
     assert s.inbox.get(s.row['id'])['state'] == 'failed'
     assert not s.events
-    s.fb._send_text_message.assert_called_once()
+    s.fb._send_owner_card_message.assert_called_once()
 
 
 @pytest.mark.parametrize('change', ['disabled', 'prompt', 'profile', 'removed', 'stop'])
@@ -265,20 +269,45 @@ def test_deferred_work_expires_alerts_once_and_keeps_prompt(scheduled):
     s.process()
     assert s.inbox.get(s.row['id'])['state'] == 'failed'
     assert s.inbox.get(s.row['id'])['payload']
-    s.fb._send_text_message.assert_called_once()
+    s.fb._send_owner_card_message.assert_called_once()
     assert not s.events
 
 
-def test_alert_http_retry_uses_same_idempotency_key(scheduled):
+def test_alert_http_retry_uses_same_idempotency_key(scheduled, monkeypatch):
     s = scheduled
+    monkeypatch.setattr(due, 'ALERT_RETRY_BACKOFF_SEC', 0.0)
     s.inbox.due_start(s.row['id'], due.MAX_STARTS)
-    s.fb._send_text_message.side_effect = [None, 'ack']
+    s.fb._send_owner_card_message.side_effect = [None, 'ack']
     s.process()
     s.process()
     s.process()
-    calls = s.fb._send_text_message.call_args_list
+    calls = s.fb._send_owner_card_message.call_args_list
     assert len(calls) == 2
     assert calls[0].kwargs['message_uuid'] == calls[1].kwargs['message_uuid']
+
+
+def test_alert_failure_respects_backoff_and_uses_real_interactive_card(scheduled, monkeypatch):
+    s = scheduled
+    sent_cards = []
+    monkeypatch.setattr(REAL_FB, 'STATE_DIR', s.fb.STATE_DIR)
+    monkeypatch.setattr(REAL_FB, '_send_interactive_message',
+                        lambda app_id, app_secret, target, payload, message_uuid=None:
+                        sent_cards.append((app_id, app_secret, target, payload, message_uuid)) or 'om_card_due')
+    s.fb._send_owner_card_message = Mock(side_effect=RuntimeError('transient network error'))
+    logs = []
+    s.inbox.due_start(s.row['id'], due.MAX_STARTS)
+    due.process(s.fb, s.bot, [s.job], cron.fire, logs.append)
+    due.process(s.fb, s.bot, [s.job], cron.fire, logs.append)
+    assert s.fb._send_owner_card_message.call_count == 1
+    assert any('transient network error' in m for m in logs)
+    due._ALERT_RETRY_AFTER.clear()
+    s.fb._send_owner_card_message = REAL_FB._send_owner_card_message
+    due.process(s.fb, s.bot, [s.job], cron.fire, logs.append)
+    assert len(sent_cards) == 1
+    assert sent_cards[0][2] == 'owner'
+    assert sent_cards[0][3].get('schema') == '2.0'
+    assert sent_cards[0][4]
+    assert json.loads(s.inbox.get(s.row['id'])['schedule'])['notice'] == 'om_card_due'
 
 
 def test_tick_registers_all_bots_before_work_and_names_do_not_collide(scheduled, monkeypatch):
@@ -313,7 +342,7 @@ def test_due_registration_commits_even_if_lastfire_write_crashes(scheduled, monk
     assert len(s.inbox.due_rows()) == 1
 
 
-@pytest.mark.parametrize('runtime', ['claude', 'codex', 'kimi'])
+@pytest.mark.parametrize('runtime', ['claude', 'codex', 'kimi', 'agy'])
 def test_an_older_unconfirmed_occurrence_prevents_new_duplicate(scheduled, runtime):
     s = scheduled
     s.bot['agent'] = runtime

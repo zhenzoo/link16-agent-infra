@@ -429,8 +429,10 @@ def test_surface_wait_cannot_credit_same_reservation_twice(scene):
 
 def test_due_surface_wait_has_no_repeat_alert_but_still_expires(scene, monkeypatch):
     import cron_due
+    cron_due._ALERT_RETRY_AFTER.clear()
     scene.fb.load_owner = Mock(return_value='owner')
-    scene.fb._send_text_message = Mock(return_value='notice')
+    scene.fb._send_owner_card_message = Mock(return_value='notice')
+    scene.fb._send_text_message = Mock(side_effect=AssertionError('owner cron alert must use interactive card'))
     scene.bot.update(app_id='test', app_secret='test')
     schedule = dict(job=scene.job, stamp='2026-11-02 00:00', profile='cxp',
                     starts=1, phase='pending', notice=None)
@@ -446,7 +448,7 @@ def test_due_surface_wait_has_no_repeat_alert_but_still_expires(scene, monkeypat
     row = scene.inbox.get(scene.row['id'])
     assert row['state'] == 'uncertain' and row['attempts'] == 0
     assert json.loads(row['payload'])['scheduled']['surface_wait']['count'] == 6
-    scene.fb._send_text_message.assert_not_called()
+    scene.fb._send_owner_card_message.assert_not_called()
     fire.assert_not_called()
     with scene.inbox.connect() as db:
         db.execute('UPDATE messages SET received=received-? WHERE id=?',
@@ -456,7 +458,8 @@ def test_due_surface_wait_has_no_repeat_alert_but_still_expires(scene, monkeypat
     row = scene.inbox.get(scene.row['id'])
     assert json.loads(row['schedule'])['phase'] == 'stopped'
     assert row['payload']
-    scene.fb._send_text_message.assert_called_once()
+    scene.fb._send_owner_card_message.assert_called_once()
+    scene.fb._send_text_message.assert_not_called()
     assert scene.fb._inject.call_count == 6
 
 

@@ -181,7 +181,7 @@ class Inbox:
         if not {'messages', 'resources', 'meta'} <= tables:
             return False
         columns = {row[1] for row in db.execute('PRAGMA table_info(messages)')}
-        return {'retry_at', 'received_digest', 'receipt', 'retry_safe', 'handoff', 'schedule'} <= columns
+        return {'retry_at', 'received_digest', 'receipt', 'retry_safe', 'handoff', 'schedule', 'submitted_prompt'} <= columns
 
     def _migrate(self, db):
         deadline = time.monotonic() + DB_TIMEOUT_SEC
@@ -211,6 +211,8 @@ class Inbox:
             db.execute('ALTER TABLE messages ADD COLUMN handoff TEXT')
         if 'schedule' not in {row[1] for row in db.execute('PRAGMA table_info(messages)')}:
             db.execute('ALTER TABLE messages ADD COLUMN schedule TEXT')
+        if 'submitted_prompt' not in {row[1] for row in db.execute('PRAGMA table_info(messages)')}:
+            db.execute('ALTER TABLE messages ADD COLUMN submitted_prompt TEXT')
         db.execute('''CREATE TABLE IF NOT EXISTS resources (
             message_id TEXT, resource_hash TEXT, path TEXT,
             PRIMARY KEY(message_id, resource_hash))''')
@@ -307,7 +309,7 @@ class Inbox:
             # A crash across the terminal submission boundary cannot prove
             # non-delivery. Never paste again without that proof.
             db.execute("UPDATE messages SET state='uncertain' WHERE state IN ('submitting','command')")
-            db.execute("UPDATE messages SET state='done',payload=NULL WHERE state='confirmed'")
+            db.execute("UPDATE messages SET state='done',payload=NULL,submitted_prompt=NULL WHERE state='confirmed'")
 
     def claim(self):
         with self.connect() as db:
@@ -340,10 +342,11 @@ class Inbox:
 
     def boundary(self, mid, *, prompt=None, session=None, handoff=None):
         with self.connect() as db:
-            cur = db.execute("""UPDATE messages SET state=?,digest=?,session=?,updated=?
+            cur = db.execute("""UPDATE messages SET state=?,digest=?,session=?,submitted_prompt=?,updated=?
                 WHERE id=? AND state='processing'""",
                 ('submitting' if prompt is not None else 'command',
-                 prompt_digest(prompt) if prompt is not None else None, session, time.time(), mid))
+                 prompt_digest(prompt) if prompt is not None else None, session,
+                 prompt if prompt is not None else None, time.time(), mid))
             if cur.rowcount != 1:
                 raise RuntimeError(f"inbound handoff is not in preparation: {mid}")
             if prompt is not None:
@@ -412,6 +415,26 @@ class Inbox:
                        (json.dumps(context, ensure_ascii=False), mid))
             return True
 
+    def latest_uncertain_submissions(self, limit=5):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT * FROM messages
+                   WHERE state IN ('submitting','uncertain') AND digest IS NOT NULL
+                   ORDER BY seq DESC LIMIT ?""",
+                (int(limit),),
+            )]
+
+    def requeue_cleared_uncertain(self, mid, reason, *, max_attempts=2):
+        with self.connect() as db:
+            cur = db.execute(
+                """UPDATE messages SET state='queued', retry_at=0, retry_safe=1,
+                   error=?, updated=?
+                   WHERE id=? AND state IN ('submitting','uncertain')
+                   AND id NOT LIKE 'cron:%' AND attempts<=? AND payload IS NOT NULL""",
+                (str(reason)[:300], time.time(), mid, int(max_attempts)),
+            )
+            return cur.rowcount == 1
+
     def last_prompt(self):
         with self.connect() as db:
             row = db.execute("SELECT value FROM meta WHERE key='last_prompt'").fetchone()
@@ -421,7 +444,7 @@ class Inbox:
         if not mid:
             return
         with self.connect() as db:
-            db.execute("""UPDATE messages SET state='cancelled',payload=NULL,updated=?
+            db.execute("""UPDATE messages SET state='cancelled',payload=NULL,submitted_prompt=NULL,updated=?
                 WHERE seq < (SELECT seq FROM messages WHERE id=?)
                 AND state IN ('queued','scheduled','awaiting_confirmation','uncertain','failed')""", (time.time(), mid))
             db.execute("DELETE FROM meta WHERE key='last_prompt'")
@@ -575,7 +598,7 @@ class Inbox:
         observed = prompt_digest(prompt)
         proof = json.dumps(receipt or {'source': 'UserPromptSubmit'}, ensure_ascii=False)
         with self.connect() as db:
-            cur = db.execute("""UPDATE messages SET state='done',payload=NULL,session=?,
+            cur = db.execute("""UPDATE messages SET state='done',payload=NULL,submitted_prompt=NULL,session=?,
                 received_digest=?,receipt=?,updated=? WHERE digest=?
                 AND (session IS NULL OR session=?)
                 AND state IN ('submitting','awaiting_confirmation','uncertain')""",
@@ -609,7 +632,7 @@ class Inbox:
                     if part_digest != row['digest']:
                         part_proof = json.dumps(dict(json.loads(proof), formatting='continued_quote'),
                                                 ensure_ascii=False)
-                    db.execute("""UPDATE messages SET state='done',payload=NULL,received_digest=?,
+                    db.execute("""UPDATE messages SET state='done',payload=NULL,submitted_prompt=NULL,received_digest=?,
                         receipt=?,handoff=?,updated=? WHERE id=?""",
                         (part_digest, part_proof, json.dumps(context, ensure_ascii=False), time.time(), row['id']))
                     count += 1
@@ -634,7 +657,8 @@ class Inbox:
         with self.connect() as db:
             db.execute("""UPDATE messages SET
                 state=CASE WHEN state='submitting' THEN 'awaiting_confirmation' ELSE 'done' END,
-                payload=CASE WHEN state='submitting' THEN payload ELSE NULL END,updated=?
+                payload=CASE WHEN state='submitting' THEN payload ELSE NULL END,
+                submitted_prompt=CASE WHEN state='submitting' THEN submitted_prompt ELSE NULL END,updated=?
                 WHERE id=? AND state IN ('processing','command','submitting','confirmed')""",
                 (time.time(), mid))
 
