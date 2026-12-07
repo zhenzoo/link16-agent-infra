@@ -26,9 +26,11 @@ sys.path.insert(0, str(HERE))
 import bridge_env
 import registry
 import turn_delivery_guard
+import zero_seat_guard
 
 STATE_DIR = HERE / "_state"
 SEND_SCRIPT = HERE / "send_feishu_msg.py"
+_SEND_CTX = threading.local()
 
 DEFAULT_CMD_TIMEOUT = 60.0
 DEFAULT_NEW_TIMEOUT = 120.0
@@ -389,6 +391,12 @@ def _send_one(sender: str, target: str, text: str, *, proactive: bool = True) ->
         "--json",
         "--proactive",
     ]
+    emergency_reason = getattr(_SEND_CTX, "emergency_reason", "") or ""
+    probe_batch_id = getattr(_SEND_CTX, "probe_batch_id", None)
+    if emergency_reason:
+        cmd.extend(["--emergency-probe-reason", emergency_reason])
+    if probe_batch_id:
+        cmd.extend(["--probe-batch-id", str(probe_batch_id)])
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     payload = {}
     if proc.stdout.strip():
@@ -417,6 +425,45 @@ def _timeout_for(command: str, cmd_timeout: float, new_timeout: float, hello_tim
     return cmd_timeout
 
 
+def _blocked_result(target: str, gate: dict) -> dict:
+    return {
+        "ok": False,
+        "blocked": True,
+        "blocked_by": "zero_seat_probe_guard",
+        "code": gate.get("code"),
+        "retry_after_sec": int(gate.get("retry_after_sec") or 0),
+        "target": target,
+        "failed_step": "cooldown_gate",
+        "reason": gate.get("reason") or "已受 0 号位带宽冷却门禁拦截",
+        "steps": [],
+        "elapsed_sec": 0.0,
+    }
+
+
+def _check_multi_target_burst(
+    sender: str,
+    targets: list[str],
+    commands: list[str],
+    *,
+    is_verify_start: bool = False,
+    emergency_reason: str = "",
+) -> list[dict] | None:
+    if len(targets) <= 1 or not commands:
+        return None
+    expanded_cmds = list(commands) * len(targets)
+    gate = zero_seat_guard.check_probe_gate(
+        STATE_DIR,
+        sender,
+        targets[0],
+        expanded_cmds,
+        is_verify_start=is_verify_start,
+        emergency_reason=emergency_reason,
+    )
+    if not gate["allow"]:
+        return [_blocked_result(t, gate) for t in targets]
+    return None
+
+
 def run_sequence(sender: str, target: str, commands: list[str], *,
                  proactive: bool = False,
                  cmd_timeout: float = DEFAULT_CMD_TIMEOUT,
@@ -424,51 +471,87 @@ def run_sequence(sender: str, target: str, commands: list[str], *,
                  hello_timeout: float = DEFAULT_HELLO_TIMEOUT,
                  wait_last_non_slash: bool = True,
                  verify_start: bool = False,
-                 verify_wait: float = DEFAULT_POST_DISPATCH_WAIT) -> dict:
+                 verify_wait: float = DEFAULT_POST_DISPATCH_WAIT,
+                 emergency_reason: str = "",
+                 is_verify_start: bool = False) -> dict:
     """Execute commands sequentially against one target; stop immediately on send/timeout/refusal."""
+    gate = zero_seat_guard.check_probe_gate(
+        STATE_DIR,
+        sender,
+        target,
+        commands,
+        is_verify_start=is_verify_start,
+        emergency_reason=emergency_reason,
+    )
+    if not gate["allow"]:
+        return _blocked_result(target, gate)
+    batch_id = (
+        zero_seat_guard.create_probe_batch(STATE_DIR, sender, target, commands)
+        if zero_seat_guard.is_zero_seat(sender)
+        else ""
+    )
     steps = []
     started = time.time()
     sent_unwaited_task = False
-    for idx, text in enumerate(commands):
-        is_last = idx == len(commands) - 1
-        is_slash = text.lstrip().startswith("/")
-        t0 = time.time()
-        sent = _send_one(sender, target, text, proactive=proactive)
-        if not sent["ok"]:
-            steps.append({**sent, "status": "send_failed", "elapsed_sec": round(time.time() - t0, 2)})
-            return {"ok": False, "target": target, "failed_step": text, "reason": sent["error"],
-                    "steps": steps, "elapsed_sec": round(time.time() - started, 2)}
-        if not is_slash and is_last and not wait_last_non_slash:
-            steps.append({**sent, "status": "sent_no_wait", "elapsed_sec": round(time.time() - t0, 2)})
-            sent_unwaited_task = True
-            continue
-        timeout = _timeout_for(text, cmd_timeout, new_timeout, hello_timeout)
-        reply = _wait_reply(sender, sent["request_mid"], timeout, sent_at=t0, chat_id=sent.get("to"))
-        elapsed = round(time.time() - t0, 2)
-        if not reply:
-            steps.append({**sent, "status": "timeout", "timeout_sec": timeout, "elapsed_sec": elapsed})
-            return {"ok": False, "target": target, "failed_step": text,
-                    "reason": f"等待回执超时（{int(timeout)}s，request_mid={sent['request_mid']}）",
-                    "steps": steps,
-                    "elapsed_sec": round(time.time() - started, 2)}
-        failed = is_slash and _is_error_reply(reply["body"])
-        step = {
-            **sent,
-            "status": "rejected" if failed else "ok",
-            "reply_mid": reply["reply_mid"],
-            "reply_peer": reply.get("reply_peer"),
-            "reply": reply["body"],
-            "elapsed_sec": elapsed,
-        }
-        steps.append(step)
-        if failed:
-            return {"ok": False, "target": target, "failed_step": text, "reason": reply["body"],
-                    "steps": steps, "elapsed_sec": round(time.time() - started, 2)}
+    prev_emergency = getattr(_SEND_CTX, "emergency_reason", "")
+    prev_batch = getattr(_SEND_CTX, "probe_batch_id", None)
+    _SEND_CTX.emergency_reason = emergency_reason
+    _SEND_CTX.probe_batch_id = batch_id or None
+    try:
+        for idx, text in enumerate(commands):
+            is_last = idx == len(commands) - 1
+            is_slash = text.lstrip().startswith("/")
+            t0 = time.time()
+            sent = _send_one(sender, target, text, proactive=proactive)
+            if not sent["ok"]:
+                steps.append({**sent, "status": "send_failed", "elapsed_sec": round(time.time() - t0, 2)})
+                return {"ok": False, "target": target, "failed_step": text, "reason": sent["error"],
+                        "steps": steps, "elapsed_sec": round(time.time() - started, 2)}
+            if zero_seat_guard.is_zero_seat(sender):
+                if is_slash:
+                    zero_seat_guard.record_control_event(
+                        STATE_DIR, sender, target, text,
+                        message_id=sent.get("request_mid"), batch_id=batch_id or None,
+                    )
+                else:
+                    zero_seat_guard.record_dispatch(
+                        STATE_DIR, sender, target, message_id=sent.get("request_mid"),
+                    )
+            if not is_slash and is_last and not wait_last_non_slash:
+                steps.append({**sent, "status": "sent_no_wait", "elapsed_sec": round(time.time() - t0, 2)})
+                sent_unwaited_task = True
+                continue
+            timeout = _timeout_for(text, cmd_timeout, new_timeout, hello_timeout)
+            reply = _wait_reply(sender, sent["request_mid"], timeout, sent_at=t0, chat_id=sent.get("to"))
+            elapsed = round(time.time() - t0, 2)
+            if not reply:
+                steps.append({**sent, "status": "timeout", "timeout_sec": timeout, "elapsed_sec": elapsed})
+                return {"ok": False, "target": target, "failed_step": text,
+                        "reason": f"等待回执超时（{int(timeout)}s，request_mid={sent['request_mid']}）",
+                        "steps": steps,
+                        "elapsed_sec": round(time.time() - started, 2)}
+            failed = is_slash and _is_error_reply(reply["body"])
+            step = {
+                **sent,
+                "status": "rejected" if failed else "ok",
+                "reply_mid": reply["reply_mid"],
+                "reply_peer": reply.get("reply_peer"),
+                "reply": reply["body"],
+                "elapsed_sec": elapsed,
+            }
+            steps.append(step)
+            if failed:
+                return {"ok": False, "target": target, "failed_step": text, "reason": reply["body"],
+                        "steps": steps, "elapsed_sec": round(time.time() - started, 2)}
+    finally:
+        _SEND_CTX.emergency_reason = prev_emergency
+        _SEND_CTX.probe_batch_id = prev_batch
     out = {"ok": True, "target": target, "steps": steps, "elapsed_sec": round(time.time() - started, 2)}
     if verify_start and sent_unwaited_task:
         startup = verify_startup_target(
             sender, target, wait_sec=verify_wait,
             proactive=proactive, cmd_timeout=cmd_timeout,
+            emergency_reason=emergency_reason,
         )
         out["startup_verify"] = startup
         out["elapsed_sec"] = round(time.time() - started, 2)
@@ -624,9 +707,17 @@ def classify_startup_screen(screen: dict, *, activity_state: str | None = None) 
 
 
 def inspect_target(sender: str, target: str, *, proactive: bool = False,
-                   cmd_timeout: float = DEFAULT_CMD_TIMEOUT) -> dict:
+                   cmd_timeout: float = DEFAULT_CMD_TIMEOUT,
+                   emergency_reason: str = "") -> dict:
     meta = _resolve_target_meta(target)
-    res = run_sequence(sender, target, ["/account", "/screen"], proactive=proactive, cmd_timeout=cmd_timeout)
+    res = run_sequence(
+        sender,
+        target,
+        ["/account", "/screen"],
+        proactive=proactive,
+        cmd_timeout=cmd_timeout,
+        emergency_reason=emergency_reason,
+    )
     out = {
         "ok": res["ok"],
         "target": target,
@@ -637,6 +728,11 @@ def inspect_target(sender: str, target: str, *, proactive: bool = False,
     if not res["ok"]:
         out["failed_step"] = res.get("failed_step")
         out["reason"] = res.get("reason")
+        if res.get("blocked"):
+            out["blocked"] = True
+            out["blocked_by"] = res.get("blocked_by")
+            out["code"] = res.get("code")
+            out["retry_after_sec"] = res.get("retry_after_sec")
         return out
     acc = parse_account_reply(res["steps"][0]["reply"])
     scr = parse_screen_reply(res["steps"][1]["reply"])
@@ -656,8 +752,46 @@ def verify_startup_target(
     proactive: bool = False,
     cmd_timeout: float = DEFAULT_CMD_TIMEOUT,
     sleep_fn=time.sleep,
+    emergency_reason: str = "",
 ) -> dict:
     meta = _resolve_target_meta(target)
+    first_cmds = ["/account", "/screen"] if include_account else ["/screen"]
+    gate = zero_seat_guard.check_probe_gate(
+        STATE_DIR,
+        sender,
+        target,
+        first_cmds,
+        is_verify_start=True,
+        emergency_reason=emergency_reason,
+    )
+    if not gate["allow"]:
+        return {
+            "ok": False,
+            "running": False,
+            "blocked": True,
+            "blocked_by": "zero_seat_probe_guard",
+            "code": gate.get("code"),
+            "retry_after_sec": int(gate.get("retry_after_sec") or 0),
+            "verdict": "blocked_by_cooldown",
+            "target": target,
+            "resolved_target": meta["canonical"],
+            "session_state": "unknown",
+            "is_busy": False,
+            "fatal_error": None,
+            "fatal_error_code": None,
+            "fatal_error_line": None,
+            "transient_network_error": False,
+            "feedback_prompt": False,
+            "tail_summary": "",
+            "tail": "",
+            "failed_step": "cooldown_gate",
+            "reason": gate.get("reason"),
+            "action_hint": gate.get("reason"),
+            "wait_sec": 0.0,
+            "attempts": 0,
+            "elapsed_sec": 0.0,
+            "steps": [],
+        }
     started = time.time()
     wait_total = max(0.0, float(wait_sec))
     if wait_total > 0:
@@ -670,7 +804,15 @@ def verify_startup_target(
     for attempt in range(1, max_attempts + 1):
         attempts = attempt
         cmds = ["/account", "/screen"] if (include_account and attempt == 1) else ["/screen"]
-        res = run_sequence(sender, target, cmds, proactive=proactive, cmd_timeout=cmd_timeout)
+        res = run_sequence(
+            sender,
+            target,
+            cmds,
+            proactive=proactive,
+            cmd_timeout=cmd_timeout,
+            emergency_reason=emergency_reason,
+            is_verify_start=True,
+        )
         all_steps.extend(res.get("steps") or [])
         if not res["ok"]:
             return {
@@ -737,9 +879,14 @@ def switch_target(sender: str, target: str, account: str, *,
                   proactive: bool = False,
                   cmd_timeout: float = DEFAULT_CMD_TIMEOUT,
                   new_timeout: float = DEFAULT_NEW_TIMEOUT,
-                  hello_timeout: float = DEFAULT_HELLO_TIMEOUT) -> dict:
+                  hello_timeout: float = DEFAULT_HELLO_TIMEOUT,
+                  emergency_reason: str = "") -> dict:
     if if_idle:
-        pre = run_sequence(sender, target, ["/screen"], proactive=proactive, cmd_timeout=cmd_timeout)
+        pre = run_sequence(
+            sender, target, ["/screen"],
+            proactive=proactive, cmd_timeout=cmd_timeout,
+            emergency_reason=emergency_reason,
+        )
         if not pre["ok"]:
             return pre
         scr = parse_screen_reply(pre["steps"][0]["reply"])
@@ -764,11 +911,13 @@ def switch_target(sender: str, target: str, account: str, *,
         new_timeout=new_timeout,
         hello_timeout=hello_timeout,
         wait_last_non_slash=wait_hello,
+        emergency_reason=emergency_reason,
     )
     if res["ok"] and verify_start and hello and not wait_hello:
         startup = verify_startup_target(
             sender, target, wait_sec=verify_wait,
             proactive=proactive, cmd_timeout=cmd_timeout,
+            emergency_reason=emergency_reason,
         )
         res["startup_verify"] = startup
         if not startup["ok"]:
@@ -997,14 +1146,15 @@ def main() -> int:
     s.add_argument("--bot", default=None)
     s.add_argument("--json", action="store_true")
 
-    ins = sub.add_parser("inspect", help="一键查现场：自动串行 /account + /screen（支持多目标并发）")
+    ins = sub.add_parser("inspect", help="一键查现场：自动串行 /account + /screen（受 30 分钟冷却门禁约束）")
     ins.add_argument("--bot", default=None)
     ins.add_argument("--target", action="append", required=True, help="目标 bot（可多次或逗号分隔）")
     ins.add_argument("--timeout", type=float, default=DEFAULT_CMD_TIMEOUT)
+    ins.add_argument("--emergency-reason", default="", help="主人当轮明确紧急指令旁路说明（仍受全局滑动窗口上限约束）")
     ins.add_argument("--proactive", action="store_true")
     ins.add_argument("--json", action="store_true")
 
-    vs = sub.add_parser("verify-start", help="派单后等待冷启动并自动 /screen 验屏，确认已进入运行态且无首调致命报错")
+    vs = sub.add_parser("verify-start", help="派单后冷启动 /screen 验屏（0 号位默认禁用，仅紧急人工显式放行）")
     vs.add_argument("--bot", default=None)
     vs.add_argument("--target", action="append", required=True, help="目标 bot（可多次或逗号分隔）")
     vs.add_argument("--wait", type=float, default=DEFAULT_POST_DISPATCH_WAIT, help="派后冷启动等待秒数（默认 25s）")
@@ -1012,10 +1162,11 @@ def main() -> int:
     vs.add_argument("--retry-wait", type=float, default=DEFAULT_VERIFY_RETRY_WAIT, help="cold 补查间隔秒数（默认 10s）")
     vs.add_argument("--with-account", action="store_true", help="首次验屏前同时查一次 /account")
     vs.add_argument("--timeout", type=float, default=DEFAULT_CMD_TIMEOUT)
+    vs.add_argument("--emergency-reason", default="", help="主人当轮明确紧急指令旁路说明")
     vs.add_argument("--proactive", action="store_true")
     vs.add_argument("--json", action="store_true")
 
-    sw = sub.add_parser("switch", help="一键换号（可选先 /close、后 /new 与打招呼，支持多目标并发）")
+    sw = sub.add_parser("switch", help="一键换号（可选先 /close、后 /new 与打招呼，受群控滑动窗口上限约束）")
     sw.add_argument("--bot", default=None)
     sw.add_argument("--target", action="append", required=True, help="目标 bot（可多次或逗号分隔）")
     sw.add_argument("--account", required=True, help="目标账号（如 agy、cxp、ccp）")
@@ -1023,12 +1174,13 @@ def main() -> int:
     sw.add_argument("--new", action="store_true", help="切号后立刻发 /new 冷启空会话（不传则懒启动）")
     sw.add_argument("--hello", default=None, help="切号/建会话后追加一条问候或首条任务文本")
     sw.add_argument("--no-wait-hello", action="store_true", help="发完 --hello 即返回，不等待对端终答")
-    sw.add_argument("--verify-start", action="store_true", help="配合 --hello --no-wait-hello，等待冷启动后自动 /screen 验屏")
+    sw.add_argument("--verify-start", action="store_true", help="配合 --hello --no-wait-hello 验屏（0 号位默认禁用）")
     sw.add_argument("--verify-wait", type=float, default=DEFAULT_POST_DISPATCH_WAIT, help="派后冷启动等待秒数（默认 25s）")
-    sw.add_argument("--if-idle", action="store_true", help="先 /screen 确认空闲才切，正在跑任务则中止")
+    sw.add_argument("--if-idle", action="store_true", help="先 /screen 确认空闲才切（受 30 分钟探测冷却门禁约束）")
     sw.add_argument("--timeout", type=float, default=DEFAULT_CMD_TIMEOUT)
     sw.add_argument("--new-timeout", type=float, default=DEFAULT_NEW_TIMEOUT)
     sw.add_argument("--hello-timeout", type=float, default=DEFAULT_HELLO_TIMEOUT)
+    sw.add_argument("--emergency-reason", default="", help="主人当轮明确紧急指令旁路说明")
     sw.add_argument("--proactive", action="store_true")
     sw.add_argument("--json", action="store_true")
 
@@ -1047,12 +1199,12 @@ def main() -> int:
     sm.add_argument("--effort", default=None, help="目标 effort 档位或编号")
     sm.add_argument("--global", dest="is_global", action="store_true", help="显式写入该 profile 的全局默认")
     sm.add_argument("--reset", action="store_true", help="清除该 bot 的单 bot 覆盖配置")
-    sm.add_argument("--if-idle", action="store_true", help="先 /screen 确认空闲才设置，正在跑任务则中止")
+    sm.add_argument("--if-idle", action="store_true", help="先 /screen 确认空闲才设置（受 30 分钟探测冷却门禁约束）")
     sm.add_argument("--timeout", type=float, default=DEFAULT_CMD_TIMEOUT)
     sm.add_argument("--proactive", action="store_true")
     sm.add_argument("--json", action="store_true")
 
-    rn = sub.add_parser("run", help="执行任意有序命令链（每步验回执，失败即停，支持多目标并发）")
+    rn = sub.add_parser("run", help="执行任意有序命令链（受 30 分钟探测冷却与群控滑动窗口上限约束）")
     rn.add_argument("--bot", default=None)
     rn.add_argument("--target", action="append", required=True, help="目标 bot（可多次或逗号分隔）")
     rn.add_argument("--cmd", action="append", required=True, help="按顺序发送的命令或正文（可多次）")
@@ -1060,8 +1212,9 @@ def main() -> int:
     rn.add_argument("--new-timeout", type=float, default=DEFAULT_NEW_TIMEOUT)
     rn.add_argument("--hello-timeout", type=float, default=DEFAULT_HELLO_TIMEOUT)
     rn.add_argument("--no-wait-last", action="store_true", help="最后一条非斜杠消息发出后不等待回执")
-    rn.add_argument("--verify-start", action="store_true", help="配合 --no-wait-last，等待冷启动后自动 /screen 验屏")
+    rn.add_argument("--verify-start", action="store_true", help="配合 --no-wait-last 验屏（0 号位默认禁用）")
     rn.add_argument("--verify-wait", type=float, default=DEFAULT_POST_DISPATCH_WAIT, help="派后冷启动等待秒数（默认 25s）")
+    rn.add_argument("--emergency-reason", default="", help="主人当轮明确紧急指令旁路说明")
     rn.add_argument("--proactive", action="store_true")
     rn.add_argument("--json", action="store_true")
 
@@ -1071,10 +1224,22 @@ def main() -> int:
     sender = _resolve_sender(args.bot)
     targets = _expand_targets(args.target)
     if args.action == "inspect":
+        blocked = _check_multi_target_burst(
+            sender, targets, ["/account", "/screen"], emergency_reason=args.emergency_reason,
+        )
+        if blocked is not None:
+            return _print_results(blocked, args.json)
         results = _run_many(targets, lambda t: inspect_target(
-            sender, t, proactive=args.proactive, cmd_timeout=args.timeout))
+            sender, t, proactive=args.proactive, cmd_timeout=args.timeout,
+            emergency_reason=args.emergency_reason))
         return _print_results(results, args.json)
     if args.action == "verify-start":
+        vs_cmds = ["/account", "/screen"] if args.with_account else ["/screen"]
+        blocked = _check_multi_target_burst(
+            sender, targets, vs_cmds, is_verify_start=True, emergency_reason=args.emergency_reason,
+        )
+        if blocked is not None:
+            return _print_results(blocked, args.json)
         results = _run_many(targets, lambda t: verify_startup_target(
             sender, t,
             wait_sec=args.wait,
@@ -1082,9 +1247,16 @@ def main() -> int:
             retry_interval_sec=args.retry_wait,
             include_account=args.with_account,
             proactive=args.proactive,
-            cmd_timeout=args.timeout))
+            cmd_timeout=args.timeout,
+            emergency_reason=args.emergency_reason))
         return _print_results(results, args.json)
     if args.action == "switch":
+        sw_cmds = (["/screen"] if args.if_idle else []) + (["/close"] if args.close else []) + [f"/account {args.account}"] + (["/new"] if args.new else [])
+        blocked = _check_multi_target_burst(
+            sender, targets, sw_cmds, emergency_reason=args.emergency_reason,
+        )
+        if blocked is not None:
+            return _print_results(blocked, args.json)
         results = _run_many(targets, lambda t: switch_target(
             sender, t, args.account,
             close_first=args.close, create_new=args.new,
@@ -1093,7 +1265,8 @@ def main() -> int:
             verify_start=args.verify_start, verify_wait=args.verify_wait,
             proactive=args.proactive,
             cmd_timeout=args.timeout, new_timeout=args.new_timeout,
-            hello_timeout=args.hello_timeout))
+            hello_timeout=args.hello_timeout,
+            emergency_reason=args.emergency_reason))
         return _print_results(results, args.json)
     if args.action == "models":
         results = _run_many(targets, lambda t: models_target(
@@ -1109,12 +1282,18 @@ def main() -> int:
             proactive=args.proactive, cmd_timeout=args.timeout))
         return _print_results(results, args.json)
     if args.action == "run":
+        blocked = _check_multi_target_burst(
+            sender, targets, args.cmd, emergency_reason=args.emergency_reason,
+        )
+        if blocked is not None:
+            return _print_results(blocked, args.json)
         results = _run_many(targets, lambda t: run_sequence(
             sender, t, args.cmd, proactive=args.proactive,
             cmd_timeout=args.timeout, new_timeout=args.new_timeout,
             hello_timeout=args.hello_timeout,
             wait_last_non_slash=not args.no_wait_last,
-            verify_start=args.verify_start, verify_wait=args.verify_wait))
+            verify_start=args.verify_start, verify_wait=args.verify_wait,
+            emergency_reason=args.emergency_reason))
         return _print_results(results, args.json)
     return 2
 

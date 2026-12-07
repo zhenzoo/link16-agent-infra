@@ -3407,6 +3407,8 @@ async def _deliver_peer_result(bot_name, text, route, purpose, fragment):
             STATE_DIR, bot_name, route, text, record_if_allowed=False,
         )
         if not guard["allow"]:
+            if route.get("mid"):
+                a2a_delivery_guard.mark_answered(STATE_DIR, bot_name, route["mid"])
             rkind = "group_no_reply" if guard["reason"] == "explicit_no_reply" else "a2a_loop_suppressed"
             blog(bot_name, f"🛑 已拦截 A2A 回传({guard['reason']}) peer={route.get('peer')} dest={route.get('dest')}")
             receipt(bot_name, {**base, "kind": rkind, "delivered": False,
@@ -3478,6 +3480,8 @@ async def _deliver_routed_new(bot, bot_name, text, route, purpose, fragment, rou
             STATE_DIR, bot_name, effective, text, record_if_allowed=False,
         )
         if not guard["allow"]:
+            if isinstance(effective, dict) and effective.get("mid"):
+                a2a_delivery_guard.mark_answered(STATE_DIR, bot_name, effective["mid"])
             rkind = "group_no_reply" if guard["reason"] == "explicit_no_reply" else "a2a_loop_suppressed"
             blog(bot_name, f"🛑 已拦截群回环回复({guard['reason']}) target={target} at={at}")
             receipt(bot_name, {**base, "kind": rkind, "delivered": False,
@@ -3595,6 +3599,8 @@ async def _deliver_routed_plain(bot, bot_name, text, route, purpose, fragment, r
             STATE_DIR, bot_name, effective, text, record_if_allowed=False,
         )
         if not guard["allow"]:
+            if isinstance(effective, dict) and effective.get("mid"):
+                a2a_delivery_guard.mark_answered(STATE_DIR, bot_name, effective["mid"])
             rkind = "group_no_reply" if guard["reason"] == "explicit_no_reply" else "a2a_loop_suppressed"
             blog(bot_name, f"🛑 已拦截群纯文本回环回复({guard['reason']}) target={target} at={at}")
             receipt(bot_name, {**base, "kind": rkind, "delivered": False,

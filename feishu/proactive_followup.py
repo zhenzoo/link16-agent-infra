@@ -13,6 +13,9 @@ from zoneinfo import ZoneInfo
 import bridge_activity
 import bridge_injection
 import proactive_dispatch as dispatch
+import zero_seat_guard
+
+MIN_ZERO_SEAT_INTERVAL_SECONDS = zero_seat_guard.PROBE_COOLDOWN_SEC
 
 
 def addressed_replies(bot, peer, mid, identity=None):
@@ -37,8 +40,6 @@ def addressed_replies(bot, peer, mid, identity=None):
             if not identity or identity["chat"] != route["dest"]:
                 continue
             reply_id = item["message_id"]
-            # An application may answer under a different open_id. Verify the
-            # actual author and sole recipient of this exact reverse message.
             expected = (identity["tenant"], identity["recipient_app"], identity["sender_app"])
             if native_app_routes(bot, [reply_id], identity["chat"]).get(reply_id) != expected:
                 continue
@@ -224,9 +225,11 @@ class Followup:
                     if signature != original:
                         raise ValueError(f"{key} 登记身份或原请求冲突")
                     continue
+                default_interval = MIN_ZERO_SEAT_INTERVAL_SECONDS if zero_seat_guard.is_zero_seat(self.bot) else 600
+                min_interval = MIN_ZERO_SEAT_INTERVAL_SECONDS if zero_seat_guard.is_zero_seat(self.bot) else 60
                 data["tasks"][key] = dict(id=key, title=source.get("title", key), request_mid=mid,
                     peer=peer, native_log=receipt, dependency=source.get("dependency"), next_check=due,
-                    interval=max(60, int(source.get("interval_seconds", 600))), state="待查", closed=False)
+                    interval=max(min_interval, int(source.get("interval_seconds", default_interval))), state="待查", closed=False)
             self.save(data)
         return len(records)
 
@@ -366,7 +369,6 @@ class Followup:
                                    next_check=now + row["interval"])
                         continue
                     if wait and observation.get("state") != "检查失败":
-                        # New evidence needs attention even inside the reminder interval.
                         row.pop("alert_state", None)
                         row.pop("awaiting_input")
                     state = observation["state"]
@@ -432,8 +434,7 @@ class Followup:
             _scheduled_stamp=stamp,
             prompt="Proactive 主号核原单。先运行 python feishu/proactive_followup.py --bot "
                    + self.bot + " list（在 Link16 仓）；本次需跟进 " + "、".join(active_ids)
-                   + "。先看执行者原回执；无回信查阻塞并续派；只在验收通过且预览可交付时结单。")
-        # Existing bridge inbox owns native queue/receipt recovery. Retry the same occurrence.
+                   + "。先看执行者原回执，严禁高频发 /account 或 /screen 轮询；仅在目标静默满 30 分钟且无原单回信时才允许探查一次；只在验收通过且预览可交付时结单。")
         inbox = Inbox(dispatch.STATE, self.bot)
         previous = inbox.scheduled_latest(name)
         submitted = bool(alarm.get("submitted_at"))

@@ -28,12 +28,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import posixpath
 import re
 import shlex
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +49,18 @@ import registry  # noqa: E402
 
 ENV_MODE_KEY = "LINK16_ZERO_SEAT_GUARD"
 DEFAULT_MODE = "enforce"
+PROBE_COOLDOWN_CONTRACT = "zero-seat-probe-cooldown-v1"
+PROBE_COOLDOWN_SEC = 1800
+GLOBAL_CONTROL_WINDOW_SEC = 600
+GLOBAL_PROBE_WINDOW_MAX = 2
+GLOBAL_CONTROL_WINDOW_MAX = 6
+EMERGENCY_PROBE_WINDOW_MAX = 4
+EMERGENCY_CONTROL_WINDOW_MAX = 12
+PROBE_BATCH_TTL_SEC = 120
+CONTROL_HISTORY_RETENTION_SEC = 7200
+
+_PROBE_ONLY_HEADS = frozenset({"/screen", "/status", "/ping"})
+_LIFECYCLE_HEADS = frozenset({"/close", "/new", "/stop", "/clear", "/handoff", "/交接", "/接手"})
 
 SHELL_TOOLS = frozenset({
     "run_command", "bash", "exec_command", "shell", "powershell", "terminal",
@@ -93,6 +107,7 @@ ALLOWED_COORD_SCRIPTS = frozenset({
     "table_review_lint.py",
     "open_local.py",
     "zero_seat_guard.py",
+    "check_group_bandwidth_fv.py",
 })
 
 BENIGN_SHELL_PREFIXES = frozenset({
@@ -352,6 +367,723 @@ def _command_allowed(command: str) -> tuple[bool, str]:
     return True, "allowed"
 
 
+def classify_control_command(text: str | None) -> str:
+    stripped = str(text or "").strip()
+    if not stripped.startswith("/"):
+        return "business"
+    parts = stripped.split()
+    head = parts[0].lower()
+    if head in _PROBE_ONLY_HEADS:
+        return "probe"
+    if head == "/account":
+        return "probe" if len(parts) == 1 else "switch"
+    if head in _LIFECYCLE_HEADS:
+        return "lifecycle"
+    return "control_other"
+
+
+def probe_cooldown_path(state_dir: str | Path, bot: str) -> Path:
+    return Path(state_dir) / "proactive" / _norm_bot(bot) / "probe_cooldown.json"
+
+
+def _load_probe_state(state_dir: str | Path, bot: str) -> dict[str, Any]:
+    path = probe_cooldown_path(state_dir, bot)
+    empty: dict[str, Any] = {
+        "contract": PROBE_COOLDOWN_CONTRACT,
+        "bot": _norm_bot(bot),
+        "updated_at": 0.0,
+        "targets": {},
+        "control_events": [],
+        "batches": {},
+    }
+    if not path.is_file():
+        return empty
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    data.setdefault("contract", PROBE_COOLDOWN_CONTRACT)
+    data.setdefault("bot", _norm_bot(bot))
+    if not isinstance(data.get("targets"), dict):
+        data["targets"] = {}
+    if not isinstance(data.get("control_events"), list):
+        data["control_events"] = []
+    if not isinstance(data.get("batches"), dict):
+        data["batches"] = {}
+    return data
+
+
+def _prune_probe_state(state: dict[str, Any], now_ts: float) -> dict[str, Any]:
+    cutoff = now_ts - CONTROL_HISTORY_RETENTION_SEC
+    events = [
+        ev for ev in (state.get("control_events") or [])
+        if isinstance(ev, dict) and float(ev.get("ts") or 0.0) >= cutoff
+    ]
+    state["control_events"] = events[-256:]
+    batches = {}
+    for bid, row in (state.get("batches") or {}).items():
+        if isinstance(row, dict) and float(row.get("expires_at") or 0.0) >= now_ts and row.get("remaining"):
+            batches[bid] = row
+    state["batches"] = batches
+    state["updated_at"] = now_ts
+    return state
+
+
+def _save_probe_state(state_dir: str | Path, bot: str, state: dict[str, Any], now_ts: float) -> None:
+    path = probe_cooldown_path(state_dir, bot)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    bridge_injection.atomic_write_json(path, _prune_probe_state(state, now_ts))
+
+
+def _tail_jsonl(path: Path, max_lines: int = 400) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    rows: list[dict[str, Any]] = []
+    for ln in lines[-max_lines:]:
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                rows.append(obj)
+        except ValueError:
+            continue
+    return rows
+
+
+def _extract_inbound_peer(raw_text: str) -> str:
+    m = re.search(r"\[飞书_from_([^\s\]]+?)_to_", raw_text or "")
+    if m:
+        return _norm_bot(m.group(1))
+    m2 = re.search(r"(?:^|\s)([A-Za-z0-9][A-Za-z0-9_.-]{1,63})\s*→\s*", raw_text or "")
+    if m2:
+        return _norm_bot(m2.group(1))
+    return ""
+
+
+def _is_passive_control_reply_text(raw_text: str) -> bool:
+    txt = str(raw_text or "")
+    if "当前账号" in txt and ("名册默认" in txt or "可切" in txt):
+        return True
+    if "现在没有会话" in txt or "已关闭会话" in txt or "已选账号" in txt:
+        return True
+    if "```\n" in txt and ("? for shortcuts" in txt or "esc to cancel" in txt or "esc to interrupt" in txt):
+        return True
+    return False
+
+
+def _ledger_signals(state_dir: str | Path, bot: str, target: str, now_ts: float) -> dict[str, Any]:
+    sd = Path(state_dir)
+    bot_key = _norm_bot(bot)
+    target_key = _norm_bot(target)
+    lookback = now_ts - max(PROBE_COOLDOWN_SEC, GLOBAL_CONTROL_WINDOW_SEC) - 60.0
+    last_dispatch_at = 0.0
+    last_probe_at = 0.0
+    last_reply_at = 0.0
+    events: list[dict[str, Any]] = []
+    out_path = sd / f"bridge-outbound-{bot_key}.jsonl"
+    if not out_path.is_file():
+        out_path = sd / f"bridge-outbound-{bot}.jsonl"
+    for row in _tail_jsonl(out_path):
+        ts = float(row.get("ts") or 0.0)
+        if ts < lookback or ts > now_ts + 120.0:
+            continue
+        route = row.get("route") or {}
+        if route.get("kind") not in {"a2a", "a2a-webhook"} or route.get("reply_to"):
+            continue
+        peer_key = _norm_bot(route.get("peer"))
+        txt = str(row.get("text") or "").strip()
+        kind = classify_control_command(txt)
+        if kind == "business":
+            if peer_key == target_key and ts > last_dispatch_at:
+                last_dispatch_at = ts
+        else:
+            events.append({
+                "ts": ts,
+                "target": peer_key,
+                "kind": kind,
+                "cmd": txt.split()[0].lower(),
+                "mid": str(row.get("message_id") or ""),
+            })
+            if kind == "probe" and peer_key == target_key and ts > last_probe_at:
+                last_probe_at = ts
+    in_path = sd / f"bridge-inbound-{bot_key}.jsonl"
+    if not in_path.is_file():
+        in_path = sd / f"bridge-inbound-{bot}.jsonl"
+    for row in _tail_jsonl(in_path):
+        ts = float(row.get("ts") or 0.0)
+        if ts < lookback or ts > now_ts + 120.0:
+            continue
+        raw = str(row.get("raw_text") or row.get("text") or "")
+        if "A2A 派单异常自动回执" in raw or _is_passive_control_reply_text(raw):
+            continue
+        peer_key = _extract_inbound_peer(raw)
+        if peer_key == target_key and ts > last_reply_at:
+            last_reply_at = ts
+    return {
+        "last_dispatch_at": last_dispatch_at,
+        "last_probe_at": last_probe_at,
+        "last_reply_at": last_reply_at,
+        "events": events,
+    }
+
+
+def _merged_window_events(
+    stored: list[dict[str, Any]],
+    ledger: list[dict[str, Any]],
+    cutoff: float,
+    now_ts: float,
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen_mids: set[str] = set()
+    seen_sigs: set[tuple[int, str, str]] = set()
+    for ev in list(stored) + list(ledger):
+        if not isinstance(ev, dict):
+            continue
+        ts = float(ev.get("ts") or 0.0)
+        if ts < cutoff or ts > now_ts + 120.0:
+            continue
+        mid = str(ev.get("mid") or "")
+        sig = (int(ts), _norm_bot(ev.get("target")), str(ev.get("cmd") or "").lower())
+        if mid and mid in seen_mids:
+            continue
+        if not mid and sig in seen_sigs:
+            continue
+        if mid:
+            seen_mids.add(mid)
+        seen_sigs.add(sig)
+        merged.append({
+            "ts": ts,
+            "target": _norm_bot(ev.get("target")),
+            "kind": str(ev.get("kind") or "control_other"),
+            "cmd": str(ev.get("cmd") or "").lower(),
+            "mid": mid,
+        })
+    merged.sort(key=lambda item: item["ts"])
+    return merged
+
+
+def record_dispatch(
+    state_dir: str | Path,
+    bot: str,
+    target: str,
+    *,
+    now: float | None = None,
+    message_id: str | None = None,
+) -> None:
+    if not bot or not target:
+        return
+    now_ts = float(time.time() if now is None else now)
+    sd = Path(state_dir)
+    sd.mkdir(parents=True, exist_ok=True)
+    target_key = _norm_bot(target)
+    with bridge_injection.injection_lock(sd, "zero-seat-probe", _norm_bot(bot)):
+        state = _load_probe_state(sd, bot)
+        row = state["targets"].setdefault(target_key, {})
+        row["last_dispatch_at"] = max(float(row.get("last_dispatch_at") or 0.0), now_ts)
+        if message_id:
+            row["last_dispatch_mid"] = str(message_id)
+        _save_probe_state(sd, bot, state, now_ts)
+
+
+def record_reply(
+    state_dir: str | Path,
+    bot: str,
+    target: str,
+    *,
+    now: float | None = None,
+    message_id: str | None = None,
+) -> None:
+    if not bot or not target:
+        return
+    now_ts = float(time.time() if now is None else now)
+    sd = Path(state_dir)
+    sd.mkdir(parents=True, exist_ok=True)
+    target_key = _norm_bot(target)
+    with bridge_injection.injection_lock(sd, "zero-seat-probe", _norm_bot(bot)):
+        state = _load_probe_state(sd, bot)
+        row = state["targets"].setdefault(target_key, {})
+        row["last_reply_at"] = max(float(row.get("last_reply_at") or 0.0), now_ts)
+        if message_id:
+            row["last_reply_mid"] = str(message_id)
+        _save_probe_state(sd, bot, state, now_ts)
+
+
+def create_probe_batch(
+    state_dir: str | Path,
+    bot: str,
+    target: str,
+    commands: list[str],
+    *,
+    now: float | None = None,
+) -> str:
+    now_ts = float(time.time() if now is None else now)
+    sd = Path(state_dir)
+    sd.mkdir(parents=True, exist_ok=True)
+    batch_id = uuid.uuid4().hex
+    ctrl = [str(c).strip() for c in commands if classify_control_command(c) != "business"]
+    if not ctrl:
+        return ""
+    with bridge_injection.injection_lock(sd, "zero-seat-probe", _norm_bot(bot)):
+        state = _load_probe_state(sd, bot)
+        state["batches"][batch_id] = {
+            "target": _norm_bot(target),
+            "remaining": ctrl,
+            "created_at": now_ts,
+            "expires_at": now_ts + PROBE_BATCH_TTL_SEC,
+        }
+        _save_probe_state(sd, bot, state, now_ts)
+    return batch_id
+
+
+def record_control_event(
+    state_dir: str | Path,
+    bot: str,
+    target: str,
+    command: str,
+    *,
+    now: float | None = None,
+    message_id: str | None = None,
+    batch_id: str | None = None,
+) -> None:
+    kind = classify_control_command(command)
+    if kind == "business" or not bot or not target:
+        return
+    now_ts = float(time.time() if now is None else now)
+    sd = Path(state_dir)
+    sd.mkdir(parents=True, exist_ok=True)
+    target_key = _norm_bot(target)
+    cmd_head = str(command or "").strip().split()[0].lower()
+    mid_str = str(message_id or "")
+    with bridge_injection.injection_lock(sd, "zero-seat-probe", _norm_bot(bot)):
+        state = _load_probe_state(sd, bot)
+        events = state["control_events"]
+        dup = bool(mid_str) and any(str(ev.get("mid") or "") == mid_str for ev in events)
+        if not dup:
+            events.append({
+                "ts": now_ts,
+                "target": target_key,
+                "kind": kind,
+                "cmd": cmd_head,
+                "mid": mid_str,
+            })
+        if kind == "probe":
+            row = state["targets"].setdefault(target_key, {})
+            row["last_probe_at"] = max(float(row.get("last_probe_at") or 0.0), now_ts)
+            row["last_probe_cmd"] = cmd_head
+        if batch_id and batch_id in state["batches"]:
+            batch = state["batches"][batch_id]
+            rem = list(batch.get("remaining") or [])
+            stripped = str(command or "").strip()
+            if stripped in rem:
+                rem.remove(stripped)
+            elif rem and rem[0].split()[0].lower() == cmd_head:
+                rem.pop(0)
+            batch["remaining"] = rem
+            if not rem:
+                state["batches"].pop(batch_id, None)
+        _save_probe_state(sd, bot, state, now_ts)
+
+
+def _retry_after(elapsed: float, limit_sec: float) -> int:
+    return max(1, int(math.ceil(limit_sec - elapsed)))
+
+
+def _probe_block(
+    code: str,
+    reason: str,
+    *,
+    target: str,
+    retry_after_sec: int,
+    probe_count: int,
+    window_probes: int,
+    window_controls: int,
+    eff_mode: str,
+) -> dict[str, Any]:
+    if eff_mode == "warn":
+        return {
+            "allow": True,
+            "action": "warn",
+            "code": code,
+            "reason": reason,
+            "detail": reason,
+            "retry_after_sec": retry_after_sec,
+            "target": _norm_bot(target),
+            "probe_count": probe_count,
+            "window_probes": window_probes,
+            "window_controls": window_controls,
+            "zero_seat": True,
+        }
+    return {
+        "allow": False,
+        "action": "deny",
+        "code": code,
+        "reason": reason,
+        "detail": reason,
+        "retry_after_sec": retry_after_sec,
+        "target": _norm_bot(target),
+        "probe_count": probe_count,
+        "window_probes": window_probes,
+        "window_controls": window_controls,
+        "zero_seat": True,
+    }
+
+
+def check_probe_gate(
+    state_dir: str | Path,
+    bot: str | None,
+    target: str,
+    commands: list[str] | tuple[str, ...],
+    *,
+    now: float | None = None,
+    zero_seats: set[str] | None = None,
+    mode: str | None = None,
+    is_verify_start: bool = False,
+    emergency_reason: str = "",
+    batch_id: str | None = None,
+) -> dict[str, Any]:
+    eff_mode = mode if mode is not None else guard_mode()
+    if eff_mode == "off" or not is_zero_seat(bot, zero_seats=zero_seats):
+        return {
+            "allow": True,
+            "action": "allow",
+            "code": "not_zero_seat",
+            "reason": "not-zero-seat-or-off",
+            "retry_after_sec": 0,
+            "target": _norm_bot(target),
+            "probe_count": 0,
+            "window_probes": 0,
+            "window_controls": 0,
+            "zero_seat": False,
+        }
+
+    cmd_list = [str(c or "").strip() for c in commands if str(c or "").strip()]
+    classified = [(c, classify_control_command(c)) for c in cmd_list]
+    ctrl_cmds = [c for c, k in classified if k != "business"]
+    probe_cmds = [c for c, k in classified if k == "probe"]
+    if not ctrl_cmds:
+        return {
+            "allow": True,
+            "action": "allow",
+            "code": "business_message",
+            "reason": "non-control-message",
+            "retry_after_sec": 0,
+            "target": _norm_bot(target),
+            "probe_count": 0,
+            "window_probes": 0,
+            "window_controls": 0,
+            "zero_seat": True,
+        }
+
+    now_ts = float(time.time() if now is None else now)
+    bot_name = str(bot)
+    target_key = _norm_bot(target)
+    state = _load_probe_state(state_dir, bot_name)
+    if batch_id and len(ctrl_cmds) == 1:
+        batch = (state.get("batches") or {}).get(batch_id)
+        if (
+            isinstance(batch, dict)
+            and batch.get("target") == target_key
+            and float(batch.get("expires_at") or 0.0) >= now_ts
+            and ctrl_cmds[0] in (batch.get("remaining") or [])
+        ):
+            return {
+                "allow": True,
+                "action": "allow",
+                "code": "approved_batch_member",
+                "reason": "approved-batch-member",
+                "retry_after_sec": 0,
+                "target": target_key,
+                "probe_count": len(probe_cmds),
+                "window_probes": 0,
+                "window_controls": 0,
+                "zero_seat": True,
+            }
+
+    signals = _ledger_signals(state_dir, bot_name, target_key, now_ts)
+    cutoff = now_ts - GLOBAL_CONTROL_WINDOW_SEC
+    window_events = _merged_window_events(state.get("control_events") or [], signals["events"], cutoff, now_ts)
+    window_probes = [ev for ev in window_events if ev["kind"] == "probe"]
+    window_probe_count = len(window_probes)
+    window_ctrl_count = len(window_events)
+    emergency = bool(str(emergency_reason or "").strip())
+
+    if is_verify_start and not emergency:
+        return _probe_block(
+            "verify_start_disabled",
+            (
+                f"🚫 [0号位带宽保护] `{bot_name}` 常规派单禁止自动或附带 `--verify-start` 向群发送 `/screen` 探测。"
+                f"派完请静候 `{target}` 主动回报，仅在静默满 30 分钟（{PROBE_COOLDOWN_SEC} 秒）无回复时才允许探查一次。"
+            ),
+            target=target_key,
+            retry_after_sec=PROBE_COOLDOWN_SEC,
+            probe_count=len(probe_cmds),
+            window_probes=window_probe_count,
+            window_controls=window_ctrl_count,
+            eff_mode=eff_mode,
+        )
+
+    if probe_cmds and not emergency:
+        t_row = (state.get("targets") or {}).get(target_key) or {}
+        last_probe_at = max(float(t_row.get("last_probe_at") or 0.0), float(signals["last_probe_at"]))
+        last_dispatch_at = max(float(t_row.get("last_dispatch_at") or 0.0), float(signals["last_dispatch_at"]))
+        last_reply_at = max(float(t_row.get("last_reply_at") or 0.0), float(signals["last_reply_at"]))
+
+        if last_probe_at > 0.0 and 0.0 <= (now_ts - last_probe_at) < PROBE_COOLDOWN_SEC:
+            rem = _retry_after(now_ts - last_probe_at, PROBE_COOLDOWN_SEC)
+            return _probe_block(
+                "probe_cooldown_target",
+                (
+                    f"🚫 [0号位30分钟冷却门禁] 目标 `{target}` 距上次 `/account`/`/screen` 探测仅 {int(now_ts - last_probe_at)} 秒"
+                    f"（距 30 分钟解禁还剩 {rem} 秒），已拒绝重复探测。禁止定时轮询，请等待目标主动回报。"
+                ),
+                target=target_key,
+                retry_after_sec=rem,
+                probe_count=len(probe_cmds),
+                window_probes=window_probe_count,
+                window_controls=window_ctrl_count,
+                eff_mode=eff_mode,
+            )
+
+        if last_dispatch_at > 0.0 and 0.0 <= (now_ts - last_dispatch_at) < PROBE_COOLDOWN_SEC:
+            rem = _retry_after(now_ts - last_dispatch_at, PROBE_COOLDOWN_SEC)
+            return _probe_block(
+                "dispatch_silence_window_not_elapsed",
+                (
+                    f"🚫 [0号位30分钟冷却门禁] 目标 `{target}` 距上次业务派单仅 {int(now_ts - last_dispatch_at)} 秒"
+                    f"（距 30 分钟解禁还剩 {rem} 秒），禁止派后向群发 `/account`/`/screen` 占带宽，请等待目标完工主动回报。"
+                ),
+                target=target_key,
+                retry_after_sec=rem,
+                probe_count=len(probe_cmds),
+                window_probes=window_probe_count,
+                window_controls=window_ctrl_count,
+                eff_mode=eff_mode,
+            )
+
+        if last_reply_at > 0.0 and 0.0 <= (now_ts - last_reply_at) < PROBE_COOLDOWN_SEC:
+            rem = _retry_after(now_ts - last_reply_at, PROBE_COOLDOWN_SEC)
+            return _probe_block(
+                "recent_reply_active",
+                (
+                    f"🚫 [0号位30分钟冷却门禁] 目标 `{target}` 在 {int(now_ts - last_reply_at)} 秒前已有正常回复/进展信号"
+                    f"（距 30 分钟解禁还剩 {rem} 秒），无需探屏，请等待下一次主动回报。"
+                ),
+                target=target_key,
+                retry_after_sec=rem,
+                probe_count=len(probe_cmds),
+                window_probes=window_probe_count,
+                window_controls=window_ctrl_count,
+                eff_mode=eff_mode,
+            )
+
+    probe_cap = EMERGENCY_PROBE_WINDOW_MAX if emergency else GLOBAL_PROBE_WINDOW_MAX
+    if probe_cmds and (window_probe_count + len(probe_cmds)) > probe_cap:
+        oldest_ts = window_probes[0]["ts"] if window_probes else now_ts
+        rem = _retry_after(max(0.0, now_ts - oldest_ts), GLOBAL_CONTROL_WINDOW_SEC)
+        return _probe_block(
+            "group_probe_rate_limit",
+            (
+                f"🚫 [0号位群控滑动窗口上限] 最近 10 分钟已发出 {window_probe_count} 条 `/account`/`/screen` 探测命令，"
+                f"本次拟再发 {len(probe_cmds)} 条，超过 10 分钟硬上限 {probe_cap} 条"
+                f"（约 {rem} 秒后释放窗口）。禁止批量或高频刷屏探查。"
+            ),
+            target=target_key,
+            retry_after_sec=rem,
+            probe_count=len(probe_cmds),
+            window_probes=window_probe_count,
+            window_controls=window_ctrl_count,
+            eff_mode=eff_mode,
+        )
+
+    ctrl_cap = EMERGENCY_CONTROL_WINDOW_MAX if emergency else GLOBAL_CONTROL_WINDOW_MAX
+    if (window_ctrl_count + len(ctrl_cmds)) > ctrl_cap:
+        oldest_ts = window_events[0]["ts"] if window_events else now_ts
+        rem = _retry_after(max(0.0, now_ts - oldest_ts), GLOBAL_CONTROL_WINDOW_SEC)
+        return _probe_block(
+            "group_control_burst_limit",
+            (
+                f"🚫 [0号位群控滑动窗口上限] 最近 10 分钟群控命令已达 {window_ctrl_count} 条，"
+                f"本次拟再发 {len(ctrl_cmds)} 条，超过 10 分钟硬上限 {ctrl_cap} 条"
+                f"（约 {rem} 秒后释放窗口）。禁止集中向群发控屏/切换命令刷屏。"
+            ),
+            target=target_key,
+            retry_after_sec=rem,
+            probe_count=len(probe_cmds),
+            window_probes=window_probe_count,
+            window_controls=window_ctrl_count,
+            eff_mode=eff_mode,
+        )
+
+    return {
+        "allow": True,
+        "action": "allow",
+        "code": "allowed",
+        "reason": "allowed",
+        "retry_after_sec": 0,
+        "target": target_key,
+        "probe_count": len(probe_cmds),
+        "window_probes": window_probe_count,
+        "window_controls": window_ctrl_count,
+        "zero_seat": True,
+    }
+
+
+def _flag_values(tokens: list[str], flag: str) -> list[str]:
+    vals: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == flag and i + 1 < len(tokens):
+            vals.append(tokens[i + 1])
+            i += 2
+            continue
+        if tok.startswith(flag + "="):
+            vals.append(tok.split("=", 1)[1])
+        i += 1
+    return vals
+
+
+def _has_flag(tokens: list[str], flag: str) -> bool:
+    return any(tok == flag or tok.startswith(flag + "=") for tok in tokens)
+
+
+def _expand_cli_targets(raw_targets: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_targets:
+        for part in str(item or "").split(","):
+            name = part.strip()
+            low = name.casefold()
+            if name and low not in seen:
+                seen.add(low)
+                out.append(name)
+    return out
+
+
+def _find_subcommand(tokens: list[str], known: set[str]) -> str:
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        if low in known:
+            return low
+        if tok.startswith("-") and "=" not in tok and tok not in {"--json", "--proactive", "--close", "--new", "--if-idle", "--verify-start", "--no-wait-hello", "--no-wait-last", "--with-account", "--probe-remote", "--dry-run"}:
+            i += 2
+            continue
+        i += 1
+    return ""
+
+
+def _check_shell_bandwidth_policy(
+    bot: str,
+    command: str,
+    *,
+    state_dir: str | Path | None,
+    zero_seats: set[str] | None,
+    mode: str,
+    now: float | None,
+) -> tuple[bool, str]:
+    segments, _ = _split_shell_unquoted(command)
+    for seg in segments:
+        tokens = _tokenize_segment(seg)
+        if not tokens:
+            continue
+        head = Path(tokens[0]).name.casefold()
+        if head not in {"python", "python.exe", "python3", "python3.exe", "py", "py.exe"}:
+            continue
+        idx = 1
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            idx += 1
+        if idx >= len(tokens):
+            continue
+        script_name = Path(_norm_path_str(tokens[idx])).name.casefold()
+        rest = tokens[idx + 1:]
+        emergency = " ".join(
+            _flag_values(rest, "--emergency-reason") + _flag_values(rest, "--emergency-probe-reason")
+        ).strip()
+
+        if script_name in {"send_feishu_msg.py", "proactive_dispatch.py"}:
+            if _has_flag(rest, "--verify-start") and not emergency:
+                return False, "0 号位常规派单禁止附带 `--verify-start` 截屏探测，请派完静候执行者主动回报"
+            if script_name == "proactive_dispatch.py":
+                sub = _find_subcommand(rest, {"overview", "preview", "verify-start", "check", "status", "send"})
+                if sub == "verify-start" and not emergency:
+                    return False, "0 号位禁止常规调用 `proactive_dispatch.py verify-start` 截屏轮询"
+                if sub == "check" and _has_flag(rest, "--probe-remote") and not emergency:
+                    return False, "0 号位常规跨机检查禁止加 `--probe-remote` 向群发送 `/account`/`/screen`"
+            if script_name == "send_feishu_msg.py":
+                texts = _flag_values(rest, "--text")
+                to_agents = _flag_values(rest, "--to-agent")
+                if texts and to_agents and classify_control_command(texts[-1]) != "business":
+                    if state_dir is not None:
+                        gate = check_probe_gate(
+                            state_dir, bot, to_agents[-1], [texts[-1]],
+                            now=now, zero_seats=zero_seats, mode=mode,
+                            emergency_reason=emergency,
+                        )
+                        if not gate["allow"]:
+                            return False, gate["reason"]
+
+        elif script_name == "bot_control.py":
+            sub = _find_subcommand(rest, {"status", "inspect", "verify-start", "switch", "models", "set-model", "run"})
+            targets = _expand_cli_targets(_flag_values(rest, "--target"))
+            if sub == "verify-start" and not emergency:
+                return False, "0 号位禁止常规调用 `bot_control.py verify-start` 向群发 `/screen` 轮询"
+            if sub == "inspect":
+                if len(targets) > 1 and not emergency:
+                    return False, (
+                        f"禁止 0 号位一次批量 `bot_control.py inspect` {len(targets)} 个目标"
+                        f"（将产生 {len(targets) * 2} 条群探针，超过 10 分钟上限 {GLOBAL_PROBE_WINDOW_MAX} 条）"
+                    )
+                if state_dir is not None and targets:
+                    for tgt in targets:
+                        gate = check_probe_gate(
+                            state_dir, bot, tgt, ["/account", "/screen"],
+                            now=now, zero_seats=zero_seats, mode=mode,
+                            emergency_reason=emergency,
+                        )
+                        if not gate["allow"]:
+                            return False, gate["reason"]
+            elif sub == "run":
+                cmds = _flag_values(rest, "--cmd")
+                probe_count = sum(1 for c in cmds if classify_control_command(c) == "probe")
+                total_probes = probe_count * max(1, len(targets))
+                if total_probes > (EMERGENCY_PROBE_WINDOW_MAX if emergency else GLOBAL_PROBE_WINDOW_MAX):
+                    return False, f"本次 `bot_control.py run` 拟发 {total_probes} 条探针命令，超过 10 分钟群控上限"
+                if _has_flag(rest, "--verify-start") and not emergency:
+                    return False, "0 号位 `bot_control.py run` 禁止附带 `--verify-start`"
+                if state_dir is not None and targets and cmds:
+                    for tgt in targets:
+                        gate = check_probe_gate(
+                            state_dir, bot, tgt, cmds,
+                            now=now, zero_seats=zero_seats, mode=mode,
+                            emergency_reason=emergency,
+                        )
+                        if not gate["allow"]:
+                            return False, gate["reason"]
+            elif sub == "switch":
+                if _has_flag(rest, "--verify-start") and not emergency:
+                    return False, "0 号位 `bot_control.py switch` 禁止附带 `--verify-start` 截屏探测"
+                if _has_flag(rest, "--if-idle") and state_dir is not None and targets:
+                    for tgt in targets:
+                        gate = check_probe_gate(
+                            state_dir, bot, tgt, ["/screen"],
+                            now=now, zero_seats=zero_seats, mode=mode,
+                            emergency_reason=emergency,
+                        )
+                        if not gate["allow"]:
+                            return False, gate["reason"]
+    return True, "allowed"
+
+
 def _extract_paths(tool_low: str, args: dict[str, Any]) -> list[str]:
     paths: list[str] = []
     for key in ("Path", "path", "file_path", "TargetFile", "AbsolutePath", "notebook_path"):
@@ -391,8 +1123,10 @@ def evaluate_tool_call(
     *,
     zero_seats: set[str] | None = None,
     mode: str | None = None,
+    state_dir: str | Path | None = None,
+    now: float | None = None,
 ) -> dict[str, Any]:
-    """Evaluate one tool call against 0-seat anti-self-execution rules."""
+    """Evaluate one tool call against 0-seat anti-self-execution and bandwidth rules."""
     eff_mode = mode if mode is not None else guard_mode()
     if eff_mode == "off" or not is_zero_seat(bot, zero_seats=zero_seats):
         return {"allow": True, "action": "allow", "reason": "not-zero-seat-or-off", "zero_seat": False}
@@ -430,6 +1164,10 @@ def evaluate_tool_call(
     elif tool_low in SHELL_TOOLS:
         cmd = _extract_command(args)
         verdict_ok, detail = _command_allowed(cmd)
+        if verdict_ok:
+            verdict_ok, detail = _check_shell_bandwidth_policy(
+                str(bot), cmd, state_dir=state_dir, zero_seats=zero_seats, mode=eff_mode, now=now,
+            )
 
     if verdict_ok:
         return {"allow": True, "action": "allow", "reason": detail or "allowed", "zero_seat": True}
@@ -494,6 +1232,11 @@ def main(argv: list[str] | None = None) -> int:
     p_aud.add_argument("--limit", type=int, default=20)
     p_aud.add_argument("--state-dir", default=str(FEISHU_DIR / "_state"))
 
+    p_probe = sub.add_parser("probe-status", help="查看 0 号位冷却门禁与 10 分钟群控滑动窗口状态")
+    p_probe.add_argument("--bot", required=True)
+    p_probe.add_argument("--target", default=None)
+    p_probe.add_argument("--state-dir", default=str(FEISHU_DIR / "_state"))
+
     args = ap.parse_args(argv)
     if args.cmd == "list-zero-seats":
         seats = sorted(registered_zero_seats())
@@ -511,6 +1254,15 @@ def main(argv: list[str] | None = None) -> int:
         res = evaluate_tool_call(args.bot, args.tool, payload, mode=args.mode)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res["allow"] else 2
+    if args.cmd == "probe-status":
+        now_ts = time.time()
+        state = _prune_probe_state(_load_probe_state(args.state_dir, args.bot), now_ts)
+        if args.target:
+            gate = check_probe_gate(args.state_dir, args.bot, args.target, ["/screen"], now=now_ts)
+            print(json.dumps({"bot": args.bot, "target": args.target, "gate": gate, "state": state}, ensure_ascii=False, indent=2))
+            return 0 if gate["allow"] else 2
+        print(json.dumps(state, ensure_ascii=False, indent=2))
+        return 0
     if args.cmd == "audit":
         path = audit_log_path(args.state_dir, args.bot)
         if not path.is_file():

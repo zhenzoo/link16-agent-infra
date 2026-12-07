@@ -218,6 +218,17 @@ def record_audit(
             row.update(extra)
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        if (
+            event == "no_reply_suppressed"
+            and isinstance(route, dict)
+            and route.get("kind") == "a2a"
+            and route.get("mid")
+        ):
+            try:
+                import a2a_delivery_guard
+                a2a_delivery_guard.mark_answered(sd, str(bot), str(route["mid"]), now=now)
+            except Exception:  # noqa: BLE001
+                pass
         return path
     except OSError:
         return None

@@ -485,7 +485,6 @@ def test_bridge_view_cross_integrity_fallback_and_negatives(tmp_path, monkeypatc
     monkeypatch.setattr(bridge_process, "service_pids", lambda *args, **kw: pids_box["value"])
     monkeypatch.setattr(codex_startup, "process_alive", lambda pid: int(pid) in alive_pids)
 
-    # Older stale record and stale recycled-PID stop file with mismatched nonce must not poison the live bridge.
     older = dict(contract=bridge_control.CONTRACT, pid=1111, bot="worker", nonce="old", state="stopped", at=10.0)
     bridge_control.control_path(tmp_path, 1111).write_text(json.dumps(older), encoding="utf-8")
     live = dict(contract=bridge_control.CONTRACT, pid=9496, bot="worker", nonce="live-nonce", state="ready", at=100.0)
@@ -505,36 +504,30 @@ def test_bridge_view_cross_integrity_fallback_and_negatives(tmp_path, monkeypatc
     assert d.bridge_view("worker")["online"] is True
     ctrl_path.write_text(json.dumps(live), encoding="utf-8")
 
-    # Counterexample 1: dead PID must be rejected even with ready control record and connected log.
     alive_pids.clear()
     dead = d.bridge_view("worker")
     assert dead["online"] is False and "退出" in dead["reason"]
     alive_pids.add(9496)
 
-    # Counterexample 2a: stopped state in latest control record must be rejected.
     ctrl_path.write_text(json.dumps({**live, "state": "stopped"}), encoding="utf-8")
     assert d.bridge_view("worker")["online"] is False
     ctrl_path.write_text(json.dumps(live), encoding="utf-8")
 
-    # Counterexample 2b: matching -stop.json nonce must be rejected.
     stop_path.write_text(json.dumps({"nonce": "live-nonce"}), encoding="utf-8")
     assert d.bridge_view("worker")["online"] is False
     stop_path.unlink()
 
-    # Counterexample 3: disconnected WebSocket log tail must be rejected.
     with log.open("a", encoding="utf-8") as fh:
         fh.write("[Lark] [2026-11-30 11:20:00,000] [INFO] disconnected to wss://example\n")
     disc = d.bridge_view("worker")
     assert disc["online"] is False and "断开" in disc["reason"]
 
-    # Counterexample 4: when service_pids() succeeds with empty list or duplicates, never use fallback.
     log.write_text("[Lark] [2026-11-30 11:25:00,000] [INFO] connected to wss://example\n", encoding="utf-8")
     pids_box["value"] = []
     assert d.bridge_view("worker")["online"] is False
     pids_box["value"] = ["9496", "9497"]
     assert d.bridge_view("worker")["online"] is None
 
-    # Counterexample 5: missing control record for another bot fails closed.
     pids_box["value"] = None
     assert d.bridge_view("unknown-worker")["online"] is None
 
@@ -585,10 +578,16 @@ def test_remote_managed_target_check_via_session_controls(monkeypatch):
 
     monkeypatch.setattr(bot_control, "inspect_target", fake_inspect)
 
-    # Positive: cold and idle both pass when sender covers target machine in session_controls.
+    passive = d.check("tx26-3D-model-2", "long", sender="tb26-baseball")
+    assert passive["ready"] is True
+    assert passive["target"]["peer"] == "tx26-3D-model-2"
+    assert passive["bridge"]["probe"] == "registry-passive"
+    assert passive["session"]["state"] == "remote-passive"
+    assert inspect_calls == []
+
     for state, size in (("cold", "short"), ("idle", "long")):
         inspect_result["value"]["session_state"] = state
-        res = d.check("tx26-3D-model-2", size, sender="tb26-baseball")
+        res = d.check("tx26-3D-model-2", size, sender="tb26-baseball", allow_remote_probe=True)
         assert res["ready"] is True
         assert res["target"]["peer"] == "tx26-3D-model-2"
         assert res["target"]["profile"] == "agy"
@@ -597,24 +596,20 @@ def test_remote_managed_target_check_via_session_controls(monkeypatch):
         assert res["quota"]["status"] == "unknown"
     assert inspect_calls == [("tb26-baseball", "tx26-3D-model-2"), ("tb26-baseball", "tx26-3D-model-2")]
 
-    # Negative 1: remote session busy -> blocked.
     inspect_result["value"]["session_state"] = "busy"
-    busy = d.check("tx26-3D-model-2", "short", sender="tb26-baseball")
+    busy = d.check("tx26-3D-model-2", "short", sender="tb26-baseball", allow_remote_probe=True)
     assert busy["ready"] is False and busy["session"]["state"] == "busy"
 
-    # Negative 2: timeout -> blocked.
     inspect_result["value"] = {"ok": False, "target": "tx26-3D-model-2",
                                "failed_step": "/screen", "reason": "等待回执超时（35s）", "elapsed_sec": 35.1}
-    timeout = d.check("tx26-3D-model-2", "short", sender="tb26-baseball")
+    timeout = d.check("tx26-3D-model-2", "short", sender="tb26-baseball", allow_remote_probe=True)
     assert timeout["ready"] is False and timeout["bridge"]["online"] is False and "超时" in timeout["reason"]
 
-    # Negative 3: refused -> blocked.
     inspect_result["value"] = {"ok": False, "target": "tx26-3D-model-2",
                                "failed_step": "/account", "reason": "已拒绝 `/account`。权限不符", "elapsed_sec": 0.8}
-    refused = d.check("tx26-3D-model-2", "short", sender="tb26-baseball")
+    refused = d.check("tx26-3D-model-2", "short", sender="tb26-baseball", allow_remote_probe=True)
     assert refused["ready"] is False and "已拒绝" in refused["reason"]
 
-    # Negative 4/5/6/7: sender missing, not in session_controls, machine uncovered, or target unverified -> never calls inspect_target.
     count_before = len(inspect_calls)
     assert d.check("tx26-3D-model-2", "short")["ready"] is False
     assert d.check("tx26-3D-model-2", "short", sender="tb26-link16")["ready"] is False

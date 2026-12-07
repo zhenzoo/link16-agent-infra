@@ -47,6 +47,7 @@ sys.path.insert(0, str(ORCH))
 from bridge_env import resolve_env_path, bots_config_path, assert_sender_identity  # noqa: E402
 import bridge_outbound  # noqa: E402
 import turn_delivery_guard  # noqa: E402
+import zero_seat_guard  # noqa: E402
 from bot_names import find_entry, local_name, display_name
 
 for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
@@ -204,20 +205,8 @@ def send_webhook(url, text, ats):
         return False, f"webhook 请求失败：{e}"
     code = d.get("code", d.get("StatusCode"))
     if code == 0:
-        return True, f"webhook-{int(time.time() * 1000)}"   # webhook 不回 message_id，用本地回执号记账
+        return True, f"webhook-{int(time.time() * 1000)}"
     return False, f"code={code} {d.get('msg') or d.get('StatusMessage')}"
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 按【名字】喊智能体（agent-by-name）—— 不用再手填 open_id / chat_id
-#
-# 单一来源 = .env（你用 envsync 跨机同步的那份）。.env 里每个 bot 是一对
-#   FEISHU_BRIDGE_<SLUG>_APP_ID / _APP_SECRET，<SLUG> 即 bot 名（大小写/`-`↔`_` 不敏感）。
-# 凭据 .env 已有 → open_id 用 bot/v3/info 现查（.env 不存 open_id，但能现场换出来）；
-# 群 id 用 im/v1/chats 现查。所以【不需要】单独的名册文件、不需要 --refresh-dir、不需要 commit：
-#   · 本机在跑的 bot、别的电脑的 bot —— 只要它的凭据在你 .env 里，就能直接按名字 @、零预配。
-#   · 前提就一条：那台 bot 的凭据在你 .env 里（envsync 同步即满足）。
-# ─────────────────────────────────────────────────────────────────────────────
 
 
 def _roster():
@@ -256,24 +245,22 @@ def _slug_for(name):
     slug = _env_bots().get(key)
     if slug:
         return slug
-    # 方案B(2026-07-04)：友好名(名册 name/at_name)→ 名册 send_key → .env 原始 SLUG。
-    # 让 --to-agent 只用【显示名】就喊到 tb24-*（它 .env slug 是旧 xhs 名·≠显示名·见 agent-registry.json）。
     try:
         from registry import send_key_for
         sk = send_key_for(name)
         if sk:
             return _env_bots().get(_norm(sk))
-    except Exception:  # noqa: BLE001 — 名册不可用则退回原行为
+    except Exception:  # noqa: BLE001
         pass
     return None
 
 
 def _creds_for(name):
     """智能体名字 → (app_id, app_secret)。① 本机名册精确名（大小写不敏感）② .env 里按 SLUG（含名册 send_key 兜底·方案B）。找不到→None。"""
-    entry = find_entry(_roster(), name)       # ① 稳定代号 / 显示名 / 历史别名
+    entry = find_entry(_roster(), name)
     if entry:
         return _bot_creds(entry["name"])
-    slug = _slug_for(name)                     # ② .env（含别机同步凭据 + 名册 send_key 兜底·方案B）
+    slug = _slug_for(name)
     if slug:
         e = _env(f"FEISHU_BRIDGE_{slug}_APP_ID", f"FEISHU_BRIDGE_{slug}_APP_SECRET")
         aid, asec = e.get(f"FEISHU_BRIDGE_{slug}_APP_ID"), e.get(f"FEISHU_BRIDGE_{slug}_APP_SECRET")
@@ -323,14 +310,14 @@ def resolve_open_id(name):
         oid, _ = _bot_self(*creds)
         if oid:
             return oid
-    try:                                       # ④ 名册登记的 open_id（2026-07-23）：@ 一个 peer 只需要
-        from registry import find as _reg_find  # 【它的 open_id + 我自己的凭据】，不需要它的 app secret。
-        oid = (_reg_find(name) or {}).get("open_id")   # 对面新建 bot 只要 push 了名册，我 pull 完就能喊，
-        if oid:                                        # 不必等 envsync 把别人的密钥同步过来（少一层耦合）。
+    try:
+        from registry import find as _reg_find
+        oid = (_reg_find(name) or {}).get("open_id")
+        if oid:
             return oid
     except Exception:  # noqa: BLE001
         pass
-    try:                                       # 方案B：报错也列名册友好名（你可只用显示名喊 tb24-*）
+    try:
         from registry import load_agents
         reg = {_norm(x.get("name")) for x in load_agents()}
     except Exception:  # noqa: BLE001
@@ -353,7 +340,7 @@ def _groups_of(name):
     """
     creds = _creds_for(name)
     if not creds:
-        return None                      # 查不了 ≠ 不在任何群
+        return None
     return [g["chat_id"] for g in _bot_groups(*creds)]
 
 
@@ -384,7 +371,7 @@ def shared_group(sender, target, override=None):
         raise SystemExit(
             f"未核到 {sender} 与 {target} 的共享群。请用 proactive_business_list.py refresh-members "
             f"--bot {sender} 读取登记群后重试；已有可靠群地址时可指定 --in。")
-    inter = [g for g in sender_groups if g in set(target_groups)]  # 保序
+    inter = [g for g in sender_groups if g in set(target_groups)]
     if inter:
         return inter[0]
     raise SystemExit(
@@ -453,8 +440,6 @@ def send_agent_message(bot, peer, text, *, reply_to=None, in_chat=None,
             try:
                 mirror_ok, mirror_info = send_msg(bot, xt["mirror_chat_id"], stamped, [], a2a_text=True)
             except (Exception, SystemExit) as exc:
-                # Delivery is already confirmed; a mirror exception must not
-                # turn it into a retry and duplicate the destination message.
                 mirror_ok, mirror_info = False, str(exc)[:120]
             mirror = {"chat_id": xt["mirror_chat_id"], "ok": mirror_ok, "info": mirror_info}
     elif message_uuid:
@@ -499,11 +484,14 @@ def main():
     ap.add_argument("--allow-unmentioned", dest="allow_unmentioned", action="store_true",
                     help="明确允许在已登记协作群发无 @ 广播（默认拦截，防漏收）")
     ap.add_argument("--verify-start", dest="verify_start", action="store_true",
-                    help="派单成功后等待冷启动并自动 /screen 验屏，确认目标已进入运行态且无首调报错")
+                    help="派单成功后验屏（0 号位常规派单默认禁用）")
     ap.add_argument("--verify-wait", dest="verify_wait", type=float, default=25.0,
                     help="配合 --verify-start 的冷启动等待秒数（默认 25s）")
     ap.add_argument("--verify-timeout", dest="verify_timeout", type=float, default=60.0,
                     help="配合 --verify-start 的控制命令回执超时秒数（默认 60s）")
+    ap.add_argument("--emergency-probe-reason", dest="emergency_probe_reason", default="",
+                    help="主人当轮明确紧急指令旁路说明（仍受全局滑动窗口硬上限约束）")
+    ap.add_argument("--probe-batch-id", dest="probe_batch_id", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", dest="dry_run", action="store_true",
                     help="只预演路由、主人卡片门禁与最终 payload，不向飞书发出消息")
     a = ap.parse_args()
@@ -536,7 +524,45 @@ def main():
             raise SystemExit("正文原单 ID 与 --task-id 不一致")
         a.task_id = a.task_id or marker[1]
     a.bot = local_name(a.bot)
-    assert_sender_identity(a.bot)   # 身份闸：桥会话不得冒用别的 bot 发（PLAN-920）
+    assert_sender_identity(a.bot)
+    if a.verify_start and zero_seat_guard.is_zero_seat(a.bot) and not str(a.emergency_probe_reason or "").strip():
+        reason = (
+            f"🚫 [0号位带宽保护] `{a.bot}` 常规派单默认禁用 `--verify-start` 截屏探测，"
+            "避免向群发 `/screen` 占消息带宽；派完请静候执行者主动回报。"
+        )
+        if a.json:
+            print(json.dumps({
+                "ok": False, "sent": False, "blocked": True,
+                "blocked_by": "zero_seat_probe_guard", "code": "verify_start_disabled",
+                "reason": reason, "err": reason,
+            }, ensure_ascii=False))
+        else:
+            print(reason, file=sys.stderr)
+        raise SystemExit(2)
+    if a.to_agent and not a.reply_to and a.text.lstrip().startswith("/") and zero_seat_guard.is_zero_seat(a.bot):
+        probe_gate = zero_seat_guard.check_probe_gate(
+            STATE_DIR,
+            a.bot,
+            a.to_agent,
+            [a.text],
+            emergency_reason=a.emergency_probe_reason,
+            batch_id=a.probe_batch_id,
+        )
+        if not probe_gate["allow"]:
+            if a.json:
+                print(json.dumps({
+                    "ok": False,
+                    "sent": False,
+                    "blocked": True,
+                    "blocked_by": "zero_seat_probe_guard",
+                    "code": probe_gate["code"],
+                    "retry_after_sec": probe_gate["retry_after_sec"],
+                    "reason": probe_gate["reason"],
+                    "err": probe_gate["reason"],
+                }, ensure_ascii=False))
+            else:
+                print(probe_gate["reason"], file=sys.stderr)
+            raise SystemExit(2)
     from proactive_ownership import ItemOwners, product_brief
     ownership_registry = ItemOwners(STATE_DIR)
     if a.item:
@@ -714,6 +740,14 @@ def main():
             target=target, text=a.text, message_id=info,
             proactive_override=a.proactive,
         )
+        if a.to_agent and not a.reply_to and zero_seat_guard.is_zero_seat(a.bot):
+            if a.text.lstrip().startswith("/"):
+                zero_seat_guard.record_control_event(
+                    STATE_DIR, a.bot, a.to_agent, a.text,
+                    message_id=info, batch_id=a.probe_batch_id,
+                )
+            else:
+                zero_seat_guard.record_dispatch(STATE_DIR, a.bot, a.to_agent, message_id=info)
     out = {"ok": ok, "dry_run": a.dry_run, "bot": a.bot, "to": target, "to_agent": a.to_agent, "at": ats,
            "msg_type": msg_type, "via": via_label, "owner_card_enforced": owner_verdict["is_owner"],
            "owner_reason": owner_verdict["reason"], "mirror": mirror,
@@ -735,6 +769,7 @@ def main():
             wait_sec=a.verify_wait,
             cmd_timeout=a.verify_timeout,
             task_id=a.task_id,
+            emergency_reason=a.emergency_probe_reason,
         )
         out["startup_verify"] = startup_verify
         out["startup_verified"] = bool(startup_verify.get("running"))
@@ -764,8 +799,8 @@ def main():
 
 
 if __name__ == "__main__":
-    try:                       # PLAN-929：GBK 机器上 ✅❌ 打不出来会崩掉整条链，先把输出流顶成 UTF-8
+    try:
         from bridge_env import force_utf8_std as _f8; _f8()
-    except Exception:          # noqa: BLE001 — 顶不动也不许挡住本命令
+    except Exception:  # noqa: BLE001
         pass
     main()

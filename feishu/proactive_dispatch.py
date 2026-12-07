@@ -35,6 +35,7 @@ import bridge_injection
 import registry
 import session_work
 import turn_delivery_guard
+import zero_seat_guard
 from proactive_ownership import ItemOwners, product_brief
 
 HERE = Path(__file__).resolve().parent
@@ -85,8 +86,6 @@ def target_identity(peer):
     try:
         local = registry.find_entry(config.get("bots", []), target["peer"])
         if local and not same_bot_name(local.get("name"), target["peer"]):
-            # A registered send_key can be the actual local runtime name.
-            # Require a unique mapping in both rosters, never a display alias alone.
             name = local["name"]
             if (not same_bot_name(name, row.get("send_key"))
                     or registry.find_entry(registry_data["agents"], name) != row
@@ -239,11 +238,36 @@ def _sender_controls_machine(sender, machine):
     return False
 
 
-def _remote_check(out, target, sender):
-    """Inspect a managed peer on another machine via 0-seat bot_control."""
+def _remote_check(out, target, sender, *, allow_remote_probe=False):
+    """Verify remote target authorization passively by default; only probe when explicitly requested."""
     machine = target.get("machine")
     if not _sender_controls_machine(sender, machine):
         return dict(out, reason=f"待目标机核验；发送方 {sender} 未在 session_controls 覆盖目标机 {machine or '未知'}")
+    windows = {key: {"remaining_percent": None, "reset": None} for key in ("session", "weekly", "monthly")}
+    if not allow_remote_probe:
+        quota = dict(
+            verdict="问不到",
+            windows=windows,
+            observed_at=time.time(),
+            status="unknown",
+            has_long=False,
+            provider_allows=None,
+            note="常规跨机派单不向群发 /account 或 /screen；静候执行者主动回报，静默满 30 分钟后才允许探查",
+        )
+        out.update(
+            bridge={"online": None, "probe": "registry-passive", "sender": sender},
+            session={
+                "state": "remote-passive",
+                "binding": "跨机静默放行（零群探针）",
+                "reason": None,
+            },
+            quota=quota,
+        )
+        return dict(
+            out,
+            ready=True,
+            reason=f"已核 {sender} 在 session_controls 覆盖目标机 {machine}；零群探针直接派单并静候回报",
+        )
     import bot_control
     try:
         inspected = bot_control.inspect_target(sender, target["peer"])
@@ -278,7 +302,6 @@ def _remote_check(out, target, sender):
     if account:
         target["profile"] = account
     state = inspected.get("session_state") or "unknown"
-    windows = {key: {"remaining_percent": None, "reset": None} for key in ("session", "weekly", "monthly")}
     quota = dict(
         verdict="问不到",
         windows=windows,
@@ -323,9 +346,6 @@ def bridge_view(peer):
     pids = service_pids(HERE / "feishu_bridge.py", bot=peer)
     view = dict(online=None, process_count=None if pids is None else len(pids))
     if pids is None:
-        # Cross-integrity processes yield empty CommandLine in Win32_Process,
-        # making service_pids() return None. Fall back strictly to control
-        # state + live PID + matching stop-nonce absence + WebSocket log.
         record = bridge_control.latest_state(STATE, peer)
         pid = record.get("pid")
         if (record.get("contract") != bridge_control.CONTRACT or record.get("bot") != peer
@@ -352,8 +372,6 @@ def bridge_view(peer):
         if (view["state"] not in {"ready", "handling"}
                 or read_object(bridge_control.control_path(STATE, pid, request=True)).get("nonce") == record["nonce"]):
             return dict(view, online=False, reason="目标桥尚未就绪或正在退出")
-    # The SDK reconnects inside the same PID. A ready inbox alone does not
-    # establish that the Feishu WebSocket is still connected.
     event = re.compile(rb"^\[Lark\] \[[0-9-]+ [0-9:,]+\] \[INFO\] (connected|disconnected) to wss://")
     connected = None
     try:
@@ -369,12 +387,12 @@ def bridge_view(peer):
     return dict(view, online=True)
 
 
-def check(peer, size, sender=None):
+def check(peer, size, sender=None, *, allow_remote_probe=False):
     target, bot, reason = target_identity(peer)
     out = dict(target=target, size=size, checked_at=time.time(), ready=False)
     if reason:
         if reason == REMOTE_VERIFY_REASON and sender:
-            return _remote_check(out, target, sender)
+            return _remote_check(out, target, sender, allow_remote_probe=allow_remote_probe)
         return dict(out, reason=reason)
     session = session_view(bot, target)
     quota = quota_view(target)
@@ -457,7 +475,6 @@ def sdk_stamp(sender, peer, route, item):
 
 
 def remote_reply(sender, peer, outgoing, records=None):
-    # A direct SDK sender, its physical group and the trailing reply stamp must all agree.
     route = outgoing.get("route") or {}
     if records is None:
         records = bridge_history.bridge_inbound.read_records(STATE, sender)
@@ -488,14 +505,11 @@ def progress(sender, peer, mid, *, paths=(), saved=None, reconcile=False, peer_o
     outgoing = outgoing or {}
     canonical = is_request(outgoing, peer, target.get("registered_peer"))
     route = outgoing.get("route") or {}
-    # Legacy manual sends recorded a per-app address in both peer and at. The
-    # linked incoming SDK envelope can bind the display name even before a reply.
     address_route = (not bot and route.get("kind") == "a2a" and route.get("peer") == route.get("at") and
                      str(route.get("at") or "").startswith("ou_") and route.get("dest") and
                      outgoing.get("target") == route["dest"])
     if peer_open_id is not None and not (reconcile and address_route and peer_open_id == route["at"]):
         return dict(result, reason="显式收件地址与原消息直接 @ 的投递地址不一致")
-    # Looking up a reply-shaped handoff is deliberately exclusive to read-only status.
     remote = not bot and (canonical or (address_route and (reconcile or not route.get("reply_to"))))
     records = bridge_history.bridge_inbound.read_records(STATE, sender) if remote else []
     returned = remote_reply(sender, peer, outgoing, records) if remote else None
@@ -504,7 +518,6 @@ def progress(sender, peer, mid, *, paths=(), saved=None, reconcile=False, peer_o
         original = next((r for r in records if r.get("message_id") == route["reply_to"] and
                          r.get("ts", 0) <= outgoing["ts"]), None)
         anchored = bool(original and sdk_stamp(sender, peer, route, original))
-        # A conflicting known counterparty cannot be relabelled using a caller-supplied address.
         if original and not anchored:
             return dict(result, reason="原回址来信的 SDK 身份、群或末尾路由与指定目标不一致")
     if mid and not any((canonical, returned, anchored, peer_open_id)) and not (acknowledged and not outgoing):
@@ -603,6 +616,7 @@ def verify_startup(
     cmd_timeout=60.0,
     task_id=None,
     sleep_fn=time.sleep,
+    emergency_reason="",
 ):
     import bot_control
     target, bot, issue = target_identity(peer)
@@ -637,6 +651,7 @@ def verify_startup(
             include_account=include_account,
             cmd_timeout=cmd_timeout,
             sleep_fn=sleep_fn,
+            emergency_reason=emergency_reason,
         )
         result = dict(
             remote,
@@ -743,7 +758,6 @@ def send(
             prompt = source.read()
     if not prompt.strip() and not prior_mid:
         raise ValueError("委派说明为空")
-    # Retain the historical fingerprint so resuming a recorded job never resends it.
     canonical = prompt.replace("\r\n", "\n").replace("\r", "\n").strip()
     fingerprint = hashlib.sha256(canonical.encode()).hexdigest() if canonical else None
     target, _, issue = target_identity(peer)
@@ -919,6 +933,7 @@ def main():
     verify.add_argument("--retry-wait", type=float, default=10.0, help="cold 补查间隔秒数（默认 10s）")
     verify.add_argument("--with-account", action="store_true", help="远端验屏时同步查 /account")
     verify.add_argument("--timeout", type=float, default=60.0, help="单条控制命令回执超时秒数（默认 60s）")
+    verify.add_argument("--emergency-reason", default="", help="主人当轮明确紧急指令旁路说明")
     for command in ("check", "status", "send"):
         cmd = sub.add_parser(command)
         cmd.add_argument("--peer", required=True, type=identifier)
@@ -926,7 +941,9 @@ def main():
             cmd.add_argument("--size", choices=["short", "long"], default="long")
         if command == "check":
             cmd.add_argument("--sender", default=None, type=identifier,
-                             help="可选发送方 bot；跨机受管目标将经 0 号位实测远端桥与会话状态")
+                             help="可选发送方 bot；默认零群探针核验 session_controls")
+            cmd.add_argument("--probe-remote", action="store_true",
+                             help="显式启用远端 /account+/screen 探测（受 30 分钟冷却门禁约束）")
         if command != "check":
             cmd.add_argument("--bot", default=os.environ.get("FEISHU_BRIDGE_SESSION"), type=identifier)
             cmd.add_argument("--task-id", required=command == "send", type=identifier)
@@ -935,11 +952,12 @@ def main():
             cmd.add_argument("--item", type=identifier, help="同一物品或业务事项的稳定标识，新派单必填")
             cmd.add_argument("--prompt-file")
             cmd.add_argument("--round-json", type=Path)
-            cmd.add_argument("--next-check", help="首次追踪时刻，含时区；省略时短单10分钟、长单30分钟查一次")
-            cmd.add_argument("--verify-start", action="store_true", help="派单后等待冷启动并自动验屏确认目标已进入运行态")
+            cmd.add_argument("--next-check", help="首次追踪时刻，含时区；0 号位默认至少 30 分钟")
+            cmd.add_argument("--verify-start", action="store_true", help="派单后验屏（0 号位默认禁用）")
             cmd.add_argument("--verify-wait", type=float, default=25.0, help="派后冷启动等待秒数（默认 25s）")
             cmd.add_argument("--verify-retry-cold", type=int, default=1, help="仍为 cold 时补查次数（默认 1）")
             cmd.add_argument("--verify-timeout", type=float, default=60.0, help="验屏控制命令回执超时秒数（默认 60s）")
+            cmd.add_argument("--emergency-reason", default="", help="主人当轮明确紧急指令旁路说明")
         if command != "check":
             cmd.add_argument("--request-mid")
         if command == "status":
@@ -961,7 +979,7 @@ def main():
         elif args.command == "overview":
             result = active_overview()
         elif args.command == "check":
-            result = check(args.peer, args.size, sender=args.sender)
+            result = check(args.peer, args.size, sender=args.sender, allow_remote_probe=args.probe_remote)
         elif args.command == "verify-start":
             sender = identifier(args.bot) if args.bot else None
             result = verify_startup(
@@ -973,11 +991,21 @@ def main():
                 include_account=args.with_account,
                 cmd_timeout=args.timeout,
                 task_id=args.task_id,
+                emergency_reason=args.emergency_reason,
             )
         elif args.command == "send":
             from proactive_followup import Followup, timestamp
             sender = identifier(args.bot)
-            interval = 600 if args.size == "short" else 1800
+            if args.verify_start and zero_seat_guard.is_zero_seat(sender) and not str(args.emergency_reason or "").strip():
+                result = {
+                    "ready": False,
+                    "blocked": True,
+                    "blocked_by": "zero_seat_probe_guard",
+                    "reason": "0 号位常规派单默认禁用 --verify-start 截屏探测，请派完静候回报",
+                }
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return 2
+            interval = 1800 if (args.size == "long" or zero_seat_guard.is_zero_seat(sender)) else 600
             due = timestamp(args.next_check) if args.next_check else time.time() + interval
             result = send(
                 sender,

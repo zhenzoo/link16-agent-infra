@@ -18,7 +18,7 @@ read_when:
   - 在任何电脑上为某只 Link16 智能体开启 24h Proactive 主动模式
   - 定时任务触发 Proactive 巡检与工作台刷新
   - 主人确认工作台中的表格拟填项或待发草稿，准备执行落表或以主人身份外发
-last_reviewed: 2026-12-02
+last_reviewed: 2026-12-07
 ---
 
 # SOP-150 · Link16 Proactive Agent 24h 主动闭环
@@ -64,19 +64,22 @@ last_reviewed: 2026-12-02
 **Antigravity 瞬时故障自动原位续跑、防死锁与 0 号位兜底纪律（2026-12-01 拍板，2026-12-02 补齐中段 404 与评分条防死锁）。** Antigravity CLI（`agy`）出现上游瞬时抖动（`There was a network issue connecting to the server`、`TLS handshake timeout`、`streamGenerateContent` `EOF`/`502`–`504`，或**已建立会话的中段瞬时 `404 NOT_FOUND: Requested entity was not found`**）时，会话上下文仍完整保留：
 - **底层有界自动续跑**：`feishu/agy_events.py` 先拦截不可重试硬错误（OAuth 过期、资格校验 `Eligibility check failed`、`401`/`403`、额度耗尽/`429`、地域 `400 FAILED_PRECONDITION`、首调 404、显式 `model not found`、策略或上下文超限、进程崩溃）。对瞬时网络抖动按 5 秒、15 秒退避最多原位续跑 2 次；对已产生过成功回复的会话中段瞬时 `Requested entity was not found`（404）按 5 秒退避最多原位续跑 1 次，失败即停并报出。所有切换写入 `feishu/_state/bridge-agy-net-retry-audit-<bot>.jsonl`，人工 `/stop`、`/close`、`/new`、`/clear`、`/account` 或手动发送 `继续` 立即取消待发定时器。
 - **输入框防死锁与持续受阻告警**：`feishu/feishu_bridge.py` 在 AGY 贴前检查中兼容 Wmux 缩放折行导致的短尾 `─` 分隔线及全量模式占位符；当 AGY 底部弹出评分条（`How's the CLI experience so far? [1] Good [2] Fine [3] Bad [0] Skip`）替代输入框时，自动发送 `0`（Skip）并复核空框后才写入（绝不覆写未提交草稿）；若仍持续受阻达 4 次重试，桥以 15 分钟节流向主人发送单张交互卡片告警并附精确屏尾诊断，防止后续群回执或主人私聊静默积压。
-- **0 号位兜底处置**：若 0 号位收到下游 `agy` 执行者回传 `⚠️ Antigravity 本轮执行出错`（例如旧桥尚未重启或自动续跑次数用尽），0 号位先运行 `python feishu/bot_control.py inspect --target <执行者> --json` 核对现场。只要 `transient_network_error` 为 `true` 或尾屏为瞬时网络报错加评分条，就在原会话直接发 `继续` 原位续跑，**严禁直接 `/close` 销毁未损上下文，也不得未经原位续跑就打扰主人**。仅在连续原位续跑仍失败，或现场确认为 OAuth 登录失效、额度耗尽、首调 400/404 或进程崩溃等硬错误时，才按原规则 `/close` 重开或上报主人。
+- **0 号位兜底处置**：若 0 号位收到下游 `agy` 执行者回传 `⚠️ Antigravity 本轮执行出错`（例如旧桥尚未重启或自动续跑次数用尽），在确认无冷却冲突时仅核查一次或在原会话直接发 `继续` 原位续跑，**严禁直接 `/close` 销毁未损上下文，也不得未经原位续跑就打扰主人**。仅在连续原位续跑仍失败，或现场确认为 OAuth 登录失效、额度耗尽、首调 400/404 或进程崩溃等硬错误时，才按原规则 `/close` 重开或上报主人。
 
-**派单后冷启动补验 `/screen` 闭环（2026-12-02 主人拍板，覆盖四平台）。** 向 Claude Code、Codex、Kimi Code 或 Antigravity CLI 执行者派单后，尤其是跨机目标或刚执行 `/close`、`/account` 的冷启动目标，不得把飞书送达回执当作任务已经开跑：
-- **冷启后自动验屏**：派单后等待 20–30 秒，运行 `python feishu/bot_control.py verify-start --target <执行者> --wait 25 --json` 或 `python feishu/proactive_dispatch.py verify-start --bot <主号> --peer <执行者> --wait 25`；也可在派单命令直接追加 `--verify-start`（`proactive_dispatch.py send`、`send_feishu_msg.py`、`bot_control.py switch --hello ... --no-wait-hello` 与 `run --no-wait-last` 均已支持）。工具等待后自动补查 `/screen` 并在冷态复查一次，结构化返回 `session_state`、`is_busy`、`fatal_error`、`fatal_error_code`、`transient_network_error`、`verdict` 与 `tail_summary`。
-- **按验屏结果分级处置**：仅在 `verdict=running` 且无首调报错时转入常规追踪。命中 `fatal_error`（如 `400 FAILED_PRECONDITION` 代理地域拦截、`404 NOT_FOUND`、`Eligibility check failed`、认证失效或额度耗尽）时立即切号、修代理或排障后重派，不得空等。命中 `transient_network_error` 时按上方规则在原会话发 `继续` 原位续跑。仍为 `cold` 或无报错 `idle` 时，核对 `tail_summary` 与原单收发记录以区分极速完工或静默丢单。
-- **控制回执豁免与超时基线**：`feishu_bridge.py` 与 `a2a_anti_loop.py` 豁免 0 号位认证控制命令回执（`control_reply` 与 `peer-command:*`），防止 10 分钟内重复 `/account` 或连续验屏被防回环熔断吞掉；`bot_control.py` 单条控制命令默认超时为 60 秒并按大小写不敏感解析目标名。
+**0 号位消息带宽保护、30 分钟冷却门禁与防刷屏 Formal Verification（2026-12-07 主人拍板，覆盖四平台）。** 0 号位的职责是事件驱动派单、静候执行者主动回报与原样转发，严禁高频查 `/account`/`/screen` 或做定时 monitor 轮询占据群消息带宽：
+- **常规跨机派单零群探针**：`proactive_dispatch.py check` 与 `send_feishu_msg.py` 对跨机受管目标默认走 `session_controls` 被动核验，不再自动触发 `bot_control.py inspect` 发 `/account` 和 `/screen`；0 号位常规派单默认禁用 `--verify-start`，由 `send_feishu_msg.py`、`proactive_dispatch.py`、`bot_control.py` 及四平台 `PreToolUse` 钩子 `bridge_zero_seat_pretool.py` 共同拦截。
+- **单目标 30 分钟冷却与全局 10 分钟滑动窗口硬上限**：`zero_seat_guard.py` 在 `feishu/_state/proactive/<bot>/probe_cooldown.json` 持久化每个目标的派单、回复与探测时间戳，并结合本地收发账本裁决。同一目标距上次派单、上次探测或上次正常回复不足 30 分钟（1800 秒）时，机械拒绝一切 `/account`、`/screen`、`/status` 探测并回报剩余解禁秒数；全局任意 10 分钟滑动窗口内探针硬上限为 2 条、总群控命令硬上限为 6 条（禁止一次批量 `inspect` 多个目标），物理阻断 100+ 刷屏。`proactive_followup.py` 对 0 号位强制最小巡检间隔 30 分钟。
+- **群带宽对齐度 Formal Verification 检查器**：`python feishu/check_group_bandwidth_fv.py` 直接读取 `obsagent 大乱斗` 本地原始收发账本，比对业务派单与实际群发消息，对 10 分钟探针/群控峰值超限、同目标 30 分钟内重复探测、派后 30 分钟内探屏、跨机自动预检探针及噪声占比超 40% 判 FAIL，并自报 `covers`、`caught` 与 `judge`。
+- **防 AGY 误报引发连环查屏**：`a2a_delivery_guard.py` 识别四平台运行态活标（`esc to cancel`、`esc to interrupt`、旋转指示符、`Working (`），避免 AGY 常驻底部 `>` 输入框触发「派单后无开跑/静默中止」误报；四平台 `[NO_REPLY]` 静默结单经 `a2a_anti_loop.py` 与 `feishu_bridge.py` 自动关闭未结 A2A 追踪。
+- **跨机源码与 HTML 同步走 Git 不走 OSS**：跨机交付的仓库代码、HTML 与原位集成模块一律在目标机 `git commit + push` 后由本机 `git pull` 验读，严禁拿 OSS 中转仓库版本化源码或单造 standalone HTML 替代既定原位集成（如 STEP0930）。
+- **控制回执豁免与超时基线**：`feishu_bridge.py` 与 `a2a_anti_loop.py` 豁免 0 号位认证控制命令回执（`control_reply` 与 `peer-command:*`）；`bot_control.py` 单条控制命令默认超时 60 秒并按大小写不敏感解析目标名。
 
 **发给主人的飞书消息强制走交互卡片（2026-12-02 主人拍板，覆盖四平台）。** 任何发给主人或转发给主人的飞书消息（包括主动私聊汇报、看门狗告警、媒体/语音/文件附带说明及群内直接 `@主人`）必须经过 `feishu/owner_card_guard.py` 强制校验与渲染，以飞书 Card 2.0 交互卡片（`msg_type="interactive"`）发出，严禁发出纯文本（`msg_type="text"`）或输出未解析的裸 Markdown：
 - **全出口自动转卡与文本门禁**：`send_feishu_msg.py`、`feishu_bridge.py`、`bridge_outbox.py`、`send_feishu_media.py`、`send_feishu_voice.py`、`send_feishu_file.py`、`proactive_report.py` 与底层 `feishu_rest.py` 统一接入 `owner_card_guard.py`。工具按 `bridge-owner-*.json`、`bridge-session-*.json`、私聊入站记录及 `.env` 识别主人身份；命中主人目标后，自动执行 `user_text.require_text` 文本检查、表格感知分卡与 `session_work` 工作行标题装配，再以 `msg_type="interactive"` 投递（`send_feishu_msg.py` 支持 `--dry-run --json` 预检载荷）。
 - **严禁建卡失败降级纯文本**：面向主人的 `card_send`、`guaranteed_send`、`_deliver_routed_new`、`_deliver_routed_plain` 与 `bridge_outbox` drainer 一律禁止建卡失败时静默降级为纯文本；底层 `_send_text_message` 与 `feishu_rest.send_msg` 拒绝向主人发出 `msg_type="text"`，建卡失败直接报错并保留未送达或重试状态，不把原始 Markdown 文本发进主人私聊。
 - **保留非主人纯文本与原生媒体出口**：A2A 群聊协作（`--to-agent` 或 `route.kind=a2a`）、0 号位远程控制命令（`/account`、`/screen`、`/close` 等）以及面向同事的普通群文本保持原纯文本通道；语音条（`audio`）与原文件附件（`file`）本体保持原消息类型，其发给主人的附带文字走交互卡片。
 
-实际操作统一走 `$feishu` 的高层组合入口 `python feishu/bot_control.py`（`status` 查资格与可控名单、`inspect` 一键查账号与截屏、`verify-start` 派后等待冷启验屏、`switch --account <profile> --close [--new] [--verify-start]` 批量换号、`run` 执行任意命令链），不再逐条手工发令等待。在目标机运行 `python feishu/agent_grant.py review --bot <主号> --target <执行者> --command "/account"` 可只读核验本机配置；未配置 `session_controls` 的旧安装仍兼容原有逐目标 `project_controls`。
+实际操作统一走 `$feishu` 的高层组合入口 `python feishu/bot_control.py`（`status` 只读查资格与可控名单、`inspect` 单目标满 30 分钟静默后查现场、`switch --account <profile> --close [--new]` 换号、`run` 执行受控命令链），不再逐条手工发令轮询。在目标机运行 `python feishu/agent_grant.py review --bot <主号> --target <执行者> --command "/account"` 可只读核验本机配置；未配置 `session_controls` 的旧安装仍兼容原有逐目标 `project_controls`。
 
 **派发多段原文。** 在本轮业务 JSON 填入本人私聊的 `source_mid` 和按原顺序排列的 `source_parts`。每段用 `text` 保留原文及换行，用 `items` 列出负责该段的业务编号，共用要求可对应多项。运行 `proactive_business_list.py arrange --round-json <本轮文件>` 后，预览和实际派单都会按事项读取登记。保留该文件至派单完成。主号将各段交给登记的作者，补写交付条件。运行 `proactive_business_list.py audit-sends --round-json <本轮文件>` 可核每项对应的正文、接收者和唯一飞书消息编号。平台接受、目标会话提交、作者交付分别沿原单追踪。附件沿原有文件交接流程另验。
 
@@ -122,7 +125,7 @@ python feishu/proactive_scanner.py --bot <bot> --preflight-only
 
 1. 主号先找到已有正文与 writer，核基线提交或将本项干净存档。派单前按物品或业务结果登记稳定 item。同件的设计、原稿、图/GIF、接回原页、验收及获准的消息由一人完成。不同物品并行；调用其他机器只借运算。产品发布者负责原样上架。转交先收旧作者的停笔、封存和未做项，解除旧安排后统一交新作者。用 registry 和本应用共享群实际成员确认目标。A2A 委派给原始出处、业务背景、已定与待定、原文件/范本、可写边界、实物验收与回执对象；保存请求 mid。接收、执行、产物到手、实际验收各有凭证。网络结果不明先核对原请求及对端记录，再决定是否补投。
 
-   本机派前运行 `python feishu/proactive_dispatch.py check --peer <worker> --size long`，核实际线程、当前模型、在途工作及服务端返回的窗口。仅已知冷启配置的注明冷启；共享账号的并发工作共用额度。通过后用 `send --bot <主号> --peer <worker> --task-id <稳定任务号> --size long --prompt-file <私有委派书> --artifact <成果相对路径> --verify-start`，或在派单后 20–30 秒运行 `verify-start` 确认目标进入运行态且无首调报错。跟进用同一程序的 `status --bot <主号> --peer <worker> --task-id <任务号>`，历史单可直接传 `--request-mid <原请求>`。超出约定回执时间先查在途记录、错误和产物；由受权执行者保全恢复点，在允许继续时只接续未交部分。能从当前租户直达登记执行者时，由主号直接发问题并记录原请求；远端自行核实运行条件和接手状态。需要目标机控制权限（如换会话或切账号）时才找该机已认证控制端。
+   本机派前运行 `python feishu/proactive_dispatch.py check --peer <worker> --size long`，核实际线程、当前模型、在途工作及服务端返回的窗口；跨机受管目标默认零群探针核验 `session_controls`。仅已知冷启配置的注明冷启；共享账号的并发工作共用额度。通过后用 `send --bot <主号> --peer <worker> --task-id <稳定任务号> --size long --prompt-file <私有委派书> --artifact <成果相对路径>` 派单，不附带 `--verify-start`，派后静候执行者主动回报。跟进用同一程序的 `status --bot <主号> --peer <worker> --task-id <任务号>`，历史单可直接传 `--request-mid <原请求>`。仅在静默满 30 分钟且无原单回执时才允许探查一次；由受权执行者保全恢复点，在允许继续时只接续未交部分。能从当前租户直达登记执行者时，由主号直接发问题并记录原请求；远端自行核实运行条件和接手状态。需要目标机控制权限（如换会话或切账号）时才找该机已认证控制端。
 2. **先呈原貌预览，绝不先擅自外发**：
    - 准备更新共享表时按实际列字母、行号、命名链接、现值和拟填值预演，放入对应业务主号的 `feishu/_state/proactive/<bot>/workbench.json`。已获授权规整原文时只更新目标格，先复读比对原值，再写后逐格确认。
    - 凡准备以主人身份发往同事/群聊的回复，写成精准飞书气泡草稿放入 `workbench.json`（含目标群、`@对象`、完整正文、一句话依据、原消息 `applink` 跳转）。
@@ -186,7 +189,7 @@ python feishu/proactive_scanner.py --bot <bot> --preflight-only
 1. **原作者回填。** 在原轮次登记中取本行现值。7 号在自己的桥会话写采购行，8 号在自己的桥会话写审批行。原工作台的 `refresh-board.py --author-row <行稿.json>` 在现有发布锁内读最新原行、比对 `before`、写入 `after`。两项都是该行完整业务登记。单据直达另用 `approval_receipt` 指向私有点验凭据。报销导航按 SOP-151 登记原表、草稿实显名称与保存时间，先签原稿。沿用已有的业务写入工具时，作者用 `python feishu/proactive_row_signoff.py sign --plan <轮次登记> --html <同版预览> --row <行ID>` 核本行。签收记录保留原工作台、上一发布版本、作者和行内容指纹。
 2. **串行上架。** 发布程序在替换本地原页和提交手机包前调用 `proactive_lint.validate_file`。它和上次已验版本逐行比较，只检查有变化的行。漏签、错作者或改动已签原件都会阻止发布。单据直达须有原单号、表内内容和可执行操作的证据。草稿箱导航首次上架供经办人从实际入口点验，此时原单仍待验。
 3. **作者双端签回。** 发布程序先取原在线入口的本版实读回执。草稿箱导航还须由审批作者分别从两个入口点击原行，在报销页点草稿箱，核清每份草稿并保存本版私有轨迹。作者在自己的桥会话运行 `python feishu/proactive_row_signoff.py confirm --plan <本版轮次登记> --row <行ID> --release <线上发布编号> --version <手机包版本>`。命令核本地原页、打包来源和线上返回的首页，再登记本版回执。主号用同一命令的 `verify`（省去 `--row`）查全体变更行。任一端仍显示旧版、缺少目标草稿或原作者尚未签回时，补齐后续验同一版。主号按实际通过的结果和同版预览汇报。
-4. **跨机同步。** 普通业务直接更新本地原件和同一受权在线入口。两机参与时，各自在本机以登记身份打开同一版并核对变更的行，原单保留两份回执即可。
+4. **跨机同步。** 跨机仓库代码、HTML 与原位集成改动一律由作者在目标机 `git commit` 并 `git push` 后由本机 `git pull` 验读，严禁拿 OSS 中转仓库版本化源码，也不得另造 standalone HTML 替代既定原位集成（如 STEP0930）。普通在线业务直接更新本地原件和同一受权在线入口，两机各自以登记身份打开同一版并核对变更行，原单保留两份回执即可。
 5. **公开工作台。** 原作者核准可分发的页面与依赖清单，逐项查看可见内容、内嵌数据、静态资源和链接目标，再按清单检查暂存差异、提交并推送已验文件。私人票据、报销条目、聊天回执、凭据及其原件链接留在原受权工作台。两机分别拉取同一提交，打开公开页，读取变更行并检查依赖可用；两边各记提交号、所见变化和结果。只有私有入口时，保留私有交付记录，公开同步仍待可分发原件。
 
 同批派单时，主号在工作包的 `business_round.publication_batch` 登记 `{"register":"runs/<本批>/followup.json"}`，指向发单时保存的完整清单。页面成果行默认与任务同 ID，异名或一单多行时在该对象的 `rows` 按任务 ID 列出成果行 ID 数组。仅特别慢的单可在 `deferred` 按原任务 ID 写理由和恢复条件。用 `python feishu/proactive_taste.py batch --plan <本轮业务登记.json>` 核原单、作者回执和同版预览。发布程序串行合并各作者签收的成果行。主号核原行和回执，业务内容仍由各自作者回填。单项 Markdown 回执可随时交。

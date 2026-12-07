@@ -64,7 +64,6 @@ def _extract_tool(runtime: str, payload: dict) -> tuple[str, dict]:
     if runtime == "agy" or isinstance(payload.get("toolCall"), dict):
         tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         name = str(tc.get("name") or "")
-        # Antigravity CLI PreToolUse contract sends toolCall.args (fallback: arguments).
         args = tc.get("args") if tc.get("args") is not None else tc.get("arguments")
         if isinstance(args, str):
             try:
@@ -107,7 +106,6 @@ def _emit_deny(runtime: str, reason: str) -> int:
         }, ensure_ascii=False))
         print(reason, file=sys.stderr)
         return 2
-    # Claude Code canonical PreToolUse deny JSON (exit 0 so Claude treats it as policy deny, not hook crash).
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -134,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     if not tool_name:
         return _emit_allow(runtime)
 
-    result = zero_seat_guard.evaluate_tool_call(bot, tool_name, tool_args)
+    result = zero_seat_guard.evaluate_tool_call(bot, tool_name, tool_args, state_dir=_state_dir())
     if result.get("action") in {"deny", "warn"}:
         summary = (
             str(tool_args.get("CommandLine") or tool_args.get("command") or tool_args.get("Path") or tool_args.get("file_path") or "")

@@ -41,8 +41,6 @@ DEFAULT_START_TIMEOUT_SEC = 60.0
 DEFAULT_RETENTION_SEC = 6 * 3600.0
 MAX_PENDING_RECORDS = 64
 
-# Fatal startup / first-step error banners observed across Claude, Codex, Kimi,
-# and Antigravity CLI when a turn aborts back to an empty prompt without Stop.
 FATAL_SCREEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("region_or_precondition", re.compile(r"(?:FAILED_PRECONDITION|User location is not supported|location is not supported)[^\r\n]*", re.IGNORECASE)),
     ("not_found_error", re.compile(r"(?:NOT_FOUND|Requested entity was not found|model not found|\b404\s+NOT_FOUND\b)[^\r\n]*", re.IGNORECASE)),
@@ -56,6 +54,12 @@ _EMPTY_PROMPT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?m)^[ \t]*❯[ \t]*(?:Try\s+\"[^\"]*\"[ \t]*)?$"),
     re.compile(r"(?m)^[ \t│║┃]*›[ \t]*(?:Ask Codex to do anything[ \t]*)?$"),
     re.compile(r"(?m)^[ \t]*│[ \t]*>[ \t]*│[ \t]*$"),
+)
+
+_LIVE_BUSY_RE = re.compile(
+    r"(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]|esc\s+to\s+(?:interrupt|cancel)|"
+    r"ctrl\+c\s+to\s+interrupt|Working\s*\(|Running\s+command\.{2,})",
+    re.IGNORECASE,
 )
 
 _LITERAL_AT_RE = re.compile(r"(?<![A-Za-z0-9_.\-])@([A-Za-z0-9][A-Za-z0-9_.-]{1,63})")
@@ -195,7 +199,6 @@ def detect_fatal_screen_error(screen: str) -> tuple[str, str] | None:
     text = str(screen or "")
     if not text.strip():
         return None
-    # Inspect the bottom 30 lines where live runtime errors appear.
     tail = "\n".join(text.splitlines()[-30:])
     for kind, pattern in FATAL_SCREEN_PATTERNS:
         matches = list(pattern.finditer(tail))
@@ -206,10 +209,21 @@ def detect_fatal_screen_error(screen: str) -> tuple[str, str] | None:
     return None
 
 
+def screen_is_busy(screen: str) -> bool:
+    """True when the terminal tail displays live execution markers on any of the 4 runtimes."""
+    text = str(screen or "")
+    if not text.strip():
+        return False
+    tail = "\n".join(text.splitlines()[-15:])
+    return _LIVE_BUSY_RE.search(tail) is not None
+
+
 def screen_has_empty_prompt(screen: str) -> bool:
     """True when the bottom of the screen shows an idle prompt on any of the 4 runtimes."""
     text = str(screen or "")
     if not text.strip():
+        return False
+    if screen_is_busy(text):
         return False
     tail = "\n".join(text.splitlines()[-12:])
     return any(pat.search(tail) is not None for pat in _EMPTY_PROMPT_PATTERNS)
@@ -270,8 +284,6 @@ def notify_failure_once(
         res = sender_fn(bot, peer, notice, reply_to=mid, in_chat=dest)
         return {"sent": bool(res.get("ok")), "peer": peer, "mid": mid, "result": res}
     except (Exception, SystemExit) as exc:
-        # Roll back notification mark only when network send itself threw before delivery,
-        # so the next doctor tick can retry once instead of dropping silently.
         with bridge_injection.injection_lock(sd, "a2a-pending", bot):
             store = _load_store(sd, bot)
             for row in store["requests"]:
@@ -310,6 +322,10 @@ def inspect_pending_requests(
     results: list[dict[str, Any]] = []
     act = str(activity_state or "unknown").lower()
     if act == "active":
+        return results
+
+    busy_screen = screen_is_busy(screen)
+    if busy_screen:
         return results
 
     fatal = detect_fatal_screen_error(screen)

@@ -341,6 +341,17 @@ class BotControlTests(unittest.TestCase):
 
             return fake_run
 
+        blocked_default = bot_control.verify_startup_target(
+            "tb26-baseball",
+            "tx26-3D-model-3",
+            wait_sec=25.0,
+            sleep_fn=sleeps.append,
+        )
+        self.assertFalse(blocked_default["ok"])
+        self.assertTrue(blocked_default["blocked"])
+        self.assertEqual(blocked_default["verdict"], "blocked_by_cooldown")
+        self.assertEqual(sleeps, [])
+
         with mock.patch.object(
             bot_control,
             "run_sequence",
@@ -353,6 +364,7 @@ class BotControlTests(unittest.TestCase):
                 retry_if_cold=1,
                 retry_interval_sec=10.0,
                 sleep_fn=sleeps.append,
+                emergency_reason="unit-test-explicit-verify",
             )
         self.assertTrue(res["ok"])
         self.assertTrue(res["running"])
@@ -376,6 +388,7 @@ class BotControlTests(unittest.TestCase):
                 wait_sec=20.0,
                 retry_if_cold=1,
                 sleep_fn=sleeps.append,
+                emergency_reason="unit-test-explicit-verify",
             )
         self.assertFalse(bad["ok"])
         self.assertFalse(bad["running"])
@@ -392,6 +405,7 @@ class BotControlTests(unittest.TestCase):
             cold = bot_control.verify_startup_target(
                 "tb26-baseball", "tx26-3D-model-3", wait_sec=0, retry_if_cold=1,
                 retry_interval_sec=0, sleep_fn=lambda _: None,
+                emergency_reason="unit-test-explicit-verify",
             )
         self.assertFalse(cold["ok"])
         self.assertFalse(cold["running"])
