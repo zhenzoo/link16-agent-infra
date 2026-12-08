@@ -255,7 +255,7 @@ class InjectBusyGuardTest(unittest.TestCase):
     def test_agy_pre_paste_blocks_when_existing_draft_present_with_zero_writes(self):
         agy_existing = (
             "────────────────────────────────────────\n"
-            "> 前一条还没提交的半截草稿\n"
+            "> tb26-baseball-2 → unit-agy 前一条还没提交的桥草稿 [飞书 from=tb26-baseball-2 route=a2a]\n"
             "────────────────────────────────────────\n"
             "? for shortcuts"
         )
@@ -266,7 +266,7 @@ class InjectBusyGuardTest(unittest.TestCase):
              mock.patch("time.sleep"):
             with self.assertRaises(fb.bridge_inbox.InputSurfaceUnavailable):
                 fb._inject("pty", "ws", MARK, runtime_bot=bot)
-        self.assertEqual(calls, [], "已有未提交草稿时必须零写入，禁止拼接")
+        self.assertEqual(calls, [], "已有受保护的桥／A2A 未提交草稿时必须零写入，禁止清空或拼接")
 
     def test_agy_stuck_composer_retries_enter_until_cleared(self):
         agy_empty = (
@@ -365,13 +365,13 @@ class InjectBusyGuardTest(unittest.TestCase):
         self.assertEqual(calls[1][0], "paste")
         self.assertEqual(calls[2][0], "enter")
 
-        revealed_draft = (
+        revealed_bridge_draft = (
             "────────────────────────────────────────\n"
-            "> 用户手打到一半的草稿\n"
+            "> tb26-baseball-2 → unit-agy 尚未提交的桥消息 [飞书 from=tb26-baseball-2 route=a2a]\n"
             "────────────────────────────────────────\n"
             "? for shortcuts\n"
         )
-        screens2 = [survey_screen, revealed_draft]
+        screens2 = [survey_screen, revealed_bridge_draft]
         calls2 = []
         with mock.patch.object(fb, "wmux", side_effect=lambda *a: calls2.append(a)), \
              mock.patch.object(fb, "read_screen", side_effect=lambda *_a: screens2.pop(0) if len(screens2) > 1 else screens2[0]), \
@@ -379,7 +379,7 @@ class InjectBusyGuardTest(unittest.TestCase):
             with self.assertRaises(fb.bridge_inbox.InputSurfaceUnavailable) as cm:
                 fb._inject("pty", "ws", MARK, runtime_bot=bot)
         self.assertEqual(calls2, [("send", "pty", "0", "--allow-ws", "ws")])
-        self.assertIn("已有未提交草稿", str(cm.exception))
+        self.assertIn("受保护的桥", str(cm.exception))
 
     def test_windows_agy_uses_cr_paste_and_detects_wrapped_envelope(self):
         empty = (

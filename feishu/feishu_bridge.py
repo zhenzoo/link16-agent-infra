@@ -45,6 +45,7 @@ from bridge_env import (  # noqa: E402
     resolve_wmux_rpc,
 )
 import codex_startup
+import composer_draft_guard
 import turn_delivery_guard
 
 # ---------- 路径 / 常量 ----------
@@ -2372,6 +2373,84 @@ def _kimi_active_turn(runtime_bot):
     )
 
 
+_ACTIVE_SCREEN_SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]|esc\s+to\s+(?:cancel|interrupt)", re.I)
+
+
+def _composer_screen_busy(screen):
+    if not screen:
+        return False
+    return _busy_or_queued(screen) or bool(_ACTIVE_SCREEN_SPINNER_RE.search(screen))
+
+
+def _ensure_clean_composer_before_paste(
+    pty,
+    workspace_id,
+    runtime_bot,
+    *,
+    runtime,
+    screen,
+    draft,
+    agy_draft_fn=None,
+    agy_empty_fn=None,
+    codex_draft_fn=None,
+    codex_empty_fn=None,
+):
+    bot_name = runtime_bot.get("name") if isinstance(runtime_bot, dict) else ""
+    kind, reason = composer_draft_guard.classify_composer_draft(draft, bot_name=bot_name or None)
+    snippet = re.sub(r"\s+", " ", draft)[:40]
+    if kind == "bridge":
+        raise bridge_inbox.InputSurfaceUnavailable(
+            f"输入框已有受保护的桥／A2A 未提交草稿；本次零写入（原因：{reason} · 前40字：{snippet}）"
+        )
+
+    def _is_idle(scr):
+        if _composer_screen_busy(scr):
+            return False
+        if not runtime_bot:
+            return False
+        try:
+            state = bridge_activity.read_activity(STATE_DIR, runtime_bot).get("state")
+        except Exception:
+            state = "unknown"
+        if state == "idle":
+            return True
+        if state in {"active", "waiting"}:
+            return False
+        return runtime in {"agy", "claude"} and "? for shortcuts" in (scr or "")
+
+    cleared, method, _after_screen = composer_draft_guard.clear_owner_composer_draft(
+        runtime=runtime,
+        pty=pty,
+        workspace_id=workspace_id,
+        initial_screen=screen,
+        initial_draft=draft,
+        wmux_fn=wmux,
+        read_screen_fn=read_screen,
+        sleep_fn=time.sleep,
+        is_idle_fn=_is_idle,
+        agy_draft_fn=agy_draft_fn,
+        agy_empty_fn=agy_empty_fn,
+        codex_draft_fn=codex_draft_fn,
+        codex_empty_fn=codex_empty_fn,
+        bot_name=bot_name or None,
+    )
+    if cleared:
+        composer_draft_guard.record_cleared_draft_audit(
+            STATE_DIR,
+            bot_name,
+            runtime=runtime,
+            draft=draft,
+            method=method,
+            reason=reason,
+        )
+        if bot_name:
+            blog(bot_name, f"🧹 已自动清空终端主人未提交草稿（{runtime} · 方式={method} · 原文={draft!r}），立即继续注入队列消息")
+        return True
+    raise bridge_inbox.InputSurfaceUnavailable(
+        f"输入框已有未提交草稿且自动清空未确认变空；本次零写入（方式：{method} · 前40字：{snippet}）"
+    )
+
+
 def _inject_unlocked(pty, workspace_id, marker, *, runtime_bot=None, require_native_receipt=False, on_submitted=None):
     """把带标记的消息 paste 进 bot 会话并【确认真提交】（同步 · 给 to_thread 用）。返回 True=已提交 / False=重按上限仍卡。
 
@@ -2384,22 +2463,34 @@ def _inject_unlocked(pty, workspace_id, marker, *, runtime_bot=None, require_nat
     Kimi 以 Wire turn.prompt/turn.steer 或已清空的 composer 确认提交；活跃时不以忙屏幕代替回执、不重复提交。
     require_native_receipt 用于崩溃恢复：没有本次 Wire 回执时，空 composer 也不能冒充提交成功。"""
     allow = ["--allow-ws", workspace_id]
-    is_kimi = bool(runtime_bot and agent_runtime.runtime_name(runtime_bot) == "kimi")
-    is_agy = bool(runtime_bot and agent_runtime.runtime_name(runtime_bot) == "agy")
+    rt_name = agent_runtime.runtime_name(runtime_bot) if runtime_bot else ""
+    is_kimi = rt_name == "kimi"
+    is_agy = rt_name == "agy"
+    is_claude = rt_name == "claude"
     steer_kimi = _kimi_active_turn(runtime_bot)
-    win32_input = os.name == "nt" and runtime_bot and agent_runtime.runtime_name(runtime_bot) == "codex"
-    cr_paste = os.name == "nt" and runtime_bot and agent_runtime.runtime_name(runtime_bot) in ("agy", "kimi")
+    win32_input = os.name == "nt" and rt_name == "codex"
+    cr_paste = os.name == "nt" and rt_name in ("agy", "kimi")
     is_codex = bool(runtime_bot and agent_runtime.uses_app_server(runtime_bot))
     if is_codex:
         import cron_delivery
-        # A saved/partial draft belongs to its original handoff. Never append a
-        # later message to it, and never clear it to make the queue look healthy.
         try:
-            empty = cron_delivery.empty_composer(read_screen(pty, None))
+            screen = read_screen(pty, None)
         except RuntimeError as exc:
             raise bridge_inbox.InputSurfaceUnavailable('输入框无法读取；本次零写入') from exc
-        if not empty:
-            raise bridge_inbox.InputSurfaceUnavailable('输入框不是可核实的空稿；本次零写入')
+        if not cron_delivery.empty_composer(screen):
+            codex_draft = cron_delivery._draft(screen)
+            if not codex_draft:
+                raise bridge_inbox.InputSurfaceUnavailable('输入框不是可核实的空稿；本次零写入')
+            _ensure_clean_composer_before_paste(
+                pty,
+                workspace_id,
+                runtime_bot,
+                runtime="codex",
+                screen=screen,
+                draft=codex_draft,
+                codex_draft_fn=cron_delivery._draft,
+                codex_empty_fn=cron_delivery.empty_composer,
+            )
     elif is_agy:
         try:
             screen = read_screen(pty, None)
@@ -2424,10 +2515,39 @@ def _inject_unlocked(pty, workspace_id, marker, *, runtime_bot=None, require_nat
                     f'已自动提交滞留的未提交桥消息 {recovered_mid}，等待其接手后再投递本条'
                 )
                 raise bridge_inbox.InputSurfaceUnavailable(notice)
-            detail = "AGY 评分条遮挡输入框且自动 Skip 后仍未恢复" if diag == "feedback_survey" else diag
-            raise bridge_inbox.InputSurfaceUnavailable(
-                f'输入框已有未提交草稿或画面未就绪；本次零写入（{detail}）'
-            )
+            agy_draft = _agy_composer_draft(screen)
+            if agy_draft and diag != "feedback_survey":
+                _ensure_clean_composer_before_paste(
+                    pty,
+                    workspace_id,
+                    runtime_bot,
+                    runtime="agy",
+                    screen=screen,
+                    draft=agy_draft,
+                    agy_draft_fn=_agy_composer_draft,
+                    agy_empty_fn=_agy_empty_composer,
+                )
+            else:
+                detail = "AGY 评分条遮挡输入框且自动 Skip 后仍未恢复" if diag == "feedback_survey" else diag
+                raise bridge_inbox.InputSurfaceUnavailable(
+                    f'输入框已有未提交草稿或画面未就绪；本次零写入（{detail}）'
+                )
+    elif is_claude or is_kimi:
+        try:
+            screen = read_screen(pty, None)
+        except RuntimeError:
+            screen = ""
+        if screen:
+            pre_draft = composer_draft_guard.extract_composer_draft(rt_name, screen)
+            if pre_draft:
+                _ensure_clean_composer_before_paste(
+                    pty,
+                    workspace_id,
+                    runtime_bot,
+                    runtime=rt_name,
+                    screen=screen,
+                    draft=pre_draft,
+                )
     paste_flags = ["--win32-input"] if win32_input else (["--cr-paste"] if cr_paste else [])
     try:
         wmux("paste", pty, marker, *allow, *paste_flags)
