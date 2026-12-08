@@ -291,6 +291,15 @@ def verify_file(path, contract=None, baseline=None, online=None, local_only=Fals
     result = dict(file=str(path), issues=issues, existing=inherited)
     if fmt == "html":
         from table_review_lint import check_html as check_review_html, has_review_diff_markers
+        from text_lint import check_html_table_cells
+        cell_res = check_html_table_cells(source, source_label=str(path))
+        result["html_cell_lint"] = {
+            "ok": cell_res["ok"],
+            "stats": cell_res["stats"],
+            "covers": cell_res["covers"],
+            "caught": cell_res["caught"],
+            "judge": cell_res["judge"],
+        }
         if has_review_diff_markers(source):
             review_res = check_review_html(source, require=False, source_label=str(path))
             issues.extend(review_res["issues"])

@@ -309,6 +309,20 @@ def _handle_pre_tool_use(inp: dict) -> None:
     _emit({"decision": "allow"})
 
 
+def _post_tool_file_lint(inp: dict) -> dict | None:
+    tool_call = inp.get("toolCall") if isinstance(inp.get("toolCall"), dict) else {}
+    tool_name = str(tool_call.get("name") or "")
+    if not tool_name or inp.get("error"):
+        return None
+    tool_args = tool_call.get("args") if tool_call.get("args") is not None else tool_call.get("arguments")
+    workspace = inp.get("cwd") or ((inp.get("workspacePaths") or [None])[0]) or "."
+    from user_text import file_feedback
+    feedback = file_feedback(tool_name, tool_args, workspace)
+    if feedback.get("decision") == "block" and feedback.get("reason"):
+        return {"overwriteResult": str(feedback["reason"])}
+    return None
+
+
 def _handle_post_tool_use(sd: Path, bot: str, inp: dict) -> None:
     _save_session_binding(sd, bot, inp)
     cid = str(inp.get("conversationId") or "")
@@ -351,7 +365,8 @@ def _handle_post_tool_use(sd: Path, bot: str, inp: dict) -> None:
             _append_outbox(sd, bot, rec)
         except OSError:
             pass
-    _emit({})
+    lint_resp = _post_tool_file_lint(inp)
+    _emit(lint_resp or {})
 
 
 def _lint_guard_path(sd: Path, bot: str) -> Path:
@@ -628,6 +643,11 @@ def main() -> int:
     event = str(inp.get("hookEventName") or "")
     bot = os.environ.get("FEISHU_BRIDGE_SESSION")
     if not bot:
+        if event == "PostToolUse" and not bridge_env.nested_agent(inp):
+            lint_resp = _post_tool_file_lint(inp)
+            if lint_resp:
+                _emit(lint_resp)
+                return 0
         if (event == "Stop" and inp.get("transcriptPath") and
                 inp.get("terminationReason", "NO_TOOL_CALL") == "NO_TOOL_CALL" and
                 not inp.get("continuationActive") and not bridge_env.nested_agent(inp)):

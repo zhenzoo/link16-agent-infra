@@ -767,15 +767,24 @@ def check_html(
     warnings: list[str] = []
 
     from file_annotation_lint import check_document_annotations
+    from text_lint import check_html_table_cells, inline_list_issues
 
     doc_ann = check_document_annotations(
         html_text, fmt="html", source_label=source_label, include_tables=True,
     )
     issues.extend(doc_ann["issues"])
+    cell_prose = check_html_table_cells(html_text, source_label=source_label)
+    for item in cell_prose["issues"]:
+        if item not in issues:
+            issues.append(item)
+    for item in inline_list_issues(html_text, "html"):
+        if item not in issues:
+            issues.append(item)
     ann_stats = {
         "cell_annotations": doc_ann["stats"]["cell_annotations"],
         "body_annotations": doc_ann["stats"]["body_annotations"],
         "html_comments": doc_ann["stats"]["html_comments"],
+        "cell_prose_violations": cell_prose["stats"]["total_violations"],
     }
 
     silent_edit_issues: list[str] = []
@@ -973,17 +982,18 @@ def _html_report(
         "covers": (
             "SOP-153 HTML 评审标注样式（唯一顶部 .review-banner 变动索引与正文锚点双向覆盖、"
             "防嵌套对比容器、暖黄/绿/红 CSS 高亮声明、修改格同格上旧下新 .diff-old + .diff-new、"
-            "新增行 tr.diff-row-add 与删减行 tr.diff-row-del + 删除线原文、可选 --baseline 基线静默裸改比对）"
-            "及全文件禁写注释/解释语校验（TABLE.CELL_ANNOTATION + FILE.ANNOTATION + FILE.HTML_COMMENT）"
+            "新增行 tr.diff-row-add 与删减行 tr.diff-row-del + 删除线原文、可选 --baseline 基线静默裸改比对）、"
+            "全文件禁写注释/解释语校验（TABLE.CELL_ANNOTATION + FILE.ANNOTATION + FILE.HTML_COMMENT）"
+            "及 HTML 表格单元格结构与冗长门禁（TABLE.CELL_INSTALL_PROSE + TABLE.CELL_UNBULLETED + TABLE.CELL_VERBOSE + <td> LIST.INLINE）"
         ),
         "caught": (
             "多份残留旧 .review-banner、嵌套 .cell-diff/.diff-inline-box、正文漏索引改动格、"
             "相对基线静默裸改单元格或增删行、漏写原文 .diff-old、漏拷暖黄高亮 CSS、顶部索引死锚点、"
-            "顶部列出改动但正文未标黄、新旧文本相同、增删行缺徽章或被删原文，"
-            "以及文件表格/正文/源码注释内塞入解释废话"
+            "顶部列出改动但正文未标黄、新旧文本相同、增删行缺徽章或被删原文、"
+            "文件表格/正文/源码注释内塞入解释废话，以及 HTML 单元格安装方式连成长句、多规格堆砌未拆 <ul><li> 与单格大段叙述"
         ),
         "judge": (
-            "轻量级机械样式、基线差分与文件无注释验证（仅作用于文件，绝不拦截对话回复里的正常解释）；"
+            "轻量级机械样式、基线差分、文件无注释与 HTML 单元格结构验证（仅作用于文件，绝不拦截对话回复里的正常解释）；"
             "业务规格是否正确、依据是否真实仍需由作者对照原件与会议记录核实。"
         ),
     }
@@ -1376,7 +1386,8 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"  统计：review-banner={st['banners']}，索引锚点={st['banner_anchors']}，"
                 f"修改格={st['cell_diffs']}，新增行={st['row_adds']}，删减行={st['row_dels']}，"
-                f"单元格注释拦截={st.get('cell_annotations', 0)}{extra}"
+                f"单元格注释拦截={st.get('cell_annotations', 0)}，"
+                f"单元格结构拦截={st.get('cell_prose_violations', 0)}{extra}"
             )
         elif report["mode"] == "clean-check":
             st = report["stats"]

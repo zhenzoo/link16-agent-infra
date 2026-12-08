@@ -34,12 +34,35 @@ def stop_feedback(text, *, bot=None, route=None):
     return {}
 
 
+_FILE_WRITE_TOOLS = frozenset({
+    "apply_patch",
+    "edit",
+    "write",
+    "multiedit",
+    "write_file",
+    "write_to_file",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "writefile",
+    "strreplacefile",
+})
+
+
 def file_feedback(tool, args, cwd):
-    if tool not in {"apply_patch", "Edit", "Write"}:
+    if str(tool or "").strip().lower() not in _FILE_WRITE_TOOLS:
         return {}
+    if isinstance(args, str) and args.lstrip().startswith("{"):
+        import json as _json
+        try:
+            parsed = _json.loads(args)
+            if isinstance(parsed, dict):
+                args = parsed
+        except ValueError:
+            pass
     paths = []
     if isinstance(args, dict):
-        paths.extend(args.get(k) for k in ("path", "file_path"))
+        paths.extend(args.get(k) for k in ("path", "file_path", "Path", "TargetFile"))
         patch = args.get("patch") or args.get("input") or args.get("command") or ""
     else:
         patch = args
@@ -47,7 +70,8 @@ def file_feedback(tool, args, cwd):
         paths.extend(re.findall(r"^\*\*\* (?:Update File|Add File|Move to): (.+)$", patch, re.M))
     errors, review = [], []
     for name in dict.fromkeys(p.strip() for p in paths if isinstance(p, str) and p.strip()):
-        path = Path(cwd or ".") / name
+        raw_path = Path(name)
+        path = raw_path if raw_path.is_absolute() else (Path(cwd or ".") / raw_path)
         fmt = PARSERS.get(path.suffix.lower())
         if not fmt or not path.is_file():
             continue

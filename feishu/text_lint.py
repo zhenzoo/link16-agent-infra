@@ -35,6 +35,35 @@ _BLOCK_CONTAINERS = frozenset({"p", "li", "ul", "ol", "table", "pre", "blockquot
 _PRE_LINE_VALUES = frozenset({"pre", "pre-wrap", "pre-line", "break-spaces"})
 _COLLAPSE_WS_VALUES = frozenset({"normal", "nowrap", "initial"})
 _WHITE_SPACE_RE = re.compile(r"(?<![a-zA-Z0-9_-])white-space\s*:\s*([a-z-]+)", re.I)
+_DISPLAY_RE = re.compile(r"(?<![a-zA-Z0-9_-])display\s*:\s*([a-z-]+)", re.I)
+_FLEX_DIR_RE = re.compile(r"(?<![a-zA-Z0-9_-])flex-direction\s*:\s*([a-z-]+)", re.I)
+_GRID_CONTAINER_DISPLAYS = frozenset({"grid", "inline-grid"})
+_BLOCK_CHILD_DISPLAYS = frozenset({"block", "list-item", "table-row", "flex", "grid"})
+_INACTIVE_DIFF_CLASSES = frozenset({
+    "diff-old", "diff-del-text", "diff-del-note", "diff-tag", "diff-badge-add", "diff-badge-del",
+})
+_SEGMENT_BREAK_TAGS = frozenset({
+    "p", "div", "small", "dl", "dt", "dd", "h3", "h4", "h5", "h6", "section", "article",
+})
+_EXEMPT_CELL_COL_RE = re.compile(
+    r"^(?:备注|说明|附注|注释|依据|改动依据|来源|参考来源|原因|删减原因|"
+    r"变更摘要|变更说明|改动说明|场景说明|背景说明|评审结论|待办|待确认|"
+    r"核心内容摘要|核心情况|摘要|内容摘要|建议[／/]待问|主要看什么|已解决部分[／/]仍待处理|"
+    r"Notes?|Remarks?|Rationale|Basis|Explanation|Changelog|Summary)$",
+    re.I,
+)
+_CHANGELOG_HDR_RE = re.compile(r"(?:变更摘要|变更记录|修改记录|修订记录)")
+_SPEC_MATRIX_HDR_RE = re.compile(
+    r"^(?:item|对比项|指标|项目|参数|规格项|配置项|规格|部件|配件|特性|metric|spec|feature)$",
+    re.I,
+)
+_INSTALL_LABEL_RE = re.compile(
+    r"(?:安装方式|架设方式|挂载方式|固定方式|布线方式|走线方式|"
+    r"(?:^|[\s／/·•\-])[^\s，,。；;：:]{0,12}(?:安装|挂载|走线)(?:$|[\s／/·•（(]))"
+)
+_INSTALL_EXCLUDE_RE = re.compile(r"(?:时$|固件|应用|软件|驱动|系统|App)", re.I)
+_STEP_ARROW_RE = re.compile(r"(?:→|->|⇒)")
+_PAREN_SPAN_RE = re.compile(r"[（(][^（）()]*[）)]")
 # Match ≥2 sequential inline numbered items packed into one paragraph or list item without line breaks.
 # Preserves circled digits ①-⑳ (not NFKC-folded) and excludes bare meta-mentions (e.g. "①②", "先试①，再试②", "第 1、2 行").
 _INLINE_LIST_PATTERNS = (
@@ -225,17 +254,107 @@ def _preserves_newlines(block, ws_map):
     return False
 
 
-def _direct_prose_segments(block, *, preserve_newlines=False):
-    """Extract direct own prose segments of a ``<p>`` or ``<li>`` split by ``<br>``.
+def _css_layout_break_ids(dom):
+    container_breaks = set()
+    node_breaks = set()
 
-    Excludes nested lists/tables/code-blocks/quotes and replaces inline ``<code>``
-    spans with a neutral placeholder so code tokens never trigger false positives
-    while surrounding prose containing inline backticks is still checked.
+    def apply_decl(node, decl):
+        displays = _DISPLAY_RE.findall(decl or "")
+        if not displays:
+            return
+        value = displays[-1].lower()
+        if value in _GRID_CONTAINER_DISPLAYS:
+            container_breaks.add(id(node))
+            node_breaks.add(id(node))
+        elif value == "flex":
+            dirs = _FLEX_DIR_RE.findall(decl or "")
+            if dirs and dirs[-1].lower().startswith("column"):
+                container_breaks.add(id(node))
+            node_breaks.add(id(node))
+        elif value in _BLOCK_CHILD_DISPLAYS:
+            node_breaks.add(id(node))
+
+    for style_tag in dom.find_all("style"):
+        if style_tag.find_parent("template") is not None:
+            continue
+        css_text = style_tag.get_text()
+        if "display" not in css_text.lower():
+            continue
+        for prelude, body in _iter_unconditional_css_rules(css_text):
+            if not _DISPLAY_RE.search(body):
+                continue
+            for selector in _split_css_selectors(prelude):
+                if "::" in selector:
+                    continue
+                try:
+                    matched = dom.select(selector)
+                except Exception:
+                    continue
+                for node in matched:
+                    apply_decl(node, body)
+    for node in dom.find_all(style=True):
+        apply_decl(node, node.get("style"))
+    return container_breaks, node_breaks
+
+
+def _is_inactive_diff(node):
+    if getattr(node, "name", None) == "del":
+        return True
+    if not hasattr(node, "get"):
+        return False
+    classes = set(node.get("class") or [])
+    return bool(classes & _INACTIVE_DIFF_CLASSES)
+
+
+def _inside_inactive_or_banner(node):
+    cur = node
+    while cur is not None:
+        if _is_inactive_diff(cur):
+            return True
+        if hasattr(cur, "get"):
+            classes = set(cur.get("class") or [])
+            if "review-banner" in classes or "diff-row-del" in classes:
+                return True
+        cur = getattr(cur, "parent", None)
+    return False
+
+
+def _active_text(node):
+    parts = []
+
+    def walk(el):
+        for child in el.children:
+            name = getattr(child, "name", None)
+            if name is None:
+                parts.append(str(child))
+            elif name in {"script", "style", "template"} or _is_inactive_diff(child):
+                continue
+            else:
+                walk(child)
+
+    walk(node)
+    return normalized(re.sub(r"\s+", " ", "".join(parts)))
+
+
+def _direct_prose_segments(block, *, preserve_newlines=False, container_breaks=None, node_breaks=None):
+    """Extract direct own prose segments of a ``<p>``, ``<li>`` or ``<td>`` split by line/block breaks.
+
+    Excludes nested lists/tables/code-blocks/quotes/inactive-diff spans and replaces
+    inline ``<code>`` spans with a neutral placeholder so code tokens never trigger
+    false positives while surrounding prose containing inline backticks is still checked.
     """
+    c_breaks = container_breaks or ()
+    n_breaks = node_breaks or ()
     segments = []
     buf = []
 
+    def flush():
+        if buf:
+            segments.append("".join(buf))
+            buf.clear()
+
     def walk(node):
+        split_children = id(node) in c_breaks
         for child in node.children:
             name = getattr(child, "name", None)
             if name is None:
@@ -244,23 +363,30 @@ def _direct_prose_segments(block, *, preserve_newlines=False):
                     parts = re.split(r"\r\n|\r|\n", text)
                     buf.append(parts[0])
                     for part in parts[1:]:
-                        segments.append("".join(buf))
-                        buf.clear()
+                        flush()
                         buf.append(part)
                 else:
                     buf.append(text)
             elif name == "br":
-                segments.append("".join(buf))
-                buf.clear()
+                flush()
             elif name == "code":
                 buf.append(" ␣ ")
-            elif name in _BLOCK_CONTAINERS or name in {"script", "style", "template"}:
+            elif (
+                name in _BLOCK_CONTAINERS
+                or name in {"script", "style", "template"}
+                or _is_inactive_diff(child)
+            ):
+                flush()
                 continue
+            elif split_children or name in _SEGMENT_BREAK_TAGS or id(child) in n_breaks:
+                flush()
+                walk(child)
+                flush()
             else:
                 walk(child)
 
     walk(block)
-    segments.append("".join(buf))
+    flush()
     out = []
     for seg in segments:
         cleaned = re.sub(r"https?://\S+", " URL ", seg)
@@ -291,18 +417,21 @@ def _ol_item_number(block):
     return None
 
 
-def inline_numbered_list(block, *, preserve_newlines=False):
+def inline_numbered_list(block, *, preserve_newlines=False, container_breaks=None, node_breaks=None):
     """Return the matched inline-numbering pattern label if ``block`` packs ≥2 numbered items inline."""
-    if block.name not in {"p", "li"}:
+    if block.name not in {"p", "li", "td", "th"}:
         return None
-    segments = _direct_prose_segments(block, preserve_newlines=preserve_newlines)
+    segments = _direct_prose_segments(
+        block,
+        preserve_newlines=preserve_newlines,
+        container_breaks=container_breaks,
+        node_breaks=node_breaks,
+    )
     for seg in segments:
         normed = seg.translate(_FULLWIDTH_ASCII)
         for label, pattern in _INLINE_LIST_PATTERNS:
             if pattern.search(normed):
                 return label
-    # Catch ordered-list missing newline: "1. item one 2. item two" where CommonMark
-    # consumes leading "1. " into <ol><li> leaving "2. item two" inline inside item 1.
     ol_num = _ol_item_number(block)
     if ol_num is not None:
         nxt = ol_num + 1
@@ -318,6 +447,308 @@ def inline_numbered_list(block, *, preserve_newlines=False):
                 if len(prefix) >= 2:
                     return f"{ol_num}.…{nxt}.…"
     return None
+
+
+def _extract_td_segments(td, container_breaks, node_breaks, preserve_newlines=False):
+    multi_lists = set()
+    for lst in td.find_all(["ul", "ol"]):
+        parent_list = lst.find_parent(["ul", "ol"])
+        if parent_list is not None and parent_list.find_parent(["td", "th"]) is td:
+            continue
+        if _is_inactive_diff(lst):
+            continue
+        items = [
+            li for li in lst.find_all("li", recursive=False)
+            if not _is_inactive_diff(li) and _active_text(li)
+        ]
+        if len(items) >= 2:
+            multi_lists.add(id(lst))
+
+    flat_segments = []
+    bullet_segments = []
+    buf = []
+
+    def flush(target):
+        if not buf:
+            return
+        raw = "".join(buf)
+        buf.clear()
+        cleaned = re.sub(r"https?://\S+", " ", raw)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if cleaned:
+            target.append(cleaned)
+
+    def walk(node, target):
+        split_children = id(node) in container_breaks
+        for child in node.children:
+            name = getattr(child, "name", None)
+            if name is None:
+                text = str(child)
+                if preserve_newlines and ("\n" in text or "\r" in text):
+                    parts = re.split(r"\r\n|\r|\n", text)
+                    buf.append(parts[0])
+                    for part in parts[1:]:
+                        flush(target)
+                        buf.append(part)
+                else:
+                    buf.append(text)
+            elif name == "br":
+                flush(target)
+            elif name == "code":
+                buf.append(" ")
+            elif name in {"table", "pre", "blockquote", "script", "style", "template"} or _is_inactive_diff(child):
+                flush(target)
+                continue
+            elif id(child) in multi_lists:
+                flush(target)
+                for li in child.find_all("li", recursive=False):
+                    if _is_inactive_diff(li):
+                        continue
+                    walk(li, bullet_segments)
+                    flush(bullet_segments)
+            elif (
+                split_children
+                or name in _SEGMENT_BREAK_TAGS
+                or name in {"ul", "ol", "li"}
+                or id(child) in node_breaks
+            ):
+                flush(target)
+                walk(child, target)
+                flush(target)
+            else:
+                walk(child, target)
+
+    walk(td, flat_segments)
+    flush(flat_segments)
+    return flat_segments, bullet_segments
+
+
+def _expand_active_headers(row):
+    headers = []
+    for cell in row.find_all(["th", "td"], recursive=False):
+        label = _active_text(cell)
+        try:
+            span = max(1, int(cell.get("colspan") or 1))
+        except (TypeError, ValueError):
+            span = 1
+        headers.extend([label] * span)
+    return headers
+
+
+def _inspect_html_table_cells_dom(dom, ws_map, container_breaks, node_breaks):
+    issues = []
+    hits = []
+    tables_checked = 0
+    cells_checked = 0
+    counts = {"install_prose": 0, "unbulleted": 0, "verbose": 0}
+
+    for ti, table in enumerate(dom.find_all("table"), 1):
+        if table.find_parent("table") is not None:
+            continue
+        if _inside_inactive_or_banner(table):
+            continue
+        sec = table.find_parent("section")
+        if sec and str(sec.get("id") or "").startswith("changes-"):
+            continue
+        rows = [tr for tr in table.find_all("tr") if tr.find_parent("table") is table]
+        if len(rows) < 2:
+            continue
+        headers = _expand_active_headers(rows[0])
+        if any(_CHANGELOG_HDR_RE.search(h) for h in headers):
+            continue
+        is_matrix = bool(headers and _SPEC_MATRIX_HDR_RE.match(headers[0]))
+        tables_checked += 1
+        span_rem = {}
+        row_label = ""
+        row_anchor_id = ""
+        for ri, tr in enumerate(rows[1:], 2):
+            if "diff-row-del" in (tr.get("class") or []):
+                continue
+            cells = tr.find_all(["td", "th"], recursive=False)
+            col = 0
+            for td in cells:
+                while span_rem.get(col, 0) > 0:
+                    span_rem[col] -= 1
+                    col += 1
+                try:
+                    cs = max(1, int(td.get("colspan") or 1))
+                except (TypeError, ValueError):
+                    cs = 1
+                try:
+                    rs = max(1, int(td.get("rowspan") or 1))
+                except (TypeError, ValueError):
+                    rs = 1
+                if col == 0:
+                    row_label = _active_text(td)[:40]
+                    row_anchor_id = str(td.get("id") or tr.get("id") or "")
+                col_hdr = headers[col] if col < len(headers) else ""
+                for k in range(col, col + cs):
+                    if rs > 1:
+                        span_rem[k] = rs - 1
+                col_start = col + 1
+                col_idx = col
+                col += cs
+                if _EXEMPT_CELL_COL_RE.match(col_hdr) or td.find("table") is not None:
+                    continue
+                cells_checked += 1
+                flat_segs, bullet_segs = _extract_td_segments(
+                    td, container_breaks, node_breaks, _preserves_newlines(td, ws_map)
+                )
+                is_install = (
+                    bool(_INSTALL_LABEL_RE.search(row_label) or _INSTALL_LABEL_RE.search(col_hdr))
+                    and not bool(_INSTALL_EXCLUDE_RE.search(row_label))
+                )
+
+                def _loc():
+                    loc = f"表{ti} 行{ri} 列{col_start}"
+                    if col_hdr:
+                        loc += f"（{col_hdr}）"
+                    if row_label:
+                        loc += f"「{row_label[:24]}」"
+                    if row_anchor_id:
+                        loc += f" #{row_anchor_id}"
+                    return loc
+
+                for seg in flat_segs:
+                    nchars = len(re.sub(r"\s+", "", seg))
+                    if nchars < 15:
+                        continue
+                    no_paren = _PAREN_SPAN_RE.sub("", seg)
+                    sents = [s.strip() for s in re.split(r"[。！？!?]+", no_paren) if s.strip()]
+                    ms_semis = max((s.count("；") + s.count(";") for s in sents), default=0)
+                    ms_cl = max(
+                        (len([x for x in re.split(r"[；;，,]+", s) if x.strip()]) for s in sents),
+                        default=0,
+                    )
+                    arrows = len(_STEP_ARROW_RE.findall(no_paren))
+                    if is_install and (
+                        (arrows >= 2 and nchars >= 15)
+                        or (ms_semis >= 2 and nchars >= 35)
+                        or (ms_cl >= 3 and nchars >= 45)
+                    ):
+                        counts["install_prose"] += 1
+                        loc = _loc()
+                        detail = (
+                            f"{arrows} 步箭头串接"
+                            if arrows >= 2
+                            else f"{ms_semis} 个分号／{ms_cl} 个分句"
+                        )
+                        issues.append(
+                            f"TABLE.CELL_INSTALL_PROSE {loc} · 安装／挂载说明连成一长句（{nchars} 字，{detail}）；"
+                            "请拆成 <ul><li> 结构化要点或逐条换行，勿将安装步骤、位置、规格与示例型号混在一行。"
+                        )
+                        hits.append({
+                            "rule": "TABLE.CELL_INSTALL_PROSE",
+                            "table": ti,
+                            "row": ri,
+                            "col": col_start,
+                            "column_header": col_hdr,
+                            "row_label": row_label,
+                            "chars": nchars,
+                            "snippet": seg[:80],
+                        })
+                    elif (
+                        (ms_semis >= 3 and nchars >= 50)
+                        or (is_matrix and col_idx > 0 and ms_semis >= 2 and nchars >= 55)
+                        or (is_matrix and col_idx > 0 and ms_semis >= 1 and ms_cl >= 3 and nchars >= 60)
+                    ):
+                        counts["unbulleted"] += 1
+                        loc = _loc()
+                        issues.append(
+                            f"TABLE.CELL_UNBULLETED {loc} · 单元格在同一行堆砌多项并列规格／条件（{nchars} 字，{ms_semis} 个分号／{ms_cl} 个分句）；"
+                            "请拆成 <ul><li> 结构化要点、换行分项或拆行。"
+                        )
+                        hits.append({
+                            "rule": "TABLE.CELL_UNBULLETED",
+                            "table": ti,
+                            "row": ri,
+                            "col": col_start,
+                            "column_header": col_hdr,
+                            "row_label": row_label,
+                            "chars": nchars,
+                            "snippet": seg[:80],
+                        })
+                    elif nchars >= 180 or (len(sents) >= 3 and nchars >= 130):
+                        counts["verbose"] += 1
+                        loc = _loc()
+                        issues.append(
+                            f"TABLE.CELL_VERBOSE {loc} · 单元格单段叙述过长（{nchars} 字，{len(sents)} 句）；"
+                            "请精简为短规格结论或拆成 <ul><li> 要点，背景解释留对话。"
+                        )
+                        hits.append({
+                            "rule": "TABLE.CELL_VERBOSE",
+                            "table": ti,
+                            "row": ri,
+                            "col": col_start,
+                            "column_header": col_hdr,
+                            "row_label": row_label,
+                            "chars": nchars,
+                            "snippet": seg[:80],
+                        })
+
+                for seg in bullet_segs:
+                    nchars = len(re.sub(r"\s+", "", seg))
+                    no_paren = _PAREN_SPAN_RE.sub("", seg)
+                    sents = [s.strip() for s in re.split(r"[。！？!?]+", no_paren) if s.strip()]
+                    if nchars >= 180 or (len(sents) >= 3 and nchars >= 130):
+                        counts["verbose"] += 1
+                        loc = _loc()
+                        issues.append(
+                            f"TABLE.CELL_VERBOSE {loc} · 单元格内单条列表项叙述过长（{nchars} 字，{len(sents)} 句）；"
+                            "请精简为短规格结论或继续拆条，背景解释留对话。"
+                        )
+                        hits.append({
+                            "rule": "TABLE.CELL_VERBOSE",
+                            "table": ti,
+                            "row": ri,
+                            "col": col_start,
+                            "column_header": col_hdr,
+                            "row_label": row_label,
+                            "chars": nchars,
+                            "snippet": seg[:80],
+                        })
+
+    return {
+        "issues": issues,
+        "hits": hits,
+        "stats": {
+            "tables_checked": tables_checked,
+            "cells_checked": cells_checked,
+            **counts,
+            "total_violations": len(issues),
+        },
+    }
+
+
+def check_html_table_cells(source, *, source_label="<html-input>"):
+    dom = BeautifulSoup(source, "html.parser")
+    ws_map = _white_space_map(dom)
+    container_breaks, node_breaks = _css_layout_break_ids(dom)
+    for ignored in dom.select("script,style,template,head,pre,blockquote,[hidden]"):
+        if ignored.parent is not None:
+            ignored.replace_with(dom.new_tag("hr"))
+    res = _inspect_html_table_cells_dom(dom, ws_map, container_breaks, node_breaks)
+    return {
+        "ok": len(res["issues"]) == 0,
+        "mode": "html-table-cells",
+        "file": source_label,
+        "stats": res["stats"],
+        "hits": res["hits"],
+        "issues": res["issues"],
+        "covers": (
+            "HTML 非备注／非变更记录表格单元格的现行有效正文（自动剔除 SOP-153 .diff-old／<del>／.review-banner、"
+            "代码块、逐字引文与 URL，识别 <ul><li> 多要点、CSS grid／column-flex 与 <br> 换行分段）"
+        ),
+        "caught": (
+            "安装／挂载／走线格将多步动作、位置、规格与示例型号连成一长句（TABLE.CELL_INSTALL_PROSE）、"
+            "规格矩阵格在同一行堆砌多项分号／逗号并列条款未拆 <ul><li>（TABLE.CELL_UNBULLETED）、"
+            "单格单段 ≥180 字或 ≥130 字且 ≥3 句的大段整句叙述（TABLE.CELL_VERBOSE），以及单条假 <ul><li> 绕过"
+        ),
+        "judge": (
+            "确定性 HTML 表格单元格结构与冗长门禁：放行简洁单规格格、结构化多条 <ul><li> 要点、CSS 网格键值卡、"
+            "纯代码／逐字引文与显式备注／摘要列；规格数值准确度与业务取舍仍由作者与主人核原件裁决。"
+        ),
+    }
 
 
 def inline_list_issues(source, fmt="markdown"):
@@ -425,6 +856,7 @@ def inspect(source, fmt="markdown", *, review=None, file_mode=False):
         source = MarkdownIt("commonmark", {"html": True}).enable("table").render(source)
     dom = BeautifulSoup(source, "html.parser")
     ws_map = _white_space_map(dom)
+    container_breaks, node_breaks = _css_layout_break_ids(dom)
     for ignored in dom.select("script,style,template,head,pre,blockquote,[hidden]"):
         if ignored.parent is not None:
             ignored.replace_with(dom.new_tag("hr"))
@@ -463,6 +895,10 @@ def inspect(source, fmt="markdown", *, review=None, file_mode=False):
             recap = re.sub(r"^(?:说明|注|小结|结论)[:：]\s*", "", text_of(sibling)).rstrip("。")
             if recap and any(recap == text_of(cell).rstrip("。") for cell in table.select("td")):
                 add("TABLE.REPEAT", f"表{ti} 后", "删除逐字复述数据格的段落，图注和读数所需条件可保留。")
+
+    if fmt == "html":
+        cell_res = _inspect_html_table_cells_dom(dom, ws_map, container_breaks, node_breaks)
+        findings.extend(cell_res["issues"])
 
     for index, group in enumerate(dom.find_all(["ol", "ul"]), 1):
         seen = set()
@@ -508,15 +944,25 @@ def inspect(source, fmt="markdown", *, review=None, file_mode=False):
                 review.append(f"措辞建议 段落{index} · {note}")
         if APPROVAL_LABEL.fullmatch(value) and not block.find("code"):
             add("STATUS.AMBIGUOUS", f"文本块{index}", "写原单能证明的具体状态，如草稿已保存、已提交或已到账。")
-        if block.name in {"p", "li"}:
-            inline_kind = inline_numbered_list(block, preserve_newlines=_preserves_newlines(block, ws_map))
-            if inline_kind:
-                pos_label = f"段落{index}" if block.name == "p" else f"列表项{index}"
-                add(
-                    "LIST.INLINE",
-                    pos_label,
-                    f"同一段落或列表项内堆叠多个序号项（{inline_kind}）；请将每个序号项单独换行成二级列表或独立段落。",
+        if block.name in {"p", "li", "td"}:
+            if not _inside_inactive_or_banner(block) and not (block.name == "td" and block.find("table")):
+                inline_kind = inline_numbered_list(
+                    block,
+                    preserve_newlines=_preserves_newlines(block, ws_map),
+                    container_breaks=container_breaks,
+                    node_breaks=node_breaks,
                 )
+                if inline_kind:
+                    pos_label = (
+                        f"段落{index}"
+                        if block.name == "p"
+                        else (f"列表项{index}" if block.name == "li" else f"单元格{index}")
+                    )
+                    add(
+                        "LIST.INLINE",
+                        pos_label,
+                        f"同一段落、列表项或单元格内堆叠多个序号项（{inline_kind}）；请将每个序号项单独换行成结构化列表或独立段落。",
+                    )
         if block.name == "p":
             previous = block.find_previous_sibling()
             if value and previous and previous.name == "p" and value == text_of(previous) and str(block) == str(previous):
@@ -529,6 +975,39 @@ def inspect(source, fmt="markdown", *, review=None, file_mode=False):
             if item not in findings:
                 findings.append(item)
     return findings
+
+
+def inspect_report(source, fmt="markdown", *, review=None, file_mode=False, source_label="<input>"):
+    notes = [] if review is None else review
+    issues = inspect(source, fmt, review=notes, file_mode=file_mode)
+    html_cells = check_html_table_cells(source, source_label=source_label) if fmt == "html" else None
+    return {
+        "ok": len(issues) == 0,
+        "format": fmt,
+        "file": source_label,
+        "file_mode": bool(file_mode),
+        "issues": issues,
+        "review": list(notes),
+        "stats": {
+            "errors": len(issues),
+            "review_notes": len(notes),
+            **({"html_table_cells": html_cells["stats"]} if html_cells else {}),
+        },
+        "covers": (
+            "Markdown／HTML／纯文本人读稿件：数值格单位与格式（TABLE.VALUE）、表后复述（TABLE.REPEAT）、"
+            "空/重复列表项（LIST.EMPTY/REPEAT）、段落/列表项/单元格内联多序号堆叠（LIST.INLINE）、"
+            "HTML 表格安装长句/未分点规格/大段叙述（TABLE.CELL_INSTALL_PROSE/UNBULLETED/VERBOSE）、"
+            "独立图缺图注（FIGURE.CAPTION）及 --file-mode 全文件禁注释与旁白"
+        ),
+        "caught": (
+            "HTML 单元格将多步安装方式连成一长句、规格矩阵格同格分号堆砌未拆 <ul><li>、"
+            "单元格单段大段叙述废话、单元格或段落内 ①②③ / (1)(2) / 1. 2. 连写、数值格混写区间或缺币种、缺图注与文件注释"
+        ),
+        "judge": (
+            "确定性排版与结构硬门禁，放行纯代码、逐字引文、SOP-153 旧文 .diff-old、合规 <ul><li> 列表与显式备注列；"
+            "业务事实准确度、方案优劣与工程数值真伪仍由作者与主人核原件裁决。"
+        ),
+    }
 
 
 def write_checked(target, payload):
@@ -553,6 +1032,7 @@ def main(argv=None):
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--emit", action="store_true", help="通过后原字节输出")
     action.add_argument("--write", type=Path, help="通过后以原字节替换指定正式文本文件")
+    action.add_argument("--json", action="store_true", help="输出结构化 JSON 诊断报告（含 covers/caught/judge）")
     args = parser.parse_args(argv)
     dest_fmt = PARSERS.get(args.write.suffix.lower()) if args.write else None
     if args.write and (not dest_fmt or (args.format and (args.format == "html") != (dest_fmt == "html"))):
@@ -561,8 +1041,24 @@ def main(argv=None):
     if not fmt:
         parser.error("请选择文字格式；代码不参与此项检查")
     data = args.file.read_bytes() if args.file else sys.stdin.buffer.read()
+    decoded = data.decode("utf-8-sig")
+    if args.json:
+        import json as _json
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
+        report = inspect_report(
+            decoded,
+            fmt,
+            review=[] if args.review else None,
+            file_mode=bool(args.file_mode),
+            source_label=str(args.file) if args.file else "<stdin>",
+        )
+        print(_json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["ok"] else 1
     review = [] if args.review else None
-    findings = inspect(data.decode("utf-8-sig"), fmt, review=review, file_mode=bool(args.file_mode or args.write))
+    findings = inspect(decoded, fmt, review=review, file_mode=bool(args.file_mode or args.write))
     for suggestion in review or []:
         print(suggestion, file=sys.stderr)
     if findings:

@@ -182,3 +182,246 @@ def test_html_pre_line_preserves_visual_line_breaks_for_list_inline(html_doc):
 def test_html_list_inline_still_blocks_stacked_or_collapsed_items(bad_html):
     issues = inspect(bad_html, "html")
     assert any(x.startswith("LIST.INLINE ") for x in issues), (bad_html, issues)
+
+
+PRD230_COUNTEREXAMPLE_HTML = """<!doctype html><html><head><meta charset="utf-8"><style>
+.diff-new{background:#fff3c4;border-top:1px dashed #d6a43a}
+.diff-old{background:#f7f8fa;color:#646a73}
+</style></head><body>
+<section id="changes-20261207" class="review-banner">
+<h2>评审改动索引</h2>
+<ul><li><a href="#chg-req-phone">手机安装</a></li><li><a href="#chg-req-pb">充电宝安装</a></li><li><a href="#chg-req-scene">倾角</a></li></ul>
+</section>
+<table id="tbl-req">
+<thead><tr><th>item</th><th>TC101S 三脚架 A</th><th>TC101S 三脚架 B</th></tr></thead>
+<tbody>
+<tr id="chg-req-scene">
+  <td>使用场景与水平放置倾角</td>
+  <td class="cell-diff"><div class="diff-old"><span class="diff-tag">原</span>户外赛事拍摄</div><div class="diff-new"><span class="diff-tag">新</span>户外赛事拍摄；水准泡调平 0°–3°，常规最大允许倾角 ≤5°；≤10° 仅限 ≤1.5 m 低架／桌面短时评估；硬物理红线 15°；俯仰零位贴近 0° 上止点</div></td>
+  <td>户外赛事拍摄</td>
+</tr>
+<tr id="chg-req-phone">
+  <td>手机／平板安装</td>
+  <td class="cell-diff"><div class="diff-old"><span class="diff-tag">原</span>一体式蟹钳＋手机夹／平板夹</div><div class="diff-new"><span class="diff-tag">新</span>1/4"-20 螺栓固连硬质 CNC 夹具＋丝杆旋钮锁紧，装于 1.4 m 站姿位，适配 iPhone 17 Pro Max 竖屏与 iPad Pro 13" M4 横屏</div></td>
+  <td>1/4"-20 螺栓固连</td>
+</tr>
+<tr id="chg-req-pb">
+  <td>充电宝安装</td>
+  <td class="cell-diff"><div class="diff-old"><span class="diff-tag">原</span>竖向布插袋；背部魔术贴绑带固定</div><div class="diff-new"><span class="diff-tag">新</span>硬质 CNC 螺栓固连夹具挂载于顶端四向拓展块侧面，下挂避让相机底座；适配 Anker Prime 27,650 mAh，162×57×50 mm；取消布袋魔术贴</div></td>
+  <td>硬质 CNC 夹具</td>
+</tr>
+</tbody></table></body></html>"""
+
+PRD230_REWRITTEN_BULLETS_HTML = """<!doctype html><html><head><meta charset="utf-8"><style>
+.diff-new{background:#fff3c4;border-top:1px dashed #d6a43a}
+.diff-old{background:#f7f8fa;color:#646a73}
+</style></head><body>
+<section id="changes-20261207" class="review-banner">
+<h2>评审改动索引</h2>
+<ul><li><a href="#chg-req-phone">手机安装</a></li><li><a href="#chg-req-pb">充电宝安装</a></li><li><a href="#chg-req-scene">倾角</a></li></ul>
+</section>
+<table id="tbl-req">
+<thead><tr><th>item</th><th>TC101S 三脚架 A</th><th>TC101S 三脚架 B</th></tr></thead>
+<tbody>
+<tr id="chg-req-scene">
+  <td>使用场景与水平放置倾角</td>
+  <td class="cell-diff"><div class="diff-old"><span class="diff-tag">原</span>户外赛事拍摄；水准泡调平 0°–3°，常规最大允许倾角 ≤5°；≤10° 仅限 ≤1.5 m 低架／桌面短时评估；硬物理红线 15°；俯仰零位贴近 0° 上止点</div><div class="diff-new"><span class="diff-tag">新</span><ul><li>使用场景：户外赛事拍摄</li><li>水准泡调平 0°–3°，常规倾角 ≤5°</li><li>≤10° 仅限 ≤1.5 m 低架／桌面短时评估</li><li>硬物理红线 15°；俯仰零位贴近 0° 上止点</li></ul></div></td>
+  <td>户外赛事拍摄</td>
+</tr>
+<tr id="chg-req-phone">
+  <td>手机／平板安装</td>
+  <td class="cell-diff"><div class="diff-old"><span class="diff-tag">原</span>1/4"-20 螺栓固连硬质 CNC 夹具＋丝杆旋钮锁紧，装于 1.4 m 站姿位，适配 iPhone 17 Pro Max 竖屏与 iPad Pro 13" M4 横屏</div><div class="diff-new"><span class="diff-tag">新</span><ul><li>固定方式：1/4"-20 螺栓固连硬质 CNC 夹具＋丝杆旋钮锁紧</li><li>安装位置：1.4 m 站姿位</li><li>适配范围：iPhone 17 Pro Max 竖屏／iPad Pro 13" M4 横屏</li></ul></div></td>
+  <td>1/4"-20 螺栓固连</td>
+</tr>
+<tr id="chg-req-pb">
+  <td>充电宝安装</td>
+  <td class="cell-diff"><div class="diff-old"><span class="diff-tag">原</span>硬质 CNC 螺栓固连夹具挂载于顶端四向拓展块侧面，下挂避让相机底座；适配 Anker Prime 27,650 mAh，162×57×50 mm；取消布袋魔术贴</div><div class="diff-new"><span class="diff-tag">新</span><ul><li>固定方式：硬质 CNC 螺栓夹，挂于顶端四向块侧面（下挂避让相机底座）</li><li>适配尺寸：Anker Prime 27,650 mAh（162×57×50 mm）</li><li>取消布袋魔术贴</li></ul></div></td>
+  <td>硬质 CNC 夹具</td>
+</tr>
+</tbody></table></body></html>"""
+
+
+def test_prd230_counterexample_caught_and_bullet_rewrite_passes(tmp_path):
+    from file_verification import verify_file
+    from table_review_lint import check_html as check_review_html
+    from text_lint import check_html_table_cells, inspect_report
+
+    bad_issues = inspect(PRD230_COUNTEREXAMPLE_HTML, "html")
+    assert any(x.startswith("TABLE.CELL_UNBULLETED ") and "#chg-req-scene" in x for x in bad_issues), bad_issues
+    assert any(x.startswith("TABLE.CELL_INSTALL_PROSE ") and "#chg-req-phone" in x for x in bad_issues), bad_issues
+    assert any(x.startswith("TABLE.CELL_INSTALL_PROSE ") and "#chg-req-pb" in x for x in bad_issues), bad_issues
+
+    cell_rep = check_html_table_cells(PRD230_COUNTEREXAMPLE_HTML, source_label="prd230-bad.html")
+    assert cell_rep["ok"] is False
+    assert cell_rep["stats"]["install_prose"] == 2
+    assert cell_rep["stats"]["unbulleted"] == 1
+    for key in ("covers", "caught", "judge"):
+        assert cell_rep[key].strip()
+
+    rev_bad = check_review_html(PRD230_COUNTEREXAMPLE_HTML, require=True)
+    assert rev_bad["ok"] is False
+    assert rev_bad["stats"]["cell_prose_violations"] == 3
+
+    bad_path = tmp_path / "prd230-bad.html"
+    bad_path.write_text(PRD230_COUNTEREXAMPLE_HTML, encoding="utf-8")
+    ver_bad = verify_file(bad_path)
+    assert any("TABLE.CELL_INSTALL_PROSE" in x for x in ver_bad["issues"]), ver_bad["issues"]
+    assert ver_bad["html_cell_lint"]["ok"] is False
+
+    assert inspect(PRD230_REWRITTEN_BULLETS_HTML, "html") == []
+    assert check_html_table_cells(PRD230_REWRITTEN_BULLETS_HTML)["ok"] is True
+    assert check_review_html(PRD230_REWRITTEN_BULLETS_HTML, require=True)["ok"] is True
+    good_path = tmp_path / "prd230-good.html"
+    good_path.write_text(PRD230_REWRITTEN_BULLETS_HTML, encoding="utf-8")
+    ver_good = verify_file(good_path)
+    assert ver_good["issues"] == [], ver_good["issues"]
+    assert ver_good["html_cell_lint"]["ok"] is True
+
+    cli = [sys.executable, str(Path(__file__).resolve().parents[1] / "feishu" / "text_lint.py")]
+    bad_cli = subprocess.run([*cli, str(bad_path), "--json"], capture_output=True, text=True, encoding="utf-8")
+    assert bad_cli.returncode == 1
+    bad_json = json.loads(bad_cli.stdout)
+    assert bad_json["ok"] is False and bad_json["stats"]["html_table_cells"]["total_violations"] == 3
+    for key in ("covers", "caught", "judge"):
+        assert bad_json[key].strip()
+    good_cli = subprocess.run([*cli, str(good_path), "--json"], capture_output=True, text=True, encoding="utf-8")
+    assert good_cli.returncode == 0
+    assert json.loads(good_cli.stdout)["ok"] is True
+    assert inspect_report(PRD230_REWRITTEN_BULLETS_HTML, "html")["ok"] is True
+
+
+@pytest.mark.parametrize("bad_td", [
+    "<table><tr><th>项</th><th>做法</th></tr><tr><td>安装</td><td>① 展开三脚架；② 装夹具锁紧；③ 打地钉</td></tr></table>",
+    "<table><tr><th>项</th><th>做法</th></tr><tr><td>安装</td><td>1. 展开三脚架；2. 升杆并锁紧</td></tr></table>",
+    "<table><tr><th>项</th><th>做法</th></tr><tr><td>安装</td><td>① 展开三脚架\n② 装夹具锁紧</td></tr></table>",
+    "<table><tr><th>项</th><th>做法</th></tr><tr><td>安装</td><td class='cell-diff'><div class='diff-old'>旧</div><div class='diff-new'>(1) 装夹具；(2) 锁螺栓</div></td></tr></table>",
+])
+def test_list_inline_catches_html_table_cells(bad_td):
+    issues = inspect(bad_td, "html")
+    assert any(x.startswith("LIST.INLINE ") for x in issues), (bad_td, issues)
+
+
+def test_list_inline_catches_markdown_table_and_allows_structured_td():
+    md_bad = "| 步骤 | 说明 |\n|---|---|\n| 安装 | ① 展开三脚架；② 升杆锁紧 |\n"
+    assert any(x.startswith("LIST.INLINE ") for x in inspect(md_bad, "markdown"))
+    good_td_cases = [
+        "<table><tr><th>项</th><th>做法</th></tr><tr><td>安装</td><td>① 展开三脚架<br>② 升杆锁紧</td></tr></table>",
+        "<table><tr><th>项</th><th>做法</th></tr><tr><td>安装</td><td><div>1. 展开三脚架</div><div>2. 升杆锁紧</div></td></tr></table>",
+        "<table><tr><th>项</th><th>做法</th></tr><tr><td>安装</td><td class='cell-diff'><div class='diff-old'>① 旧步骤；② 旧步骤</div><div class='diff-new'><ul><li>展开三脚架</li><li>升杆锁紧</li></ul></div></td></tr></table>",
+    ]
+    for html_case in good_td_cases:
+        assert inspect(html_case, "html") == [], html_case
+
+
+def test_html_cell_anti_gaming_verbose_and_exemptions():
+    fake_single_ul = (
+        "<table><tr><th>item</th><th>方案</th></tr>"
+        "<tr><td>充电宝安装</td><td><ul><li>硬质 CNC 螺栓固连夹具挂载于顶端四向拓展块侧面，下挂避让相机底座；"
+        "适配 Anker Prime 27,650 mAh，162×57×50 mm；取消布袋魔术贴</li></ul></td></tr></table>"
+    )
+    assert any("TABLE.CELL_INSTALL_PROSE" in x for x in inspect(fake_single_ul, "html"))
+
+    arrow_install = (
+        "<table><tr><th>部件</th><th>安装方式</th></tr>"
+        "<tr><td>三脚架</td><td>展开支腿 → 调平底座 → 装相机 → 升杆锁紧 → 挂三向拉绳</td></tr></table>"
+    )
+    assert any("TABLE.CELL_INSTALL_PROSE" in x for x in inspect(arrow_install, "html"))
+
+    trailing_br = (
+        "<table><tr><th>item</th><th>三脚架 A</th></tr>"
+        "<tr><td>地脚</td><td>标配可拆橡胶平底马蹄脚，底面 65×46 mm，压强降 12×；"
+        "顶带开瓶器式拉环，中孔兼容 U 形地钉；支腿外端设 M6 吊环螺钉<br></td></tr></table>"
+    )
+    assert any("TABLE.CELL_UNBULLETED" in x for x in inspect(trailing_br, "html"))
+
+    verbose_cell = (
+        "<table><tr><th>模块</th><th>规格</th></tr><tr><td>散热</td><td>"
+        + "设备在夏季高温球场连续高负载运行九小时期间持续监测机身温升与散热风道流量并保持稳定输出无降帧无停机。" * 4
+        + "</td></tr></table>"
+    )
+    assert any("TABLE.CELL_VERBOSE" in x for x in inspect(verbose_cell, "html"))
+
+    exempt_cases = [
+        "<table><tr><th>功能点</th><th>备注</th></tr><tr><td>充电宝安装</td><td>硬质 CNC 螺栓固连夹具挂载于顶端四向拓展块侧面；适配 Anker Prime；取消布袋魔术贴；其他背景信息留此处。</td></tr></table>",
+        "<table><tr><th>功能点</th><th>定义</th></tr><tr><td>首次架设和准备拍摄时</td><td>App 提供三脚架展开、相机固定、电池和存储卡安装的引导，并接到首次连接和拍摄准备；已熟悉操作的用户可以跳过。</td></tr></table>",
+        "<table><tr><th>模块</th><th>代码</th></tr><tr><td>安装</td><td><pre>step1；step2；step3；step4；step5；long_code_sample</pre></td></tr></table>",
+        "<style>.kv{display:grid;grid-template-columns:60px 1fr}</style>"
+        "<table><tr><th>受访人</th></tr><tr><td><div class='kv'>"
+        + "".join(f"<span>字段{i}</span><span>简短值{i}</span>" for i in range(25))
+        + "</div></td></tr></table>",
+    ]
+    for html_case in exempt_cases:
+        assert inspect(html_case, "html") == [], html_case
+
+
+def test_four_platform_file_feedback_and_agy_posttool_hook(tmp_path):
+    bad_html = tmp_path / "bad_prd.html"
+    bad_html.write_text(PRD230_COUNTEREXAMPLE_HTML, encoding="utf-8")
+    good_html = tmp_path / "good_prd.html"
+    good_html.write_text(PRD230_REWRITTEN_BULLETS_HTML, encoding="utf-8")
+
+    for tool, args in (
+        ("Write", {"file_path": str(bad_html)}),
+        ("MultiEdit", {"file_path": str(bad_html)}),
+        ("apply_patch", f"*** Update File: {bad_html.name}\n"),
+        ("write_file", {"Path": str(bad_html)}),
+        ("edit_file", {"Path": str(bad_html)}),
+        ("WriteFile", {"path": str(bad_html)}),
+        ("StrReplaceFile", {"path": str(bad_html)}),
+    ):
+        fb = file_feedback(tool, args, str(tmp_path))
+        assert fb.get("decision") == "block", (tool, fb)
+        assert "TABLE.CELL_INSTALL_PROSE" in fb.get("reason", ""), (tool, fb)
+
+    assert file_feedback("write_file", {"Path": str(good_html)}, str(tmp_path)) == {}
+
+    hook_script = Path(__file__).resolve().parents[1] / "feishu" / "hooks" / "bridge_agy_hook.py"
+    env = {**os.environ}
+    env.pop("FEISHU_BRIDGE_SESSION", None)
+    bad_payload = {
+        "hookEventName": "PostToolUse",
+        "cwd": str(tmp_path),
+        "toolCall": {"name": "write_file", "args": {"Path": str(bad_html)}},
+    }
+    proc_bad = subprocess.run(
+        [sys.executable, str(hook_script)],
+        input=json.dumps(bad_payload, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=True,
+    )
+    out_bad = json.loads(proc_bad.stdout)
+    assert "overwriteResult" in out_bad and "TABLE.CELL_INSTALL_PROSE" in out_bad["overwriteResult"], out_bad
+
+    good_payload = {
+        "hookEventName": "PostToolUse",
+        "cwd": str(tmp_path),
+        "toolCall": {"name": "write_file", "args": {"Path": str(good_html)}},
+    }
+    proc_good = subprocess.run(
+        [sys.executable, str(hook_script)],
+        input=json.dumps(good_payload, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=True,
+    )
+    assert json.loads(proc_good.stdout) == {}
+
+
+def test_real_baseball_clean_baselines_zero_false_positives():
+    base = Path(r"C:\410_VibeCoding\OBSBOT\OBSBOT-baseball\docs")
+    if not base.is_dir():
+        pytest.skip("local OBSBOT-baseball docs not present on this machine")
+    for clean_name in (
+        "PRD-124-tc101s-camera-body.html",
+        "RESEARCH-941-ces-us-interviewee-roster.html",
+        "RESEARCH-930-tripod-mount-cylinder-size-distribution.html",
+    ):
+        clean_path = base / clean_name
+        if clean_path.is_file():
+            issues = inspect(clean_path.read_text(encoding="utf-8-sig"), "html")
+            assert issues == [], (clean_name, issues)

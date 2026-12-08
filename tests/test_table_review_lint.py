@@ -101,6 +101,7 @@ def test_valid_review_html_passes_with_self_report_trio():
         "cell_annotations": 0,
         "body_annotations": 0,
         "html_comments": 0,
+        "cell_prose_violations": 0,
     }
     for key in ("covers", "caught", "judge"):
         assert res[key].strip()
