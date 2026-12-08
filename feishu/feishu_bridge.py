@@ -3369,6 +3369,32 @@ def _send_interactive_message(app_id, app_secret, target, payload, message_uuid=
     return (result.get("data") or {}).get("message_id") if result.get("code") == 0 else None
 
 
+def _send_image_message(app_id, app_secret, target, image_path, message_uuid=None):
+    """Upload one local image and send it through FeishuChannel's OutboundImage path."""
+    from lark_channel import FeishuChannel, MediaSource, OutboundImage, SendOpts
+
+    resolved = str(Path(image_path).resolve())
+
+    async def _run():
+        ch = FeishuChannel(app_id=app_id, app_secret=app_secret)
+        opts = SendOpts(uuid=str(message_uuid)) if message_uuid else None
+        return await ch.send(
+            target,
+            OutboundImage(source=MediaSource(kind="file", path=resolved)),
+            opts=opts,
+        )
+
+    result = asyncio.run(_run())
+    if not getattr(result, "success", False):
+        err = getattr(result, "error", None)
+        detail = f"code={getattr(err, 'code', None)} {getattr(err, 'hint', None)}".strip() if err else "unknown"
+        raise RuntimeError(f"飞书发图失败: {detail}")
+    mid = getattr(result, "message_id", None)
+    if not isinstance(mid, str) or not re.fullmatch(r"om_[a-zA-Z0-9_-]+", mid):
+        raise RuntimeError(f"飞书发图未返回有效 message_id: {mid!r}")
+    return mid
+
+
 def _send_owner_card_message(app_id, app_secret, target, text, *, bot_name=None, message_uuid=None):
     payload = _card_payload(text, bot_name=bot_name)
     return _send_interactive_message(app_id, app_secret, target, payload, message_uuid=message_uuid)

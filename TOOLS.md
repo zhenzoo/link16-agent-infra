@@ -16,7 +16,7 @@ url: ""
 
 从标准输入使用 `--format markdown --emit` 可原样输出合规稿件。`--write 文件名` 只在检查通过后替换目标。跨机验收从同一提交运行 `python -m pytest -q tests/test_text_lint.py`，再用本机已安装的钩子测短答、密集列表、分层稿、长引文和坏表格。保留预期结果和实测结果，区分离线检查与真实投递。
 
-跨仓工作台入口是[主动工作流程](docs/SOP-150-proactive-agent-loop.md)和[调度 TASTE](docs/TASTE-010-proactive-dispatch.md)。`feishu/proactive_dispatch.py` 按目标机器检查、派单与查回执（跨机常规派单默认零群探针）；`feishu/check_group_bandwidth_fv.py` 对协作群本地账本做 0 号位带宽与对齐度 Formal Verification；`feishu/proactive_scanner.py` 从工作包生成审阅页；`feishu/proactive_report.py` 为额外的本人完工通知预览、发送和回读交互卡片。
+跨仓工作台入口是[主动工作流程](docs/SOP-150-proactive-agent-loop.md)和[调度 TASTE](docs/TASTE-010-proactive-dispatch.md)。`feishu/proactive_dispatch.py` 按目标机器检查、派单与查回执（跨机常规派单默认零群探针）；`feishu/check_group_bandwidth_fv.py` 对协作群本地账本做 0 号位带宽与对齐度 Formal Verification；`feishu/proactive_scanner.py` 从工作包生成审阅页；`feishu/proactive_report.py` 为额外的本人完工通知预览、发送和回读交互卡片，并支持 0 号位以本尊身份经 `--image <路径> [--image ...] --send` 向已认主人私聊直发本机真实图片（禁 `scratch/`、返 `message_id` 并记出站账本）。
 
 | 工具 | 职责 | 怎么调 |
 |---|---|---|
