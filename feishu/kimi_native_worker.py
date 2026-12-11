@@ -191,6 +191,7 @@ class WireObserver:
         self.position = 0
         self.committed = initial_offset
         self.published = set()
+        self.delivered_turn_keys = set()
         self.timer_history = {}
         self.saved_routes = {}
         self.turn_offset = None
@@ -283,24 +284,54 @@ class WireObserver:
                         if failed_turn:
                             public["route"]["workline_gate"] = session_work.GATE_CONTRACT
                         if identity not in self.published:
+                            pub_route = public.get("route")
+                            pub_tk = str((pub_route or {}).get("turn_key") or "") if isinstance(pub_route, dict) else ""
+                            is_wakeup = bool((pub_route or {}).get("internal_wakeup")) if isinstance(pub_route, dict) else False
+                            is_wakeup = is_wakeup or (bool(pub_tk) and pub_tk in self.delivered_turn_keys)
                             if (
                                 public.get("kind") == "answer"
                                 and not failed_turn
-                                and a2a_anti_loop.should_suppress_no_reply(public.get("text"), public.get("route"))
+                                and a2a_anti_loop.should_suppress_no_reply(
+                                    public.get("text"), pub_route, internal_wakeup=is_wakeup
+                                )
                             ):
+                                reason = (
+                                    "internal_wakeup_no_reply"
+                                    if (is_wakeup and a2a_anti_loop.is_p2a_route(pub_route))
+                                    else "explicit_no_reply"
+                                )
                                 a2a_anti_loop.record_audit(
                                     self.state_dir,
                                     self.bot,
                                     event="no_reply_suppressed",
-                                    route=public.get("route"),
-                                    reason="explicit_no_reply",
+                                    route=pub_route,
+                                    reason=reason,
                                     text=str(public.get("text") or ""),
                                     runtime="kimi",
                                 )
                                 self.published.add(identity)
                             else:
+                                if (
+                                    public.get("kind") == "answer"
+                                    and not failed_turn
+                                    and a2a_anti_loop.should_block_p2a_no_reply(
+                                        public.get("text"), pub_route, internal_wakeup=is_wakeup
+                                    )
+                                ):
+                                    a2a_anti_loop.record_audit(
+                                        self.state_dir,
+                                        self.bot,
+                                        event="p2a_no_reply_blocked",
+                                        route=pub_route,
+                                        reason="p2a_no_reply_forbidden",
+                                        text=str(public.get("text") or ""),
+                                        runtime="kimi",
+                                    )
+                                    public["text"] = a2a_anti_loop.P2A_NO_REPLY_FALLBACK_ALERT
                                 public.update(source_event_id=identity, ts=int(record.get("time", 0) / 1000))
                                 _append(self.outbox, public)
+                                if public.get("kind") == "answer" and pub_tk:
+                                    self.delivered_turn_keys.add(pub_tk)
                                 self.published.add(identity)
                                 count += 1
                         if public.get("kind") == "answer":

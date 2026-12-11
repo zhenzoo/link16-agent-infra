@@ -235,7 +235,7 @@ class TestLiveIncidentAntiLoop(unittest.TestCase):
 
 
 class TestFourPlatformNoReplyAndAgyDeadlock(unittest.TestCase):
-    def test_agy_stop_no_reply_suppresses_group_but_keeps_p2a(self):
+    def test_agy_stop_no_reply_suppresses_group_and_guards_p2a(self):
         with tempfile.TemporaryDirectory() as tmp:
             sd = Path(tmp)
             bot = "tb26-baseball"
@@ -267,16 +267,289 @@ class TestFourPlatformNoReplyAndAgyDeadlock(unittest.TestCase):
                 {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "[NO_REPLY]"},
             ])
             turn_delivery_guard.activate(sd, bot, {"kind": "p2a"}, session="cid-dm")
-            rc2, out2, _raw2 = _run_hook(
-                AGY_HOOK,
-                {"hookEventName": "Stop", "conversationId": "cid-dm", "transcriptPath": str(tp_dm), "terminationReason": "NO_TOOL_CALL"},
-                bot=bot, state_dir=sd,
-            )
-            self.assertEqual(rc2, 0)
-            self.assertEqual(out2.get("decision"), "stop")
+            decisions = []
+            for _ in range(3):
+                rc2, out2, _raw2 = _run_hook(
+                    AGY_HOOK,
+                    {"hookEventName": "Stop", "conversationId": "cid-dm", "transcriptPath": str(tp_dm), "terminationReason": "NO_TOOL_CALL"},
+                    bot=bot, state_dir=sd,
+                )
+                self.assertEqual(rc2, 0)
+                decisions.append(out2.get("decision"))
+            self.assertEqual(decisions, ["continue", "continue", "stop"])
             outbox_lines = (sd / f"bridge-outbox-{bot}.jsonl").read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(outbox_lines), 1)
-            self.assertIn("[NO_REPLY]", json.loads(outbox_lines[0])["text"])
+            delivered_text = json.loads(outbox_lines[0])["text"]
+            self.assertNotIn("[NO_REPLY]", delivered_text)
+            self.assertIn("非法静默标记", delivered_text)
+
+    def test_agy_0138_p2a_inline_task_wakeup_no_reply_preserves_real_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            bot = "tb26-baseball"
+            cid = "9cda93c3-c0d0-490a-b0fb-b33d1125850b"
+            tp = sd / "transcript_0138.jsonl"
+            real_reply = (
+                "1. **已接收与云台同事对齐后的新方向，并单线派发 `tb26-baseball-3` 核查实证。**\n"
+                "   - 验收：❌ 未出成品，预计 01:50。"
+            )
+            _write_jsonl(tp, [
+                {"step_index": 2430, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+                 "content": "<USER_REQUEST>\n云台对接确认 [飞书 from=host to=tb26-baseball via=DM · route=p2a mid=om_x100b7ef702d33ca4ce4ce64c065c2e3]\n</USER_REQUEST>"},
+                {"step_index": 2431, "type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "status": "DONE",
+                 "content": f"<SYSTEM_MESSAGE>\n{agy_events.INVOCATION_POLICY_TAG} policy\n</SYSTEM_MESSAGE>"},
+                {"step_index": 2437, "type": "GENERIC", "source": "MODEL", "status": "RUNNING",
+                 "content": f"Tool is running as a background task with task id: {cid}/task-2437"},
+                {"step_index": 2438, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                 "content": real_reply},
+                {"step_index": 2439, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE",
+                 "content": f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T17:38:35Z sender={cid}/task-2437 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{cid}/task-2437\" finished with result:\nDuration: 11s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"},
+                {"step_index": 2440, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                 "content": "[NO_REPLY]"},
+            ])
+            turn_delivery_guard.activate(sd, bot, {"kind": "p2a"}, session=cid)
+            rc, out, _ = _run_hook(
+                AGY_HOOK,
+                {"hookEventName": "Stop", "conversationId": cid, "transcriptPath": str(tp), "terminationReason": "NO_TOOL_CALL"},
+                bot=bot, state_dir=sd,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.get("decision"), "stop")
+            rows = [json.loads(ln) for ln in (sd / f"bridge-outbox-{bot}.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rows), 1)
+            self.assertIn("已接收与云台同事对齐后的新方向", rows[0]["text"])
+            self.assertNotIn("[NO_REPLY]", rows[0]["text"])
+            self.assertEqual(rows[0]["answer_step"], 2440)
+            self.assertFalse(turn_delivery_guard.read_route(sd, bot)["active"])
+
+            rc_dup, out_dup, _ = _run_hook(
+                AGY_HOOK,
+                {"hookEventName": "Stop", "conversationId": cid, "transcriptPath": str(tp), "terminationReason": "NO_TOOL_CALL"},
+                bot=bot, state_dir=sd,
+            )
+            self.assertEqual(rc_dup, 0)
+            self.assertEqual(out_dup.get("decision"), "stop")
+            rows2 = [json.loads(ln) for ln in (sd / f"bridge-outbox-{bot}.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rows2), 1)
+
+    def test_agy_p2a_inline_wakeup_followup_and_post_delivery_and_pre_invocation_flush(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            bot = "tb26-baseball"
+            cid = "cid-followup"
+            tp = sd / "transcript_followup.jsonl"
+            _write_jsonl(tp, [
+                {"step_index": 10, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "开始 [飞书 from=host to=tb26-baseball via=DM · route=p2a mid=om_10]"},
+                {"step_index": 11, "type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "content": f"{agy_events.INVOCATION_POLICY_TAG} policy"},
+                {"step_index": 12, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "第一段完整回复给主人。"},
+                {"step_index": 13, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T17:38:35Z sender={cid}/task-12 content=Task finished\n</SYSTEM_MESSAGE>"},
+                {"step_index": 14, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "补充：后台命令回执已确认送达。"},
+            ])
+            turn_delivery_guard.activate(sd, bot, {"kind": "p2a"}, session=cid)
+            rc, out, _ = _run_hook(
+                AGY_HOOK,
+                {"hookEventName": "Stop", "conversationId": cid, "transcriptPath": str(tp), "terminationReason": "NO_TOOL_CALL"},
+                bot=bot, state_dir=sd,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.get("decision"), "stop")
+            rows = [json.loads(ln) for ln in (sd / f"bridge-outbox-{bot}.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rows), 1)
+            self.assertIn("第一段完整回复给主人。", rows[0]["text"])
+            self.assertIn("补充：后台命令回执已确认送达。", rows[0]["text"])
+
+            with tp.open("a", encoding="utf-8") as fh:
+                for rec in (
+                    {"step_index": 15, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T17:39:00Z sender={cid}/task-15 content=Task finished\n</SYSTEM_MESSAGE>"},
+                    {"step_index": 16, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "[NO_REPLY]"},
+                ):
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            rc_pre, _pre_out, _ = _run_hook(
+                AGY_HOOK,
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "conversationId": cid, "transcriptPath": str(tp), "lastUserInput": ""},
+                bot=bot, state_dir=sd,
+            )
+            self.assertEqual(rc_pre, 0)
+            rc_w, out_w, _ = _run_hook(
+                AGY_HOOK,
+                {"hookEventName": "Stop", "conversationId": cid, "transcriptPath": str(tp), "terminationReason": "NO_TOOL_CALL"},
+                bot=bot, state_dir=sd,
+            )
+            self.assertEqual(rc_w, 0)
+            self.assertEqual(out_w.get("decision"), "stop")
+            rows_after = [json.loads(ln) for ln in (sd / f"bridge-outbox-{bot}.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rows_after), 1)
+            audit_rows = [json.loads(ln) for ln in a2a_anti_loop.audit_path(sd, bot).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(audit_rows[-1]["reason"], "internal_wakeup_no_reply")
+
+            bot2 = "tb26-pre-flush"
+            cid2 = "cid-preflush"
+            tp2 = sd / "transcript_preflush.jsonl"
+            _write_jsonl(tp2, [
+                {"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "问题 [飞书 from=host to=tb26-pre-flush via=DM · route=p2a mid=om_pf]"},
+                {"step_index": 2, "type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "content": f"{agy_events.INVOCATION_POLICY_TAG} policy"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "未及 Stop 就被唤醒抢占前的正式私聊正文。"},
+            ])
+            turn_delivery_guard.activate(sd, bot2, {"kind": "p2a"}, session=cid2)
+            rc_pf, _out_pf, _ = _run_hook(
+                AGY_HOOK,
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "conversationId": cid2, "transcriptPath": str(tp2), "lastUserInput": ""},
+                bot=bot2, state_dir=sd,
+            )
+            self.assertEqual(rc_pf, 0)
+            pf_rows = [json.loads(ln) for ln in (sd / f"bridge-outbox-{bot2}.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(pf_rows), 1)
+            self.assertIn("未及 Stop 就被唤醒抢占前的正式私聊正文。", pf_rows[0]["text"])
+            with tp2.open("a", encoding="utf-8") as fh:
+                for rec in (
+                    {"step_index": 4, "type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "content": f"{agy_events.INVOCATION_POLICY_TAG} policy"},
+                    {"step_index": 5, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": f"[Message] sender={cid2}/task-3 finished"},
+                    {"step_index": 6, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "[NO_REPLY]"},
+                ):
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            rc_pf2, out_pf2, _ = _run_hook(
+                AGY_HOOK,
+                {"hookEventName": "Stop", "conversationId": cid2, "transcriptPath": str(tp2), "terminationReason": "NO_TOOL_CALL"},
+                bot=bot2, state_dir=sd,
+            )
+            self.assertEqual(rc_pf2, 0)
+            self.assertEqual(out_pf2.get("decision"), "stop")
+            pf_rows2 = [json.loads(ln) for ln in (sd / f"bridge-outbox-{bot2}.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(pf_rows2), 1)
+
+    def test_four_platform_p2a_no_reply_and_wakeup_protection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+
+            bot_c = "claude-p2a"
+            tp_c = sd / "claude_p2a.jsonl"
+            _write_jsonl(tp_c, [
+                {"type": "user", "message": {"role": "user", "content": "请汇报进展"}},
+                {"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "[NO_REPLY]"}]}},
+            ])
+            act_c = turn_delivery_guard.activate(sd, bot_c, {"kind": "p2a"}, session="sid-cp2a")
+            rc_w, out_w, _ = _run_hook(
+                WORKLINE_STOP_HOOK,
+                {"session_id": "sid-cp2a", "transcript_path": str(tp_c)},
+                bot=bot_c, state_dir=sd,
+            )
+            self.assertEqual(rc_w, 0)
+            self.assertEqual(out_w.get("decision"), "block")
+            self.assertIn("主人私聊", out_w.get("reason", ""))
+
+            tp_c_wake = sd / "claude_p2a_wake.jsonl"
+            _write_jsonl(tp_c_wake, [
+                {"type": "user", "message": {"role": "user", "content": "<task-notification>background task done</task-notification>"}},
+                {"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "[NO_REPLY]"}]}},
+            ])
+            rc_cw, out_cw, _ = _run_hook(
+                CLAUDE_STOP_HOOK,
+                {"session_id": "sid-cp2a-w", "transcript_path": str(tp_c_wake)},
+                bot=bot_c, state_dir=sd,
+            )
+            self.assertEqual(rc_cw, 0)
+            self.assertFalse((sd / f"bridge-outbox-{bot_c}.jsonl").exists())
+
+            tp_c_mix = sd / "claude_p2a_mix.jsonl"
+            _write_jsonl(tp_c_mix, [
+                {"type": "user", "message": {"role": "user", "content": "请给我结论"}},
+                {"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "这是给主人的完整中文结论。"}]}},
+                {"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "[NO_REPLY]"}]}},
+            ])
+            turn_delivery_guard.activate(sd, bot_c, {"kind": "p2a"}, session="sid-cp2a-mix")
+            rc_cm, _, _ = _run_hook(
+                CLAUDE_STOP_HOOK,
+                {"session_id": "sid-cp2a-mix", "transcript_path": str(tp_c_mix)},
+                bot=bot_c, state_dir=sd,
+            )
+            self.assertEqual(rc_cm, 0)
+            c_rows = [json.loads(ln) for ln in (sd / f"bridge-outbox-{bot_c}.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(c_rows), 1)
+            self.assertIn("这是给主人的完整中文结论。", c_rows[0]["text"])
+            self.assertNotIn("[NO_REPLY]", c_rows[0]["text"])
+
+            bot_x = "codex-p2a"
+            turn_delivery_guard.activate(sd, bot_x, {"kind": "p2a"}, session="sid-xp2a")
+            rc_x, out_x, _ = _run_hook(
+                CODEX_STOP_HOOK,
+                {"session_id": "sid-xp2a", "turn_id": "tx1", "last_assistant_message": "[NO_REPLY]"},
+                bot=bot_x, state_dir=sd,
+            )
+            self.assertEqual(rc_x, 0)
+            self.assertEqual(out_x.get("decision"), "block")
+            self.assertIn("主人私聊", out_x.get("reason", ""))
+
+            bot_app = "codex-app-p2a"
+            act_app = turn_delivery_guard.activate(sd, bot_app, {"kind": "p2a"}, session="thr-p2a")
+            obs = codex_app_server_worker.MilestoneObserver(
+                rpc=SimpleNamespace(), bot=bot_app, root_thread="thr-p2a", state_dir=sd, workspace_root=sd,
+            )
+            outbox_app = sd / f"bridge-outbox-{bot_app}.jsonl"
+            ledger_app = sd / f"bridge-codex-ledger-{bot_app}.jsonl"
+            obs._consume(
+                {"method": "_link16/event", "params": {"event": {"event_type": "final", "event_id": "ev-real", "turn": "t-1", "payload": {"text": "Codex 主人私聊正式回复。"}}}},
+                outbox_app, ledger_app,
+            )
+            turn_delivery_guard.activate(sd, bot_app, {"kind": "p2a"}, session="thr-p2a", turn_key=act_app["turn_key"])
+            obs._consume(
+                {"method": "_link16/event", "params": {"event": {"event_type": "final", "event_id": "ev-wake-nr", "turn": "t-1", "payload": {"text": "[NO_REPLY]"}}}},
+                outbox_app, ledger_app,
+            )
+            app_rows = [json.loads(ln) for ln in outbox_app.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(app_rows), 1)
+            self.assertIn("Codex 主人私聊正式回复。", app_rows[0]["text"])
+
+            bot_k = "kimi-p2a"
+            wire = sd / "wire_p2a.jsonl"
+            _write_jsonl(wire, [
+                {"type": "metadata", "protocol_version": "1.5"},
+                {"type": "turn.prompt", "agentId": "main", "time": 2000000, "input": [{"type": "text", "text": "hello [飞书 from=host to=kimi-p2a via=DM · route=p2a mid=om_kp2a]"}]},
+                {"type": "context.append_loop_event", "agentId": "main", "time": 2001000, "event": {"type": "content.part", "uuid": "u2", "stepUuid": "s2", "part": {"type": "text", "text": "[NO_REPLY]"}}},
+                {"type": "turn.ended", "agentId": "main", "time": 2002000, "reason": "completed"},
+            ])
+            observer = kimi_native_worker.WireObserver(
+                bot=bot_k, session="ksess-p2a", wire=wire, state_dir=sd, cwd=sd,
+            )
+            observer.poll(now=2003.0)
+            k_rows = [json.loads(ln) for ln in (sd / f"bridge-outbox-{bot_k}.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            k_answers = [r for r in k_rows if r.get("kind") == "answer"]
+            self.assertEqual(len(k_answers), 1)
+            self.assertNotIn("[NO_REPLY]", k_answers[0]["text"])
+            self.assertIn("非法静默标记", k_answers[0]["text"])
+
+            sent_cards = []
+
+            async def fake_new_card(text, **kwargs):
+                sent_cards.append(text)
+                return {"ok": True, "message_id": f"om_{len(sent_cards)}"}
+
+            async def fake_edit(mid, text, **kwargs):
+                return True
+
+            async def fake_plain(text, **kwargs):
+                return {"ok": True, "message_id": "om_plain"}
+
+            state = {"turn": None, "steps": [], "usage": {}, "seg_start": 0, "cur_mid": None,
+                     "flushed": 0, "last_flush": 0, "sent": set(), "picker_active": False}
+            recs = [
+                {"kind": "answer", "ts": 1000, "session": "s1", "anchor": "a1", "text": "正常私聊正文", "route": {"kind": "p2a"}, "turn_key": "tk_p2a"},
+                {"kind": "answer", "ts": 1001, "session": "s1", "anchor": "a2", "text": "[NO_REPLY]\n\n---\n✅ 已完成", "route": {"kind": "p2a"}, "turn_key": "tk_p2a"},
+                {"kind": "answer", "ts": 1002, "session": "s1", "anchor": "a3", "text": "[NO_REPLY]\n\n---\n✅ 已完成", "route": {"kind": "p2a"}, "turn_key": "tk_wake", "internal_wakeup": True},
+                {"kind": "answer", "ts": 1003, "session": "s1", "anchor": "a4", "text": "[NO_REPLY]\n\n---\n✅ 已完成", "route": {"kind": "p2a"}, "turn_key": "tk_fresh"},
+            ]
+            asyncio.run(bridge_outbox.drain_batch(
+                recs,
+                new_card=fake_new_card,
+                edit_card=fake_edit,
+                send_plain=fake_plain,
+                state=state,
+                coalesce_sec=3.0,
+                clock=lambda: 1010.0,
+            ))
+            self.assertEqual(len(sent_cards), 2)
+            self.assertEqual(sent_cards[0], "正常私聊正文")
+            self.assertIn("非法静默标记", sent_cards[1])
+            self.assertTrue(all("[NO_REPLY]" not in card for card in sent_cards))
 
     def test_agy_stop_prose_repeat_deadlock_fixed_latest_only_and_bounded(self):
         with tempfile.TemporaryDirectory() as tmp:

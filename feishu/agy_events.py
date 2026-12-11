@@ -16,6 +16,7 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
+import a2a_anti_loop
 from bridge_events import (
     MilestoneAccumulator,
     _literal_command_paths,
@@ -31,6 +32,30 @@ _TRAILING_META_RE = re.compile(
     r"\s*<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*$",
     re.DOTALL,
 )
+_STOP_HOOK_BLOCK_RE = re.compile(r"Stop\s+hook\s+blocked\s+termination", re.IGNORECASE)
+_INTERNAL_WAKEUP_RE = re.compile(
+    r"(?:^|\n)\[Message\]\s+(?:timestamp=|sender=|background\s+task|task\b|subagent\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_stop_hook_block_message(rec: dict) -> bool:
+    if rec.get("type") != "SYSTEM_MESSAGE":
+        return False
+    return bool(_STOP_HOOK_BLOCK_RE.search(str(rec.get("content") or "")))
+
+
+def _is_internal_wakeup_message(rec: dict) -> bool:
+    if rec.get("type") != "SYSTEM_MESSAGE":
+        return False
+    if rec.get("source") == "SYSTEM_SDK":
+        return False
+    if _is_stop_hook_block_message(rec):
+        return False
+    content = str(rec.get("content") or "")
+    if _INTERNAL_WAKEUP_RE.search(content):
+        return True
+    return rec.get("source") == "SYSTEM"
 
 # Hard-error deny rules run FIRST so auth/quota/policy/crash failures never auto-retry.
 _HARD_ERROR_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
@@ -555,30 +580,83 @@ def build_answer_record(
     rows = load_transcript(transcript_path) if transcript_path else []
     user_step, turn_rows = _current_turn_slice(rows)
 
-    final_parts: list[str] = []
+    slice_is_wakeup = bool(
+        turn_rows
+        and turn_rows[0][1].get("type") == "SYSTEM_MESSAGE"
+        and turn_rows[0][1].get("source") == "SYSTEM_SDK"
+    )
+    segments: list[dict] = []
+    cur_texts: list[tuple[str, bool]] = []
+    cur_after_wakeup = False
+    pending_stop_block = False
+    saw_wakeup_in_scan = False
+    all_final_texts: list[str] = []
     last_answer_step = after_step if after_step is not None else user_step
     for line_no, rec in turn_rows:
-        if rec.get("type") != "PLANNER_RESPONSE":
-            continue
         sid = _step_id(line_no, rec)
         if after_step is not None and sid <= after_step:
+            continue
+        if _is_stop_hook_block_message(rec):
+            pending_stop_block = True
+            continue
+        if _is_internal_wakeup_message(rec):
+            saw_wakeup_in_scan = True
+            if cur_texts:
+                segments.append({"texts": cur_texts, "after_wakeup": cur_after_wakeup})
+                cur_texts = []
+            cur_after_wakeup = True
+            pending_stop_block = False
+            continue
+        if rec.get("type") != "PLANNER_RESPONSE":
             continue
         tool_calls = rec.get("tool_calls")
         if isinstance(tool_calls, list) and len(tool_calls) > 0:
             continue
         text = str(rec.get("content") or "").strip()
         if text:
-            final_parts.append(text)
+            cur_texts.append((text, pending_stop_block))
+            all_final_texts.append(text)
             last_answer_step = sid
+            pending_stop_block = False
+    if cur_texts:
+        segments.append({"texts": cur_texts, "after_wakeup": cur_after_wakeup})
 
-    has_new_content = bool(final_parts)
+    group_route = isinstance(route, dict) and route.get("kind") in a2a_anti_loop.GROUP_ROUTE_KINDS
+    substantive_segments: list[tuple[str, bool]] = []
+    for seg in segments:
+        seg_entries = seg["texts"]
+        if (
+            group_route
+            and seg_entries
+            and seg_entries[-1][1]
+            and a2a_anti_loop.is_no_reply(seg_entries[-1][0])
+        ):
+            continue
+        real_texts = [t for t, _sb in seg_entries if not a2a_anti_loop.is_no_reply(t)]
+        if real_texts:
+            chosen = real_texts[-1]
+            if not substantive_segments or substantive_segments[-1][0] != chosen:
+                substantive_segments.append((chosen, bool(seg["after_wakeup"])))
+
+    has_new_content = bool(all_final_texts)
     if after_step is not None and has_new_content:
         anchor = f"agy:{cid}:{user_step}:{last_answer_step}"
     else:
         anchor = f"agy:{cid}:{user_step}"
 
     reason = str(termination_reason or "").strip().upper()
-    latest_text = final_parts[-1] if final_parts else ""
+    if substantive_segments:
+        latest_text = "\n\n".join(text for text, _after in substantive_segments)
+        only_no_reply = False
+        internal_wakeup = slice_is_wakeup or all(after for _text, after in substantive_segments)
+    elif all_final_texts:
+        latest_text = all_final_texts[-1]
+        only_no_reply = a2a_anti_loop.is_no_reply(latest_text)
+        internal_wakeup = slice_is_wakeup or saw_wakeup_in_scan or (after_step is not None)
+    else:
+        latest_text = ""
+        only_no_reply = False
+        internal_wakeup = slice_is_wakeup or saw_wakeup_in_scan
     err_info = None
     if reason in {"", "NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "INJECTED_RESPONSE"} and latest_text:
         answer_text = latest_text + "\n\n---\n✅ 已完成"
@@ -608,6 +686,8 @@ def build_answer_record(
         "answer_step": last_answer_step,
         "has_new_content": has_new_content,
         "latest_text": latest_text,
+        "internal_wakeup": bool(internal_wakeup),
+        "only_no_reply": bool(only_no_reply),
         "text": answer_text,
         "ts": int(time.time()),
     }

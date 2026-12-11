@@ -1427,9 +1427,27 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
                 key and any(receipt.get("final_turn_key") == key for receipt in answers.values())
             ):
                 continue
+        ans_key = _request_key(r) if kind == "answer" else None
+        ans_ledger = state.get("answer_delivery", {}).get("answers", {})
+        p2a_already_delivered = bool(
+            kind == "answer"
+            and ans_key
+            and any(receipt.get("final_turn_key") == ans_key for receipt in ans_ledger.values())
+        )
+        ans_internal_wakeup = bool(r.get("internal_wakeup")) or p2a_already_delivered
+        if (
+            kind == "answer"
+            and a2a_anti_loop.is_p2a_route(r.get("route"))
+            and a2a_anti_loop.should_suppress_no_reply(
+                r.get("text"), r.get("route"), internal_wakeup=ans_internal_wakeup
+            )
+        ):
+            continue
         silent_no_reply = (
             kind == "answer"
-            and a2a_anti_loop.should_suppress_no_reply(r.get("text"), r.get("route"))
+            and a2a_anti_loop.should_suppress_no_reply(
+                r.get("text"), r.get("route"), internal_wakeup=ans_internal_wakeup
+            )
         )
         record_workline = None
         if workline_gate and kind in {"answer", "progress", "ask"} and not silent_no_reply:
@@ -1440,7 +1458,7 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
             _remember_doc_delivery(state, r)
             continue
         if kind in ("answer", "progress") and state.get("picker_active"):
-            state["picker_active"] = False            # 回合恢复 → 清 picker 状态（结构化确认源）
+            state["picker_active"] = False
             if on_resume:
                 on_resume()
         if kind == "answer":
@@ -1449,6 +1467,10 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
             text = (r.get("text") or "").strip()
             if not text:
                 continue
+            if a2a_anti_loop.should_block_p2a_no_reply(
+                text, r.get("route"), internal_wakeup=ans_internal_wakeup
+            ):
+                text = a2a_anti_loop.P2A_NO_REPLY_FALLBACK_ALERT
             if r.get("mid_turn") and _text_sha(text) in (state.get("v2_delivered_new") or []):
                 # Mid-turn text that already arrived in full as new progress
                 # messages (2026-10-01 tb26-baseball-2: 12.6k chars sent again

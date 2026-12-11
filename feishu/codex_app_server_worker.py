@@ -271,6 +271,7 @@ class MilestoneObserver:
         self.workspace_root = workspace_root
         self.accumulator = MilestoneAccumulator()
         self.final_event_ids: set[str] = set()
+        self.delivered_turn_keys: set[str] = set()
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
 
@@ -365,13 +366,24 @@ class MilestoneObserver:
             active_route = _load_route(self.state_dir, self.bot)
             pub_route = turn_delivery_guard.public_route(active_route) if isinstance(active_route, dict) else None
             raw_final = str((event.get("payload") or {}).get("text") or "").strip()
-            if event.get("event_type") == "final" and a2a_anti_loop.should_suppress_no_reply(raw_final, pub_route):
+            tk = str((active_route or {}).get("turn_key") or "")
+            is_wakeup = bool((active_route or {}).get("internal_wakeup")) or (
+                bool(tk) and tk in self.delivered_turn_keys
+            )
+            if event.get("event_type") == "final" and a2a_anti_loop.should_suppress_no_reply(
+                raw_final, pub_route, internal_wakeup=is_wakeup
+            ):
+                reason = (
+                    "internal_wakeup_no_reply"
+                    if (is_wakeup and a2a_anti_loop.is_p2a_route(pub_route))
+                    else "explicit_no_reply"
+                )
                 a2a_anti_loop.record_audit(
                     self.state_dir,
                     self.bot,
                     event="no_reply_suppressed",
                     route=pub_route,
-                    reason="explicit_no_reply",
+                    reason=reason,
                     text=raw_final,
                     runtime="codex",
                 )
@@ -381,6 +393,19 @@ class MilestoneObserver:
                 if event_id:
                     self.final_event_ids.add(event_id)
                 return
+            if event.get("event_type") == "final" and a2a_anti_loop.should_block_p2a_no_reply(
+                raw_final, pub_route, internal_wakeup=is_wakeup
+            ):
+                a2a_anti_loop.record_audit(
+                    self.state_dir,
+                    self.bot,
+                    event="p2a_no_reply_blocked",
+                    route=pub_route,
+                    reason="p2a_no_reply_forbidden",
+                    text=raw_final,
+                    runtime="codex",
+                )
+                event = {**event, "payload": {**(event.get("payload") or {}), "text": a2a_anti_loop.P2A_NO_REPLY_FALLBACK_ALERT}}
             if session_work.delivery_work(
                     self.bot, {"route": active_route or {}}, self.state_dir) is False:
                 return
@@ -395,6 +420,8 @@ class MilestoneObserver:
             )
             if record:
                 _append_jsonl(outbox, record)
+                if tk:
+                    self.delivered_turn_keys.add(tk)
                 turn_delivery_guard.compare_and_clear(
                     self.state_dir, self.bot, (active_route or {}).get("turn_key")
                 )

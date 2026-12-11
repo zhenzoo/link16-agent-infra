@@ -40,14 +40,22 @@ def main():
     outdir = Path(os.environ.get("FEISHU_BRIDGE_OUTBOX_DIR") or (Path.cwd() / "_autopilot"))
     active_route = turn_delivery_guard.read_route(outdir, bot) if bot else None
     public_route = turn_delivery_guard.public_route(active_route) if isinstance(active_route, dict) else None
-    if bot and isinstance(answer, str) and a2a_anti_loop.should_suppress_no_reply(answer, public_route):
+    is_internal_wakeup = bool(isinstance(active_route, dict) and active_route.get("internal_wakeup"))
+    if bot and isinstance(answer, str) and a2a_anti_loop.should_suppress_no_reply(
+        answer, public_route, internal_wakeup=is_internal_wakeup
+    ):
         if os.environ.get("FEISHU_CODEX_EVENT_STREAM") != "1":
+            reason = (
+                "internal_wakeup_no_reply"
+                if (is_internal_wakeup and a2a_anti_loop.is_p2a_route(public_route))
+                else "explicit_no_reply"
+            )
             a2a_anti_loop.record_audit(
                 outdir,
                 bot,
                 event="no_reply_suppressed",
                 route=public_route,
-                reason="explicit_no_reply",
+                reason=reason,
                 text=answer,
                 runtime="codex",
             )
@@ -55,6 +63,17 @@ def main():
                 outdir, bot, (active_route or {}).get("turn_key")
             )
         return
+
+    if bot and isinstance(answer, str) and a2a_anti_loop.should_block_p2a_no_reply(
+        answer, public_route, internal_wakeup=is_internal_wakeup
+    ):
+        turn_key = str((active_route or {}).get("turn_key") or inp.get("turn_id") or "")
+        gate_reason = a2a_anti_loop.check_p2a_no_reply_stop_gate(
+            outdir, bot, turn_key, answer, public_route, internal_wakeup=is_internal_wakeup,
+        )
+        if gate_reason:
+            print(json.dumps({"decision": "block", "reason": gate_reason}, ensure_ascii=False))
+            return
 
     if isinstance(answer, str) and answer.strip():
         from user_text import stop_feedback
@@ -79,6 +98,18 @@ def main():
         return
     if text == "LINK16_APP_SERVER_READY":
         return
+
+    if a2a_anti_loop.should_block_p2a_no_reply(text, public_route, internal_wakeup=is_internal_wakeup):
+        a2a_anti_loop.record_audit(
+            outdir,
+            bot,
+            event="p2a_no_reply_blocked",
+            route=public_route,
+            reason="p2a_no_reply_forbidden",
+            text=text,
+            runtime="codex",
+        )
+        text = a2a_anti_loop.P2A_NO_REPLY_FALLBACK_ALERT
 
     text += "\n\n---\n✅ 已完成"
     rec = {

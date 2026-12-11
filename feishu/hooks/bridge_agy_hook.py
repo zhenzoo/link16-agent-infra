@@ -45,7 +45,8 @@ AGY_BRIDGE_POLICY = (
     "2) 私有 thinking 不会展示在飞书卡片中；多步任务进行中请在调用工具时输出简短公开进度"
     "（当前阶段/结论/ETA），它们会实时更新到进行中卡片。"
     "3) 群聊（a2a/p2a-ext）仅需消化其他 bot 回执或验收结单、无需回群时，"
-    "最终只输出 [NO_REPLY] 即可静默结单，不发群卡片也不触发互回循环（主人私聊 p2a 绝不静默）。"
+    "最终只输出 [NO_REPLY] 即可静默结单，不发群卡片也不触发互回循环；"
+    "主人私聊（p2a）严禁使用 [NO_REPLY] 静默结单或刷字面 [NO_REPLY] 卡片。"
 )
 
 
@@ -220,6 +221,49 @@ def _save_stop_cursor(
         pass
 
 
+def _flush_pending_before_wakeup(sd: Path, bot: str, cid: str, tp: str | None, previous: dict) -> None:
+    if not tp or not cid:
+        return
+    prev_tk = str(previous.get("turn_key") or "")
+    prev_route = turn_delivery_guard.public_route(previous)
+    cur_user_step = agy_events.current_user_step(tp)
+    prev_cursor = _read_stop_cursor(sd, bot)
+    after_step = None
+    if prev_cursor and str(prev_cursor.get("conversation_id") or "") == cid:
+        if prev_cursor.get("user_step") == cur_user_step and isinstance(prev_cursor.get("answer_step"), int):
+            after_step = prev_cursor["answer_step"]
+    user_step, answer = agy_events.build_answer_record(
+        tp,
+        conversation_id=cid,
+        termination_reason="NO_TOOL_CALL",
+        route=prev_route,
+        turn_key=prev_tk or None,
+        after_step=after_step,
+    )
+    answer_step = answer.get("answer_step")
+    if not answer.get("has_new_content") or answer.get("only_no_reply"):
+        return
+    if after_step is not None and (not isinstance(answer_step, int) or answer_step <= after_step):
+        return
+    try:
+        _clear_lint_guard(sd, bot)
+        _append_outbox(sd, bot, answer)
+        agy_auto_continue.on_success(sd, bot, conversation_id=cid)
+        _save_stop_cursor(
+            sd,
+            bot,
+            cid,
+            user_step,
+            answer_step=answer_step if isinstance(answer_step, int) else None,
+            turn_key=prev_tk or None,
+            termination_reason="PRE_WAKEUP_FLUSH",
+        )
+        if prev_tk:
+            turn_delivery_guard.compare_and_clear(sd, bot, prev_tk)
+    except OSError:
+        pass
+
+
 def _handle_pre_invocation(sd: Path, bot: str, inp: dict) -> None:
     _save_session_binding(sd, bot, inp)
     inv_num = inp.get("invocationNum")
@@ -237,21 +281,29 @@ def _handle_pre_invocation(sd: Path, bot: str, inp: dict) -> None:
         prompt=prompt,
         has_explicit_route=("[飞书" in prompt),
     )
+    is_wakeup_invocation = False
     if restored_route:
         route = restored_route
     elif not prompt:
-        # A task notification may wake the same conversation without a user
-        # envelope. Carry its pinned destination, including peer reply metadata.
+        is_wakeup_invocation = True
         previous = turn_delivery_guard.read_route(sd, bot)
         if previous and previous.get("session") == cid:
+            if previous.get("active") is True:
+                with bridge_injection.injection_lock(sd, "agy-stop", bot):
+                    _flush_pending_before_wakeup(sd, bot, cid, inp.get("transcriptPath"), previous)
             route = turn_delivery_guard.public_route(previous)
     active = None
     try:
         gate_on = session_work.enabled()
         hint = session_work.resolve(bot, sd).get("project") or ""
+        meta = {}
+        if gate_on:
+            meta["workline_gate"] = session_work.GATE_CONTRACT
+        if is_wakeup_invocation:
+            meta["internal_wakeup"] = True
         active = turn_delivery_guard.activate(
             sd, bot, route, session=cid or None,
-            metadata={"workline_gate": session_work.GATE_CONTRACT} if gate_on else None,
+            metadata=meta or None,
         )
         if gate_on:
             session_work.begin_turn(
@@ -417,6 +469,8 @@ def _finish_silent_no_reply(
     answer: dict,
     public_route: dict,
     turn_key: str,
+    *,
+    reason: str = "explicit_no_reply",
 ) -> None:
     _clear_lint_guard(sd, bot)
     a2a_anti_loop.record_audit(
@@ -424,7 +478,7 @@ def _finish_silent_no_reply(
         bot,
         event="no_reply_suppressed",
         route=public_route,
-        reason="explicit_no_reply",
+        reason=reason,
         text=str(answer.get("text") or ""),
         runtime="agy",
     )
@@ -484,10 +538,16 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
             if isinstance(prev_cursor.get("answer_step"), int):
                 after_step = prev_cursor["answer_step"]
 
+    route_internal_wakeup = bool(isinstance(active_route, dict) and active_route.get("internal_wakeup"))
     if (
         term_reason == "NO_TOOL_CALL"
         and not continuation_active
-        and public_route.get("kind") in a2a_anti_loop.GROUP_ROUTE_KINDS
+        and (
+            public_route.get("kind") in a2a_anti_loop.GROUP_ROUTE_KINDS
+            or route_internal_wakeup
+            or after_step is not None
+            or a2a_anti_loop.is_p2a_route(public_route)
+        )
     ):
         peek_user_step, peek_answer = agy_events.build_answer_record(
             tp,
@@ -497,8 +557,20 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
             turn_key=turn_key or None,
             after_step=after_step,
         )
-        if a2a_anti_loop.should_suppress_no_reply(peek_answer.get("text"), public_route):
-            _finish_silent_no_reply(sd, bot, cid, peek_user_step, peek_answer, public_route, turn_key)
+        peek_wakeup = bool(peek_answer.get("internal_wakeup")) or route_internal_wakeup
+        if a2a_anti_loop.should_suppress_no_reply(
+            peek_answer.get("text"),
+            public_route,
+            internal_wakeup=peek_wakeup,
+        ):
+            reason = (
+                "internal_wakeup_no_reply"
+                if (peek_wakeup and a2a_anti_loop.is_p2a_route(public_route))
+                else "explicit_no_reply"
+            )
+            _finish_silent_no_reply(
+                sd, bot, cid, peek_user_step, peek_answer, public_route, turn_key, reason=reason,
+            )
             return
 
     if (
@@ -599,9 +671,48 @@ def _handle_stop(sd: Path, bot: str, inp: dict) -> None:
             _emit({"decision": "stop"})
             return
 
-    if a2a_anti_loop.should_suppress_no_reply(answer.get("text"), public_route):
-        _finish_silent_no_reply(sd, bot, cid, user_step, answer, public_route, turn_key)
+    is_internal_wakeup = bool(answer.get("internal_wakeup")) or route_internal_wakeup
+    if is_internal_wakeup:
+        answer["internal_wakeup"] = True
+    if a2a_anti_loop.should_suppress_no_reply(
+        answer.get("text"),
+        public_route,
+        internal_wakeup=is_internal_wakeup,
+    ):
+        reason = (
+            "internal_wakeup_no_reply"
+            if (is_internal_wakeup and a2a_anti_loop.is_p2a_route(public_route))
+            else "explicit_no_reply"
+        )
+        _finish_silent_no_reply(
+            sd, bot, cid, user_step, answer, public_route, turn_key, reason=reason,
+        )
         return
+
+    if a2a_anti_loop.should_block_p2a_no_reply(
+        answer.get("text"),
+        public_route,
+        internal_wakeup=is_internal_wakeup,
+    ):
+        if (
+            term_reason == "NO_TOOL_CALL"
+            and not continuation_active
+            and _allow_lint_block(sd, bot, cid, user_step, ["P2A.NO_REPLY_FORBIDDEN"])
+        ):
+            _emit({"decision": "continue", "reason": a2a_anti_loop.P2A_NO_REPLY_BLOCK_REASON})
+            return
+        a2a_anti_loop.record_audit(
+            sd,
+            bot,
+            event="p2a_no_reply_blocked",
+            route=public_route,
+            reason="p2a_no_reply_forbidden",
+            text=str(answer.get("text") or ""),
+            runtime="agy",
+        )
+        answer["text"] = a2a_anti_loop.P2A_NO_REPLY_FALLBACK_ALERT
+        answer["latest_text"] = a2a_anti_loop.P2A_NO_REPLY_FALLBACK_ALERT
+        answer["only_no_reply"] = False
 
     if term_reason == "NO_TOOL_CALL" and not continuation_active:
         from user_text import problems, zero_seat_report_problems

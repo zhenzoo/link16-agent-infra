@@ -117,15 +117,19 @@ def main():
     if not isinstance(route, dict):
         return
     latest = _latest_assistant_preview(_inp)
-    if route.get("kind") in a2a_anti_loop.GROUP_ROUTE_KINDS:
-        if a2a_anti_loop.should_suppress_no_reply(latest, route):
-            return
+    is_internal_wakeup = a2a_anti_loop.is_claude_internal_wakeup(_inp.get("transcript_path"))
+    if a2a_anti_loop.should_suppress_no_reply(latest, route, internal_wakeup=is_internal_wakeup):
+        return
     turn_key = str(route.get("turn_key") or "")
     reason = ""
     if route.get("workline_gate") == session_work.GATE_CONTRACT:
         reason = session_work.request_stop_repair(bot, turn_key, state_dir=state_dir)
         if not reason:
             reason = _stuck_delivery(bot, turn_key, state_dir)
+    if not reason:
+        reason = a2a_anti_loop.check_p2a_no_reply_stop_gate(
+            state_dir, bot, turn_key, latest, route, internal_wakeup=is_internal_wakeup,
+        )
     if not reason:
         reason = _zero_seat_report_block(bot, turn_key, state_dir, latest, route)
     if reason:

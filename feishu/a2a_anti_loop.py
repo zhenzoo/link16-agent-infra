@@ -18,6 +18,13 @@ BURST_WINDOW_SEC = 300
 MAX_CARD_PING_PONG = 2
 MAX_BURST_AUTO_REPLIES = 4
 KNOWN_BOT_CAP = 256
+P2A_NO_REPLY_BLOCK_REASON = (
+    "主人私聊（p2a）严禁使用 [NO_REPLY] 静默结单，也不能向主人发送字面 [NO_REPLY] 卡片。"
+    "请直接输出给主人的正式中文回复。"
+)
+P2A_NO_REPLY_FALLBACK_ALERT = (
+    "⚠️ 本轮主人私聊（p2a）触发了非法静默标记，已拦截字面输出；请复核当前任务进展或回复「继续」重新生成正文。"
+)
 
 _PEER_STAMP_RE = re.compile(
     r"\[飞书_from_([^\]\s]+?)_to_([^\]\s]+?)(?:\s+reply_to=([^\]\s]+))?\]"
@@ -93,12 +100,111 @@ def is_no_reply(text: str | None) -> bool:
     return bool(_NO_REPLY_EXACT_RE.match(body) or _NO_REPLY_ANNOTATED_RE.match(body))
 
 
-def should_suppress_no_reply(text: str | None, route: dict | None) -> bool:
+def is_p2a_route(route: dict | None) -> bool:
+    if route is None:
+        return True
     if not isinstance(route, dict):
         return False
-    if route.get("kind") not in GROUP_ROUTE_KINDS:
+    return (route.get("kind") or "p2a") == "p2a"
+
+
+def should_suppress_no_reply(
+    text: str | None,
+    route: dict | None,
+    *,
+    internal_wakeup: bool = False,
+) -> bool:
+    if not is_no_reply(text):
         return False
-    return is_no_reply(text)
+    if isinstance(route, dict) and route.get("kind") in GROUP_ROUTE_KINDS:
+        return True
+    if internal_wakeup and is_p2a_route(route):
+        return True
+    return False
+
+
+def should_block_p2a_no_reply(
+    text: str | None,
+    route: dict | None,
+    *,
+    internal_wakeup: bool = False,
+) -> bool:
+    if internal_wakeup:
+        return False
+    return is_p2a_route(route) and is_no_reply(text)
+
+
+def is_claude_internal_wakeup(transcript_path: str | Path | None, *, floor_line: int = 0) -> bool:
+    if not transcript_path:
+        return False
+    path = Path(transcript_path)
+    if not path.is_file():
+        return False
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    for line_no in range(len(lines), max(0, int(floor_line or 0)), -1):
+        raw = lines[line_no - 1].strip()
+        if not raw:
+            continue
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict) or rec.get("type") != "user":
+            continue
+        msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+        content = msg.get("content")
+        if isinstance(content, list):
+            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                continue
+            text = "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        elif isinstance(content, str):
+            text = content
+        else:
+            continue
+        if "<task-notification>" in text:
+            return True
+        if rec.get("isMeta") and rec.get("promptSource") == "system" and "[飞书" not in text:
+            return True
+        return False
+    return False
+
+
+def check_p2a_no_reply_stop_gate(
+    state_dir: Path | str,
+    bot: str,
+    turn_key: str,
+    text: str | None,
+    route: dict | None,
+    *,
+    internal_wakeup: bool = False,
+    max_blocks: int = 2,
+) -> str:
+    if not should_block_p2a_no_reply(text, route, internal_wakeup=internal_wakeup):
+        return ""
+    sd = Path(state_dir)
+    guard_file = sd / f"p2a-no-reply-stop-{_safe(bot)}.json"
+    key = str(turn_key or "default")
+    count = 0
+    try:
+        prev = json.loads(guard_file.read_text(encoding="utf-8")) if guard_file.is_file() else {}
+        if isinstance(prev, dict) and str(prev.get("turn_key") or "") == key:
+            count = int(prev.get("count") or 0)
+    except (OSError, ValueError):
+        count = 0
+    if count >= max_blocks:
+        return ""
+    try:
+        sd.mkdir(parents=True, exist_ok=True)
+        bridge_injection.atomic_write_json(
+            guard_file,
+            {"turn_key": key, "count": count + 1, "ts": int(time.time())},
+        )
+    except OSError:
+        pass
+    return P2A_NO_REPLY_BLOCK_REASON
 
 
 def is_bot_sender(msg, text: str = "") -> bool:
@@ -299,21 +405,23 @@ def check_outbound_bot_reply(
     *,
     now: float | None = None,
     record_if_allowed: bool = True,
+    internal_wakeup: bool = False,
 ) -> dict:
     if isinstance(route, dict) and route.get("control_reply"):
         return {"allow": True, "reason": "control_reply_exempt"}
     ts = float(time.time() if now is None else now)
-    if should_suppress_no_reply(text, route):
+    if should_suppress_no_reply(text, route, internal_wakeup=internal_wakeup):
+        reason = "internal_wakeup_no_reply" if (internal_wakeup and is_p2a_route(route)) else "explicit_no_reply"
         record_audit(
             state_dir,
             bot,
             event="no_reply_suppressed",
             route=route,
-            reason="explicit_no_reply",
+            reason=reason,
             text=str(text or ""),
             now=ts,
         )
-        return {"allow": False, "reason": "explicit_no_reply"}
+        return {"allow": False, "reason": reason}
 
     if not isinstance(route, dict) or route.get("kind") not in GROUP_ROUTE_KINDS:
         return {"allow": True, "reason": "non_group_route"}

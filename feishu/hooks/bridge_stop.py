@@ -233,7 +233,11 @@ def _final_turn_reply(tp, is_user, asst_texts, floor_line=0):
             pre_blocks = [m["text"] for m in kept]
             pre_mid = [not m["always"] for m in kept]        # ③ 中段正文（drainer 可按「已作为新进度消息完整送达」去重）；②问前结论不标
             term_texts = [t for _ln, t in term]
-            # 装配：保留的中段块各自一张卡(保序) + 终结 wrap-up 合为最后一张卡 → 不丢末尾正文·收尾不被淹没·不刷屏
+            if len(term_texts) > 1:
+                import a2a_anti_loop as _al
+                real_term = [t for t in term_texts if not _al.is_no_reply(t)]
+                if real_term:
+                    term_texts = real_term
             cards = list(pre_blocks)
             term_card = "\n\n".join(term_texts).strip()
             if term_card:
@@ -346,13 +350,25 @@ def main():
         active_route = None
         route = None
 
-    if len(cards) == 1 and a2a_anti_loop.should_suppress_no_reply(cards[0], route):
+    if len(cards) > 1:
+        real_pairs = [(c, m) for c, m in zip(cards, mid_turn) if not a2a_anti_loop.is_no_reply(c)]
+        if real_pairs:
+            cards = [c for c, _m in real_pairs]
+            mid_turn = [m for _c, m in real_pairs]
+
+    is_internal_wakeup = a2a_anti_loop.is_claude_internal_wakeup(tp, floor_line=floor)
+    if len(cards) == 1 and a2a_anti_loop.should_suppress_no_reply(cards[0], route, internal_wakeup=is_internal_wakeup):
+        reason = (
+            "internal_wakeup_no_reply"
+            if (is_internal_wakeup and a2a_anti_loop.is_p2a_route(route))
+            else "explicit_no_reply"
+        )
         a2a_anti_loop.record_audit(
             outdir,
             bot,
             event="no_reply_suppressed",
             route=route,
-            reason="explicit_no_reply",
+            reason=reason,
             text=cards[0],
             runtime="claude",
         )
@@ -360,8 +376,20 @@ def main():
         turn_delivery_guard.compare_and_clear(
             outdir, bot, (active_route or {}).get("turn_key")
         )
-        _trace(f"SUPPRESS bot={bot} [NO_REPLY] 群静默结单 route={route}")
+        _trace(f"SUPPRESS bot={bot} [NO_REPLY] reason={reason} route={route}")
         return
+
+    if len(cards) == 1 and a2a_anti_loop.should_block_p2a_no_reply(cards[0], route, internal_wakeup=is_internal_wakeup):
+        a2a_anti_loop.record_audit(
+            outdir,
+            bot,
+            event="p2a_no_reply_blocked",
+            route=route,
+            reason="p2a_no_reply_forbidden",
+            text=cards[0],
+            runtime="claude",
+        )
+        cards[0] = a2a_anti_loop.P2A_NO_REPLY_FALLBACK_ALERT
 
     if workline_blocked:
         _trace(f"WAIT bot={bot} feishu-workline 仍 pending，本次 Stop 不产出 answer")

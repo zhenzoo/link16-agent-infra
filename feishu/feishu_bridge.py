@@ -3742,6 +3742,17 @@ async def _deliver_routed_new(bot, bot_name, text, route, purpose, fragment, rou
             receipt(bot_name, {**base, "kind": rkind, "delivered": False,
                                "suppressed": True, "reason": guard["reason"], "len": len(text or "")})
             return {"ok": True, "message_id": None, "suppressed": True}
+    if purpose != "progress" and a2a_anti_loop.should_block_p2a_no_reply(text, effective):
+        a2a_anti_loop.record_audit(
+            STATE_DIR,
+            bot_name,
+            event="p2a_no_reply_blocked",
+            route=effective,
+            reason="p2a_literal_no_reply_blocked",
+            text=str(text or ""),
+        )
+        blog(bot_name, f"🛑 已拦截主人私聊字面 [NO_REPLY] 卡片 target={target}")
+        text = a2a_anti_loop.P2A_NO_REPLY_FALLBACK_ALERT
 
     message_uuid = _provider_message_uuid(fragment)
     if kind == "a2a":
