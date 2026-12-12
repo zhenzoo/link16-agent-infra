@@ -4520,14 +4520,31 @@ def _run_bot(bot_name=None):
                 return
             if cmd == "/clear":
                 durable_inbox.cancel_before(inbound_id)
-                bridge_outbox.pending_clear(str(STATE_DIR), bot["name"])   # 控制命令=撤销投递契约→清账（§2.13·防 doctor 误判重投）
-                agy_auto_continue.clear(STATE_DIR, bot["name"], reason="/clear")
-                session_work.clear(bot["name"], STATE_DIR)                 # 上下文没了=旧工作行作废·回 cwd+ai-title 兜底
                 if not alive:
+                    bridge_outbox.pending_clear(str(STATE_DIR), bot["name"])
+                    agy_auto_continue.clear(STATE_DIR, bot["name"], reason="/clear")
+                    session_work.clear(bot["name"], STATE_DIR)
+                    turn_delivery_guard.clear_route(STATE_DIR, bot["name"])
                     await reply(chat_id, "🛌 没有会话可重置（发句话自动起）"); return
-                await asyncio.to_thread(wmux, "send", rec["pty"], "/clear", "--allow-ws", rec["workspace_id"])
-                await asyncio.to_thread(wmux, "enter", rec["pty"], "--allow-ws", rec["workspace_id"])
-                await reply(chat_id, "🧹 已重置会话上下文（/clear）"); return
+                import session_clear
+                try:
+                    res = await asyncio.to_thread(
+                        session_clear.clear_session_context,
+                        sys.modules[__name__],
+                        bot,
+                        require_idle=False,
+                        check_inbox_blockers=False,
+                        reason="/clear",
+                    )
+                except session_clear.ClearDeferredError as exc:
+                    await reply(chat_id, f"⏳ 暂未清空上下文：{exc}（请等当前回合结束或先发 `/stop`）"); return
+                if not res.get("cleared"):
+                    await reply(chat_id, "🛌 没有会话可重置（发句话自动起）"); return
+                rt = res.get("runtime") or agent_runtime.runtime_name(bot)
+                extra = ""
+                if rt == "codex" and res.get("new_thread"):
+                    extra = f" · 新会话 `{res['new_thread'][:8]}`"
+                await reply(chat_id, f"🧹 已重置会话上下文（`/clear` · `{rt}`{extra}）"); return
             if cmd == "/stop":
                 _pend = bridge_outbox.pending_load(str(STATE_DIR), bot["name"]) or {}   # B6: 先拿被打断消息原文(给清框检测)·再清账
                 _pmark = durable_inbox.last_prompt() or _pend.get("text") or ""

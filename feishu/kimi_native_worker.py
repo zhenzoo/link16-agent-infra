@@ -468,11 +468,22 @@ def observe(args):
             raise
 
 
-def supervise(native, command, log, bind=None):
+def clear_marker_path(state_dir, bot):
+    return Path(state_dir) / f"bridge-kimi-clear-{bot}.json"
+
+
+def request_session_rebind(state_dir, bot, *, previous_session=None):
+    payload = {"bot": bot, "previous_session": previous_session or "", "ts": time.time()}
+    bridge_injection.atomic_write_json(clear_marker_path(state_dir, bot), payload)
+    return payload
+
+
+def supervise(native, command, log, bind=None, check_rebind=None):
     """Restart a failed observer; lazy sessions bind after the first real prompt."""
     child, next_start, delay = None, 0, 2
     bound = bind is None
     next_bind = 0
+    next_rebind = 0
     try:
         while native.poll() is None:
             try:
@@ -480,6 +491,18 @@ def supervise(native, command, log, bind=None):
                 if not bound and now >= next_bind:
                     bound = bool(bind())
                     next_bind = now + 1
+                if bound and check_rebind is not None and now >= next_rebind:
+                    next_rebind = now + 1
+                    if check_rebind():
+                        if child is not None and child.poll() is None:
+                            child.terminate()
+                            try:
+                                child.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                child.kill()
+                        child = None
+                        next_start = 0
+                        delay = 2
                 if bound and (child is None or child.poll() is not None) and now >= next_start:
                     try:
                         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
@@ -651,11 +674,36 @@ def run(args):
                                 f"Kimi 原会话恢复提示未确认；新原生进程仍受监督：{handed.get('error')}",
                                 exit_code=native.returncode,
                             )
+                    known_ids = set(before_ids or ())
+                    if binding and binding.get("session"):
+                        known_ids.add(binding["session"])
+
+                    def rebind_after_clear():
+                        nonlocal known_ids
+                        marker = clear_marker_path(state_dir, args.bot)
+                        if not marker.is_file():
+                            return False
+                        current_ids = set(known_ids)
+                        if binding and binding.get("session"):
+                            current_ids.add(binding["session"])
+                        result = bind_new_session(args.bot, profile, cwd, state_dir, current_ids)
+                        if result is None:
+                            return False
+                        if not accept_binding(result):
+                            return False
+                        known_ids.add(result[0]["session"])
+                        try:
+                            marker.unlink()
+                        except OSError:
+                            pass
+                        return True
+
                     supervise(
                         native, observer_command, log,
                         bind=(None if binding is not None else lambda: accept_binding(
                             bind_new_session(args.bot, profile, cwd, state_dir, before_ids)
                         )),
+                        check_rebind=rebind_after_clear,
                     )
                     observer = _observer_after_native_exit(args, state_dir, cwd, binding, wire)
                     recovery_required = bool(

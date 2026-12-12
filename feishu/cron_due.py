@@ -6,6 +6,7 @@ from contextlib import nullcontext
 
 from bridge_inbox import Inbox, RetryableHandoffError
 import cron_delivery
+import session_clear
 import turn_recovery
 
 MAX_STARTS = 3
@@ -20,6 +21,10 @@ def spec(job):
         ('name', None), ('bot', None), ('prompt', None), ('cron', None),
         ('tz', 'Asia/Shanghai'))}
     fields['fresh_session'] = job.get('fresh_session') is True
+    fields['clear_before'] = job.get('clear_before') is True
+    guard_cmd = str(job.get('clear_guard_cmd') or '').strip()
+    if guard_cmd:
+        fields['clear_guard_cmd'] = guard_cmd
     return fields
 
 
@@ -91,10 +96,29 @@ def _close_for_fresh_session(fb, bot, job, inbox, log):
         log(f"due[{job['_due_id']}] 已确认旧会话关闭，准备启动新会话")
 
 
+def _clear_for_fresh_context(fb, bot, job, inbox, log):
+    res = session_clear.clear_session_context(
+        fb,
+        bot,
+        require_idle=True,
+        guard_cmd=job.get('clear_guard_cmd') or None,
+        reason=f"cron:{job.get('name') or 'job'}",
+    )
+    if job.get('_due_id'):
+        inbox.due_update(job['_due_id'], context_cleared=True)
+    if res.get('cleared'):
+        flag = ((res.get('guard') or {}).get('flag') or 'idle')
+        log(f"due[{job.get('_due_id') or job.get('name')}] 已执行 /clear 清空上下文（runtime={res.get('runtime')} flag={flag}）")
+    else:
+        log(f"due[{job.get('_due_id') or job.get('name')}] 当前无活跃会话，跳过 /clear 直接启动")
+    return res
+
+
 def start_session(fb, bot, job, log):
     """Use the same start and launch recovery ledger for both session modes."""
     pending_launch = resume(fb, bot, job)
     fresh = job.get('fresh_session') is True
+    clear_before = job.get('clear_before') is True
     if fresh and not pending_launch:
         inbox = Inbox(fb.STATE_DIR, bot['name'])
         context = json.loads(inbox.get(job['_due_id'])['schedule'])
@@ -104,6 +128,13 @@ def start_session(fb, bot, job, log):
             start(fb, bot, job)
         else:
             _close_for_fresh_session(fb, bot, job, inbox, log)
+    elif clear_before and not pending_launch:
+        inbox = Inbox(fb.STATE_DIR, bot['name'])
+        row = inbox.get(job['_due_id']) if job.get('_due_id') else None
+        context = json.loads(row['schedule']) if row else {}
+        if not context.get('context_cleared'):
+            _clear_for_fresh_context(fb, bot, job, inbox, log)
+        start(fb, bot, job)
     else:
         start(fb, bot, job)
     binding = ensure(fb, bot, job)

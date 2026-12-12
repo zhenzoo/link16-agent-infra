@@ -291,6 +291,20 @@ class MilestoneObserver:
                 if not self._reattach(outbox, ledger):
                     return
                 continue
+            if message.get("method") == "_link16/session":
+                params = message.get("params") or {}
+                thread = params.get("thread") or {}
+                new_id = str(thread.get("id") or "")
+                if new_id and new_id != self.root_thread:
+                    old_id = self.root_thread
+                    self.root_thread = new_id
+                    if thread.get("cwd"):
+                        self.workspace_root = Path(thread["cwd"])
+                    self.accumulator = MilestoneAccumulator()
+                    _append_jsonl(ledger, {"kind": "session_switched", "ts": int(time.time()), "previous": old_id, "thread": new_id})
+                if params.get("seq") is not None:
+                    self.rpc.notify("_link16/ack", {"seq": params["seq"]})
+                continue
             try:
                 self._consume(message, outbox, ledger)
                 if message.get("method") == "_link16/event":
@@ -820,11 +834,25 @@ def run(args) -> int:
                     progress.update("tui_session_requested", "官方终端正在" + (
                         "创建新会话" if method == "thread/start" else "恢复已有会话"))
 
+            def session_switched(method, thread):
+                new_id = str(thread.get("id") or "")
+                if not new_id:
+                    return
+                progress.update("ready", "Codex 会话与飞书回传均已就绪", source=method, thread_id=new_id)
+                codex_startup.atomic_write_json(ready_path, progress.record)
+                codex_startup.atomic_write_json(_thread_state_path(state_dir, args.bot), {
+                    "thread_id": new_id,
+                    "cwd": str(thread.get("cwd") or cwd),
+                    "profile": os.environ.get(agent_runtime.PROFILE_ENV) or "",
+                    "ts": int(time.time()),
+                })
+
             gateway = codex_startup.TuiGateway(
                 url, session_received, on_request=startup_request,
                 on_retry=lambda method, attempt, limit: progress.update(
                     "account_retry", f"Codex 工作区路由查询暂时失败，正在重试账号查询（{attempt}/{limit}）；任务尚未提交"),
-                turn_modifier=turn_effort.apply, on_turn_result=turn_result)
+                turn_modifier=turn_effort.apply, on_turn_result=turn_result,
+                on_session_change=session_switched)
             tui_url = gateway.start()
             progress.update("observer_connecting", "正在接入飞书回传观察连接")
             # 速记员搬进自己的进程（不再是本进程里的线程）：这样「重启回程」不必掐掉主人的会话。

@@ -1204,6 +1204,17 @@ def main() -> int:
     sm.add_argument("--proactive", action="store_true")
     sm.add_argument("--json", action="store_true")
 
+    cl = sub.add_parser("clear", help="通过统一 /clear 通路清空目标 bot 上下文（支持 --local 本机直调与 --guard-cmd 完成标志校验）")
+    cl.add_argument("--bot", default=None)
+    cl.add_argument("--target", action="append", required=True, help="目标 bot（可多次或逗号分隔）")
+    cl.add_argument("--guard-cmd", default=None, help="清空前必须返回 0 的完成标志检查命令（如 python scripts/daily_batch.py check-clear-ready）")
+    cl.add_argument("--local", action="store_true", help="本机直调统一 session_clear 原语（不经飞书群消息）")
+    cl.add_argument("--allow-busy", action="store_true", help="配 --local 允许非空闲强制清空（Codex 仍要求空闲）")
+    cl.add_argument("--timeout", type=float, default=DEFAULT_CMD_TIMEOUT)
+    cl.add_argument("--emergency-reason", default="", help="主人当轮明确紧急指令旁路说明")
+    cl.add_argument("--proactive", action="store_true")
+    cl.add_argument("--json", action="store_true")
+
     rn = sub.add_parser("run", help="执行任意有序命令链（受 30 分钟探测冷却与群控滑动窗口上限约束）")
     rn.add_argument("--bot", default=None)
     rn.add_argument("--target", action="append", required=True, help="目标 bot（可多次或逗号分隔）")
@@ -1280,6 +1291,38 @@ def main() -> int:
             is_global=args.is_global, reset=args.reset,
             if_idle=args.if_idle,
             proactive=args.proactive, cmd_timeout=args.timeout))
+        return _print_results(results, args.json)
+    if args.action == "clear":
+        if args.local:
+            import feishu_bridge as fb
+            import session_clear
+            bots_by_name = {b.get("name"): b for b in fb.load_bots()}
+            results = []
+            for t in targets:
+                bot_spec = bots_by_name.get(t)
+                if not bot_spec:
+                    results.append({"ok": False, "target": t, "reason": f"本机名册未找到 {t}"})
+                    continue
+                try:
+                    res = session_clear.clear_session_context(
+                        fb,
+                        bot_spec,
+                        require_idle=not args.allow_busy,
+                        guard_cmd=args.guard_cmd,
+                        reason="bot_control:clear",
+                    )
+                    results.append({"ok": True, "target": t, **res})
+                except session_clear.ClearDeferredError as exc:
+                    results.append({"ok": False, "target": t, "deferred": True, "reason": str(exc)})
+            return _print_results(results, args.json)
+        blocked = _check_multi_target_burst(
+            sender, targets, ["/clear"], emergency_reason=args.emergency_reason,
+        )
+        if blocked is not None:
+            return _print_results(blocked, args.json)
+        results = _run_many(targets, lambda t: run_sequence(
+            sender, t, ["/clear"], proactive=args.proactive,
+            cmd_timeout=args.timeout, emergency_reason=args.emergency_reason))
         return _print_results(results, args.json)
     if args.action == "run":
         blocked = _check_multi_target_burst(

@@ -295,6 +295,18 @@ def compare_and_clear(state_dir, bot, turn_key, *, now=None):
     return True
 
 
+def clear_route(state_dir, bot, *, now=None):
+    state_dir = Path(state_dir)
+    with bridge_injection.injection_lock(state_dir, "turn-route", bot):
+        current = read_route(state_dir, bot)
+        if not current or not current.get("active"):
+            return False
+        current["active"] = False
+        current["cleared_at"] = int(time.time() if now is None else now)
+        bridge_injection.atomic_write_json(route_path(state_dir, bot), current)
+    return True
+
+
 def _p2a_targets(state_dir, bot):
     state_dir = Path(state_dir)
     targets = set()

@@ -570,7 +570,7 @@ class Inbox:
             return True
 
     def due_update(self, mid, *, error=None, delay=0, phase=None, notice=None, failed=False, launch=None,
-                   pending_notice=None, session_reset=False):
+                   pending_notice=None, session_reset=False, context_cleared=False):
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
@@ -587,6 +587,8 @@ class Inbox:
                 context['launch'] = launch
             if session_reset:
                 context['session_reset'] = True
+            if context_cleared:
+                context['context_cleared'] = True
             # Unknown submitted input must remain eligible for a late native receipt.
             state = 'failed' if failed and row['state'] == 'scheduled' else row['state']
             db.execute('UPDATE messages SET schedule=?,error=?,retry_at=?,state=?,updated=? WHERE id=?',

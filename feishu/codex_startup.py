@@ -139,7 +139,7 @@ class TuiGateway:
     No prompts, tool arguments, credentials or raw notifications are persisted.
     """
     def __init__(self, upstream_url, before_session, on_request=None, turn_modifier=None,
-                 on_turn_accepted=None, on_turn_result=None, on_retry=None):
+                 on_turn_accepted=None, on_turn_result=None, on_retry=None, on_session_change=None):
         self.upstream_url = upstream_url
         self.before_session = before_session
         self.on_request = on_request or (lambda method: None)
@@ -147,6 +147,7 @@ class TuiGateway:
         self.on_turn_accepted = on_turn_accepted or (lambda effort, turn_id: None)
         self.on_turn_result = on_turn_result or (lambda request, turn_id: None)
         self.on_retry = on_retry or (lambda method, attempt, limit: None)
+        self.on_session_change = on_session_change or (lambda method, thread: None)
         self.account_retries = 0
         self.session_requested = threading.Event()
         self.attached = threading.Event()
@@ -202,6 +203,29 @@ class TuiGateway:
             self.next_seq += 1
             self.condition.notify_all()
 
+    def _switch_session(self, method, thread):
+        new_id = thread.get("id")
+        if not new_id:
+            return False
+        with self.condition:
+            old_id = (self.thread_info or {}).get("id")
+            cwd = thread.get("cwd") or (self.thread_info or {}).get("cwd") or ""
+            if new_id == old_id:
+                return False
+            updated = {"id": new_id, "cwd": cwd}
+            self.thread_info = updated
+            self.session = {"source": method, "thread_id": new_id}
+            if len(self.events) >= 4096:
+                raise RuntimeError("飞书观察者未消费事件，回传队列已满")
+            self.events.append((self.next_seq, {"_control": "session_switch", "thread": updated.copy()}))
+            self.next_seq += 1
+            self.condition.notify_all()
+        try:
+            self.on_session_change(method, updated.copy())
+        except Exception:
+            pass
+        return True
+
     def _handle_events(self, client):
         # The worker owns one observer; a reconnect can replace only a released
         # socket. Native TUI clients never use this private endpoint.
@@ -225,7 +249,10 @@ class TuiGateway:
                             return
                         continue
                     seq, event = self.events[0]
-                client.send(json.dumps({"method": "_link16/event", "params": {"seq": seq, "event": event}}, ensure_ascii=False))
+                if isinstance(event, dict) and event.get("_control") == "session_switch":
+                    client.send(json.dumps({"method": "_link16/session", "params": {"seq": seq, "thread": event["thread"]}}, ensure_ascii=False))
+                else:
+                    client.send(json.dumps({"method": "_link16/event", "params": {"seq": seq, "event": event}}, ensure_ascii=False))
                 ack = json.loads(client.recv())
                 if ack.get("method") != "_link16/ack" or (ack.get("params") or {}).get("seq") != seq:
                     raise RuntimeError("观察者未确认对应事件序号")
@@ -306,6 +333,10 @@ class TuiGateway:
                                     self._set_session(thread)
                                     self.before_session(method, thread)
                                     session = {"source": method, "thread_id": thread["id"]}
+                            elif method and self.attached.is_set() and not msg.get("error"):
+                                thread = (msg.get("result") or {}).get("thread") or {}
+                                if thread.get("id") and not thread.get("forkedFromId") and not isinstance(thread.get("source"), dict):
+                                    self._switch_session(method, thread)
                             self._mirror(msg)
                             client.send(raw)
                             if session:
@@ -322,12 +353,15 @@ class TuiGateway:
                     if msg.get("method") == "account/read" and "id" in msg and not self.attached.is_set():
                         pending_accounts[msg["id"]] = msg
                         self.on_request("account/read")
-                    if msg.get("method") in {"thread/start", "thread/resume"} and not self.attached.is_set():
-                        if "id" not in msg:
-                            raise RuntimeError("TUI 会话请求缺少 request id")
-                        pending[msg["id"]] = msg["method"]
-                        self.session_requested.set()
-                        self.on_request(msg["method"])
+                    if msg.get("method") in {"thread/start", "thread/resume"}:
+                        if not self.attached.is_set():
+                            if "id" not in msg:
+                                raise RuntimeError("TUI 会话请求缺少 request id")
+                            pending[msg["id"]] = msg["method"]
+                            self.session_requested.set()
+                            self.on_request(msg["method"])
+                        elif "id" in msg:
+                            pending[msg["id"]] = msg["method"]
                     if msg.get("method") in ("turn/start", "turn/steer"):
                         forwarded = self.turn_modifier(raw) if msg["method"] == "turn/start" else raw
                         if "id" in msg:
