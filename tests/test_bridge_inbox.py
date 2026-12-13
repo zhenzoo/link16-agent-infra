@@ -449,6 +449,42 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(self.inbox.get('outer')['state'], 'received_modified')
         self.assertEqual(self.inbox.get('quoted')['state'], 'awaiting_confirmation')
 
+    def stage_plain_message(self, mid, text, bot='unit'):
+        prompt = f'{text} [飞书 from=host to={bot} via=DM · route=p2a mid={mid}]'
+        self.inbox.receive(payload(mid))
+        self.inbox.claim()
+        self.inbox.boundary(mid, prompt=prompt)
+        self.inbox.finish(mid)
+        return prompt
+
+    def test_non_codex_coalesced_messages_confirm_and_clear_reset_blockers(self):
+        prompts = [
+            self.stage_plain_message('m1', 'https://x.com/a/status/1'),
+            self.stage_plain_message('m2', 'https://x.com/b/status/2\n\n补充说明'),
+            self.stage_plain_message('m3', 'https://x.com/c/status/3'),
+        ]
+        self.assertTrue(self.inbox.has_session_reset_blockers(None))
+        merged = '\n'.join(prompts)
+        self.assertEqual(self.inbox.confirm(merged, 'agy-cid-1'), 3)
+        self.assertEqual(self.inbox.confirm(merged, 'agy-cid-1'), 0)
+        self.assertFalse(self.inbox.has_session_reset_blockers(None))
+        for mid in ('m1', 'm2', 'm3'):
+            row = self.inbox.get(mid)
+            self.assertEqual(row['state'], 'done')
+            self.assertEqual(row['session'], 'agy-cid-1')
+            self.assertIsNone(row['handoff'])
+            self.assertIsNone(row['submitted_prompt'])
+            self.assertEqual(row['received_digest'], row['digest'])
+
+    def test_non_codex_coalesced_rejects_foreign_session_and_altered_batch(self):
+        first = self.stage_plain_message('p1', '第一条')
+        second = self.stage_plain_message('p2', '第二条')
+        foreign = self.stage_message('p3', '别处', session='other-thread')
+        for bad in (first + '\n' + second.replace('第二条', '改过'), first + '\n' + foreign):
+            self.assertEqual(self.inbox.confirm(bad, 'agy-cid-1'), 0)
+        self.assertEqual(self.inbox.get('p1')['state'], 'awaiting_confirmation')
+        self.assertEqual(self.inbox.get('p2')['state'], 'awaiting_confirmation')
+
     def test_legacy_cutover_dedupes_old_id_without_claiming_it_completed(self):
         self.assertEqual(self.inbox.import_legacy(lambda: [{'message_id': 'old', 'received_ts': 100}]), 1)
         self.assertFalse(self.inbox.receive(payload('old')))

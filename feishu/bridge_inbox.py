@@ -116,13 +116,15 @@ def _batch_receipts(db, text, bot, session):
         mid = _receipt_mid(text[start:end], bot)
         if not mid or mid in rows:
             return []
-        row = db.execute("""SELECT id, digest, state, received_digest, handoff FROM messages
-            WHERE id=? AND session=? AND handoff IS NOT NULL
+        row = db.execute("""SELECT id, digest, state, received_digest, handoff, submitted_prompt FROM messages
+            WHERE id=? AND (session IS NULL OR session='' OR session=?)
+            AND (handoff IS NOT NULL OR submitted_prompt IS NOT NULL)
             AND state IN ('submitting','awaiting_confirmation','uncertain','received_modified','done')""",
             (mid, session)).fetchone()
         if not row:
             return []
-        saved = _normalized_prompt(json.loads(row['handoff']).get('prompt') or '')
+        raw_saved = json.loads(row['handoff']).get('prompt') if row['handoff'] else row['submitted_prompt']
+        saved = _normalized_prompt(raw_saved or '')
         if not saved or prompt_digest(saved) != row['digest']:
             return []
         if text.endswith(saved, 0, end):
@@ -627,25 +629,29 @@ class Inbox:
                         continue
                     if row['state'] == 'received_modified' and row['received_digest'] != observed:
                         continue
-                    context = json.loads(row['handoff'])
-                    if context.get('notice') == 'received_modified':
-                        context['notice'] = 'unconfirmed'  # Correct the earlier warning.
+                    handoff_val = None
+                    if row['handoff']:
+                        context = json.loads(row['handoff'])
+                        if context.get('notice') == 'received_modified':
+                            context['notice'] = 'unconfirmed'
+                        handoff_val = json.dumps(context, ensure_ascii=False)
                     part_proof = proof
                     if part_digest != row['digest']:
                         part_proof = json.dumps(dict(json.loads(proof), formatting='continued_quote'),
                                                 ensure_ascii=False)
-                    db.execute("""UPDATE messages SET state='done',payload=NULL,submitted_prompt=NULL,received_digest=?,
+                    db.execute("""UPDATE messages SET state='done',payload=NULL,submitted_prompt=NULL,session=?,received_digest=?,
                         receipt=?,handoff=?,updated=? WHERE id=?""",
-                        (part_digest, part_proof, json.dumps(context, ensure_ascii=False), time.time(), row['id']))
+                        (session, part_digest, part_proof, handoff_val, time.time(), row['id']))
                     count += 1
                 if batch:
                     return count
             if len(envelopes) > 1:
-                # A single edited message may itself have quoted old envelopes.
-                # Attribute the edit only if its saved original contains the same envelopes.
-                original = db.execute('SELECT handoff FROM messages WHERE id=? AND session=?',
-                                      (mid, session)).fetchone()
-                saved = json.loads(original['handoff'] or '{}').get('prompt', '') if original else ''
+                original = db.execute(
+                    "SELECT handoff, submitted_prompt FROM messages WHERE id=? AND (session IS NULL OR session='' OR session=?)",
+                    (mid, session),
+                ).fetchone()
+                raw_saved = (json.loads(original['handoff']).get('prompt') if original['handoff'] else original['submitted_prompt']) if original else ''
+                saved = raw_saved or ''
                 if _ENVELOPE.findall(saved) != envelopes:
                     return 0
             cur = db.execute("""UPDATE messages SET state='received_modified',session=?,
