@@ -105,10 +105,25 @@ PENDING_TIMEOUT_SEC = 120
 # 劫持 tb24 七只 bot 6.5 小时（一个飞书应用只允许一条长连接，谁先连谁得）。
 # 现在没名册 = `load_bots()` 直接报错停住，见那里的说明。
 
-# 飞书国内端点直连绕代理
 for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
     os.environ.pop(_k, None)
-os.environ.setdefault("NO_PROXY", "feishu.cn,larkoffice.com")
+
+
+def _ensure_no_proxy(*domains):
+    keys = ("NO_PROXY",) if os.name == "nt" else ("NO_PROXY", "no_proxy")
+    for key in keys:
+        if key != "NO_PROXY" and key not in os.environ:
+            continue
+        existing = [part.strip() for part in os.environ.get(key, "").split(",") if part.strip()]
+        lowered = {part.lower() for part in existing}
+        for domain in domains:
+            if domain.lower() not in lowered:
+                existing.append(domain)
+                lowered.add(domain.lower())
+        os.environ[key] = ",".join(existing)
+
+
+_ensure_no_proxy("feishu.cn", "larkoffice.com")
 
 sys.path.insert(0, str(Path(__file__).parent))
 from jsonl_reply_extract import extract  # noqa: E402  (find_ask_picker 退役·答题侧改结构化 bridge-picker 状态·ARCH-101 §2.10)
@@ -3498,6 +3513,9 @@ def _rest_item_to_ws_payload(item, dm_chat_id):
     return {"event_id": f"catchup:{mid}", "message": message, "sender": ws_sender}
 
 
+STARTUP_CATCHUP_WINDOW_SEC = 180.0
+
+
 def _catchup_missed_owner_dm(
     bot,
     durable_inbox,
@@ -3509,6 +3527,8 @@ def _catchup_missed_owner_dm(
     wake_fn=None,
     fetch_fn=None,
     dm_chat_id=None,
+    label="断连补拉",
+    skip_replied_when_empty=False,
 ):
     bname = bot["name"]
     sd = Path(state_dir) if state_dir is not None else STATE_DIR
@@ -3528,6 +3548,18 @@ def _catchup_missed_owner_dm(
             for r in bridge_inbound.read_records(sd, bname)
             if r.get("message_id")
         }
+        latest_app_ms = None
+        if skip_replied_when_empty and not inbound_ids and not durable_inbox.counts():
+            app_times = []
+            for item in items:
+                if not isinstance(item, dict) or item.get("deleted") is True:
+                    continue
+                if (item.get("sender") or {}).get("sender_type") == "app":
+                    raw_ct = str(item.get("create_time") or "").strip()
+                    if raw_ct.isdigit():
+                        app_times.append(int(raw_ct))
+            if app_times:
+                latest_app_ms = max(app_times)
         start_ms = int(window_start * 1000)
         end_ms = int(window_end * 1000)
         queued = 0
@@ -3544,6 +3576,9 @@ def _catchup_missed_owner_dm(
                 ct_ms = int(ct_raw)
                 if ct_ms < start_ms or ct_ms > end_ms:
                     continue
+                if latest_app_ms is not None and ct_ms <= latest_app_ms:
+                    seen.add(mid)
+                    continue
             if mid in seen or mid in inbound_ids or durable_inbox.get(mid) is not None:
                 seen.add(mid)
                 continue
@@ -3551,12 +3586,12 @@ def _catchup_missed_owner_dm(
             seen.add(mid)
             if inserted:
                 queued += 1
-                blog(bname, f"📥 断连补拉漏收私聊 [{mid[-6:]}] → 已入队待处理与点赞")
+                blog(bname, f"📥 {label}漏收私聊 [{mid[-6:]}] → 已入队待处理与点赞")
         if queued > 0 and callable(wake_fn):
             wake_fn()
         return queued
     except Exception as exc:  # noqa: BLE001
-        blog(bname, f"⚠️ 断连补拉私聊失败：{type(exc).__name__}: {str(exc)[:160]}")
+        blog(bname, f"⚠️ {label}私聊失败：{type(exc).__name__}: {str(exc)[:160]}")
         return 0
 
 
@@ -4113,7 +4148,13 @@ def _run_bot(bot_name=None):
 
     try:
         import asyncio
-        from bridge_inbox_channel import DurableFeishuChannel
+        from bridge_inbox_channel import (
+            DurableFeishuChannel,
+            identity_cache_path,
+            install_fast_ssl_cafile_loader,
+        )
+        from lark_channel import TransportConfig
+        install_fast_ssl_cafile_loader()
     except ImportError:
         print("❌ 缺依赖: pip install lark-channel-sdk", file=sys.stderr)
         sys.exit(2)
@@ -5503,11 +5544,21 @@ def _run_bot(bot_name=None):
                     raise  # durable consumer retains preparation / submission state
         return on_message
 
-    # The durable per-bot consumer owns ordering and replay. The SDK supplies
-    # event decoding, policy evaluation and normalization, without RAM batching.
     ch = DurableFeishuChannel(
-        inbox=durable_inbox, allow_dm=lambda sender: is_allowed(bot, sender),
-        app_id=bot["app_id"], app_secret=bot["app_secret"],
+        inbox=durable_inbox,
+        allow_dm=lambda sender: is_allowed(bot, sender),
+        app_id=bot["app_id"],
+        app_secret=bot["app_secret"],
+        bot_name=bot["name"],
+        identity_cache_path=identity_cache_path(STATE_DIR, bot["name"]),
+        transport=TransportConfig(
+            kind="ws",
+            auto_reconnect=True,
+            trust_env_proxy=False,
+            http_timeout_seconds=15.0,
+            handshake_timeout_seconds=15.0,
+        ),
+        on_status=lambda msg: blog(bot["name"], msg),
     )
     inbound_handler = make_handler(bot, ch)
 
@@ -5844,6 +5895,23 @@ def _run_bot(bot_name=None):
         asyncio.create_task(_recover_close_cards())
         control.publish('ready', inbox=durable_inbox.counts())
         blog(bname, '持久收件已就绪：落盘后确认接收；stop 立即生效，未完成的待办重启后续接。')
+        connected_at = time.time()
+        startup_catchup_task = asyncio.create_task(
+            asyncio.to_thread(
+                _catchup_missed_owner_dm,
+                bot,
+                durable_inbox,
+                max(0.0, connected_at - STARTUP_CATCHUP_WINDOW_SEC),
+                connected_at,
+                state_dir=STATE_DIR,
+                seen_ids=catchup_seen_ids,
+                wake_fn=lambda: (not loop.is_closed()) and loop.call_soon_threadsafe(wake.set),
+                label="启动补拉",
+                skip_replied_when_empty=True,
+            )
+        )
+        _BACKGROUND.add(startup_catchup_task)
+        startup_catchup_task.add_done_callback(_BACKGROUND.discard)
         surface_alert_at = {}
         async def _dispatch(payload, received):
             control.publish('handling', message_id=payload['message']['message_id'])
@@ -5957,6 +6025,47 @@ def cmd_start(bot_filter=None, *, only_missing=False):
         return _start_locked(bot_filter, only_missing=only_missing)
 
 
+FLEET_NET_WAIT_SEC = 15.0
+BOOT_WAVE_CONCURRENCY = 3
+BOOT_WAVE_WAIT_SEC = 5.0
+BOOT_LAUNCH_STAGGER_SEC = 0.15
+BOOT_OFFLINE_STAGGER_SEC = 0.3
+
+
+def _wait_fleet_feishu_ready(
+    max_wait=FLEET_NET_WAIT_SEC,
+    *,
+    probe=None,
+    sleep_fn=time.sleep,
+    clock=time.monotonic,
+):
+    if probe is None:
+        from bridge_inbox_channel import probe_feishu_endpoint
+        probe = probe_feishu_endpoint
+    if probe():
+        return True
+    deadline = clock() + max(0.0, float(max_wait))
+    print(f"⏳ 等待飞书网络就绪（最多 {int(max_wait)}s）…", flush=True)
+    while clock() < deadline:
+        sleep_fn(min(1.0, max(0.05, deadline - clock())))
+        if probe():
+            print("✅ 飞书网络已就绪，开始分波启动各 bot。", flush=True)
+            return True
+    print("⏳ 飞书暂不可达，继续后台拉起各 bot 自动等待连接。", flush=True)
+    return False
+
+
+def _is_bridge_ready(name, pid):
+    state = bridge_control.read_state(bridge_control.control_path(STATE_DIR, pid))
+    return (
+        bridge_process.ready_pid("bridge:" + name) == pid
+        and state.get("pid") == pid
+        and state.get("bot") == name
+        and state.get("contract") == bridge_control.CONTRACT
+        and state.get("state") in ("ready", "handling")
+    )
+
+
 def _start_locked(bot_filter=None, *, only_missing=False):
     """为每个 bot 各起一个脱离终端的后台进程 run --bot <name>（各自日志 · 各自单实例锁）。
     Windows 管理服务创建常驻进程，使关闭调用者的 Wmux 工作区不会终止桥和守护进程。
@@ -5967,8 +6076,6 @@ def _start_locked(bot_filter=None, *, only_missing=False):
         if not bots:
             print(f"❌ bridge-bots.json 里没有名为 '{bot_filter}' 的 bot", file=sys.stderr)
             sys.exit(2)
-    # Observe the whole fleet before any mutation. A watchdog left running while
-    # bots are replaced can revive a just-stopped bot in the middle of start.
     rows = bridge_process.require_known(bridge_process.query_processes(_PIDS_QUERY_TIMEOUTS))
     if only_missing:
         bots = [b for b in bots if not bridge_process.select_pids(rows, Path(__file__), b['name'])]
@@ -5985,10 +6092,6 @@ def _start_locked(bot_filter=None, *, only_missing=False):
     started = []
     children = []
     total = len(bots)
-    # 逐个起、逐行打：常驻服务在后台启动，调用方需要看到每个 bot 的启动进度。
-    # 34 个 bot 要起约 17 秒，一次性在末尾打一大串 = 这十几秒主人不知道有没有在动、卡在谁身上。
-    # 每起一个就 flush 一行（序号/名字/PID），把「正在发生」变成看得见的。flush=True 不能省：
-    # stdout 被管道接走时是块缓冲，不 flush 仍会攒到最后一次性吐，等于没改。
     try:
         for name, ids in guardians:
             _kill(ids)
@@ -5999,21 +6102,33 @@ def _start_locked(bot_filter=None, *, only_missing=False):
             print(f"  已确认旧 bot 退出：{pids}", flush=True)
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         script = str(Path(__file__).resolve())
+        network_ready = _wait_fleet_feishu_ready() if total > 1 else True
         print(f"⏳ 正在启动 {total} 个 bot（各自脱离终端·关终端不死）…", flush=True)
+        in_flight = []
         for i, b in enumerate(bots, 1):
+            if total > 1 and network_ready:
+                while len(in_flight) >= BOOT_WAVE_CONCURRENCY:
+                    now_mono = time.monotonic()
+                    in_flight = [
+                        (nm0, pid0, t0)
+                        for nm0, pid0, t0 in in_flight
+                        if bridge_process.process_alive(pid0)
+                        and not _is_bridge_ready(nm0, pid0)
+                        and (now_mono - t0) < BOOT_WAVE_WAIT_SEC
+                    ]
+                    if len(in_flight) >= BOOT_WAVE_CONCURRENCY:
+                        time.sleep(0.1)
             nm = b["name"]
-            # append 模式：保留历史（旧版 "w" 每次 start 截断 → 出问题无从复盘 · 2026-06-15 修）
             with open(LOG_DIR / f"bridge-{nm}.log", "a", encoding="utf-8") as logf:
                 logf.write(f"\n========== restart {time.strftime('%Y-%m-%d %H:%M:%S')} ==========\n")
             pid = bridge_process.launch_service(script, PROJECT, '--bot', nm)
             started.append(nm)
             children.append((nm, pid))
+            in_flight.append((nm, pid, time.monotonic()))
             print(f"  [{i:>2}/{total}] ✅ {nm:<26} pid={pid}", flush=True)
             if i < total:
-                time.sleep(0.5)  # 错开起，给各自 _ensure 单实例锁一点余地（最后一个不用再等）
+                time.sleep(BOOT_LAUNCH_STAGGER_SEC if network_ready else BOOT_OFFLINE_STAGGER_SEC)
     finally:
-        # Recover the watchdog even when Ctrl+C or a spawn error interrupts the
-        # stop/start sequence. Readiness waits happen only after both guardians.
         if not bot_filter or only_missing:
             _here = Path(__file__).resolve().parent
             for _name, _hint in (("bridge_watchdog.py", "看门狗"), ("bridge_cron.py", "cron 守护进程")):
@@ -6033,16 +6148,11 @@ def _start_locked(bot_filter=None, *, only_missing=False):
                 problems.append(f'{name} 启动失败，进程已退出，请看桥日志')
                 children.remove((name, pid))
                 continue
-            state = bridge_control.read_state(bridge_control.control_path(STATE_DIR, pid))
-            if (bridge_process.ready_pid('bridge:' + name) == pid
-                    and state.get('pid') == pid and state.get('bot') == name
-                    and state.get('contract') == bridge_control.CONTRACT
-                    and state.get('state') in ('ready', 'handling')):
+            if _is_bridge_ready(name, pid):
                 children.remove((name, pid))
         if not children:
             break
         if time.monotonic() >= deadline:
-            # 进程在跑、只是还没连上飞书（断网时 SDK 会一直重连）：不当失败，照常拉起看门狗和 cron。
             print(f"⏳ 还没连上飞书，进程在自动重连：{[name for name, _ in children]}", flush=True)
             break
         if time.monotonic() >= next_report:
