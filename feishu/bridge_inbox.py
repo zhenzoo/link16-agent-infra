@@ -49,6 +49,39 @@ def _receipt_mid(envelope, bot):
         return fields.get('mid')
 
 
+def _cron_mid_candidates(mid):
+    text = str(mid or '')
+    if not text:
+        return ()
+    candidates = [text]
+    if text.startswith('cron:'):
+        spaced = re.sub(r'(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})$', r'\1 \2', text)
+        if spaced != text:
+            candidates.append(spaced)
+        iso_t = re.sub(r'(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})$', r'\1T\2', text)
+        if iso_t != text and iso_t not in candidates:
+            candidates.append(iso_t)
+    return tuple(candidates)
+
+
+def _saved_row_prompt(row):
+    if not row:
+        return ''
+    if row['handoff']:
+        try:
+            return json.loads(row['handoff']).get('prompt') or ''
+        except (ValueError, TypeError):
+            pass
+    if row['submitted_prompt']:
+        return row['submitted_prompt'] or ''
+    if str(row['id'] or '').startswith('cron:') and row['payload']:
+        try:
+            return json.loads(row['payload']).get('prompt') or ''
+        except (ValueError, TypeError):
+            pass
+    return ''
+
+
 def quoted_draft_matches(saved, shown, bot, mid, *, screen=False):
     """Recognize the Windows editor continuing an existing Markdown quote.
 
@@ -116,14 +149,18 @@ def _batch_receipts(db, text, bot, session):
         mid = _receipt_mid(text[start:end], bot)
         if not mid or mid in rows:
             return []
-        row = db.execute("""SELECT id, digest, state, received_digest, handoff, submitted_prompt FROM messages
-            WHERE id=? AND (session IS NULL OR session='' OR session=?)
-            AND (handoff IS NOT NULL OR submitted_prompt IS NOT NULL)
-            AND state IN ('submitting','awaiting_confirmation','uncertain','received_modified','done')""",
-            (mid, session)).fetchone()
-        if not row:
+        mid_candidates = _cron_mid_candidates(mid)
+        if not mid_candidates:
             return []
-        raw_saved = json.loads(row['handoff']).get('prompt') if row['handoff'] else row['submitted_prompt']
+        placeholders = ','.join('?' for _ in mid_candidates)
+        row = db.execute(f"""SELECT id, digest, state, received_digest, handoff, submitted_prompt, payload FROM messages
+            WHERE id IN ({placeholders}) AND (session IS NULL OR session='' OR session=?)
+            AND (handoff IS NOT NULL OR submitted_prompt IS NOT NULL OR (id LIKE 'cron:%' AND payload IS NOT NULL))
+            AND state IN ('submitting','awaiting_confirmation','uncertain','received_modified','done')""",
+            (*mid_candidates, session)).fetchone()
+        if not row or row['id'] in rows:
+            return []
+        raw_saved = _saved_row_prompt(row)
         saved = _normalized_prompt(raw_saved or '')
         if not saved or prompt_digest(saved) != row['digest']:
             return []
@@ -138,7 +175,7 @@ def _batch_receipts(db, text, bot, session):
             part = text[first + 1:end]
             if not quoted_draft_matches(saved, part, bot, mid):
                 return []
-        rows[mid] = (row, prompt_digest(part))
+        rows[row['id']] = (row, prompt_digest(part))
         end -= len(part)
         if end:
             if end == 1 or text[end - 1] != '\n':
@@ -572,7 +609,7 @@ class Inbox:
             return True
 
     def due_update(self, mid, *, error=None, delay=0, phase=None, notice=None, failed=False, launch=None,
-                   pending_notice=None, session_reset=False, context_cleared=False):
+                   pending_notice=None, session_reset=False, context_cleared=False, queue=None):
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
@@ -587,15 +624,20 @@ class Inbox:
                 context['pending_notice'] = pending_notice
             if launch is not None:
                 context['launch'] = launch
+            if queue is not None:
+                context['queue'] = queue
             if session_reset:
                 context['session_reset'] = True
             if context_cleared:
                 context['context_cleared'] = True
-            # Unknown submitted input must remain eligible for a late native receipt.
             state = 'failed' if failed and row['state'] == 'scheduled' else row['state']
+            keep_retry = (
+                pending_notice is not None
+                or (queue is not None and delay == 0 and error is None and phase is None and not failed)
+            )
             db.execute('UPDATE messages SET schedule=?,error=?,retry_at=?,state=?,updated=? WHERE id=?',
                        (json.dumps(context, ensure_ascii=False), str(error or row['error'] or '')[:300],
-                        row['retry_at'] if pending_notice is not None else time.time() + delay,
+                        row['retry_at'] if keep_retry else time.time() + delay,
                         state, time.time(), mid))
 
     def confirm(self, prompt, session=None, receipt=None):
@@ -645,20 +687,21 @@ class Inbox:
                     count += 1
                 if batch:
                     return count
+            mid_candidates = _cron_mid_candidates(mid)
+            placeholders = ','.join('?' for _ in mid_candidates)
             if len(envelopes) > 1:
                 original = db.execute(
-                    "SELECT handoff, submitted_prompt FROM messages WHERE id=? AND (session IS NULL OR session='' OR session=?)",
-                    (mid, session),
+                    f"SELECT id, handoff, submitted_prompt, payload FROM messages WHERE id IN ({placeholders}) AND (session IS NULL OR session='' OR session=?)",
+                    (*mid_candidates, session),
                 ).fetchone()
-                raw_saved = (json.loads(original['handoff']).get('prompt') if original['handoff'] else original['submitted_prompt']) if original else ''
-                saved = raw_saved or ''
+                saved = _saved_row_prompt(original)
                 if _ENVELOPE.findall(saved) != envelopes:
                     return 0
-            cur = db.execute("""UPDATE messages SET state='received_modified',session=?,
-                received_digest=?,receipt=?,updated=? WHERE id=? AND digest IS NOT NULL
+            cur = db.execute(f"""UPDATE messages SET state='received_modified',session=?,
+                received_digest=?,receipt=?,updated=? WHERE id IN ({placeholders}) AND digest IS NOT NULL
                 AND (session IS NULL OR session=?)
                 AND state IN ('submitting','awaiting_confirmation','uncertain')""",
-                (session, observed, proof, time.time(), mid, session))
+                (session, observed, proof, time.time(), *mid_candidates, session))
             return cur.rowcount
 
     def finish(self, mid):
@@ -727,6 +770,50 @@ class Inbox:
             return [dict(row) for row in db.execute("""SELECT id,session,received,updated
                 FROM messages WHERE state IN ('submitting','awaiting_confirmation','uncertain')
                 AND digest IS NOT NULL ORDER BY seq DESC""")]
+
+    def queue_position(self, mid):
+        with self.connect() as db:
+            ids = [
+                r['id'] for r in db.execute(
+                    "SELECT id FROM messages WHERE state IN ('queued','processing','submitting','awaiting_confirmation','uncertain','scheduled') ORDER BY seq"
+                ).fetchall()
+            ]
+        if mid in ids:
+            idx = ids.index(mid)
+            return {'queue_position': idx + 1, 'queued_ahead': idx, 'pending_total': len(ids)}
+        return {'queue_position': len(ids) + 1 if ids else 1, 'queued_ahead': len(ids), 'pending_total': len(ids)}
+
+    def pending_queue(self):
+        with self.connect() as db:
+            rows = [
+                dict(r) for r in db.execute(
+                    "SELECT id, state, session, received, updated, attempts, error, schedule, handoff "
+                    "FROM messages WHERE state IN ('queued','processing','submitting','awaiting_confirmation','uncertain','scheduled') ORDER BY seq"
+                ).fetchall()
+            ]
+        out = []
+        total = len(rows)
+        for idx, row in enumerate(rows):
+            sched = json.loads(row['schedule']) if row.get('schedule') else {}
+            handoff = json.loads(row['handoff']) if row.get('handoff') else {}
+            out.append({
+                'id': row['id'],
+                'kind': 'cron' if str(row['id'] or '').startswith('cron:') else 'message',
+                'state': row['state'],
+                'queue_position': idx + 1,
+                'queued_ahead': idx,
+                'pending_total': total,
+                'attempts': int(row.get('attempts') or 0),
+                'received': row['received'],
+                'updated': row['updated'],
+                'error': row.get('error') or '',
+                'queue': sched.get('queue') or {},
+                'job_name': (sched.get('job') or {}).get('name'),
+                'stamp': sched.get('stamp'),
+                'enter_at': handoff.get('enter_at'),
+                'queue_key_at': handoff.get('queue_key_at'),
+            })
+        return out
 
 def confirm_prompt(state_dir, bot, prompt, session=None, receipt=None):
     # Ordinary terminal submissions must not create empty per-bot databases.

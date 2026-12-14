@@ -436,17 +436,29 @@ def fire(job, dry_run=False):
     except Exception:                                  # noqa: BLE001 — 记账失败不致命
         pass
     try:
-        busy = fb.wmux_session.pty_agent_status(pty)   # 观测：忙也照注入（TUI 会排队），只记一笔
-    except Exception:                                  # noqa: BLE001
+        busy = fb.wmux_session.pty_agent_status(pty)
+    except Exception:
         busy = None
     try:
+        activity = fb.bridge_activity.read_activity(fb.STATE_DIR, bot)
+    except Exception:
+        activity = None
+    try:
         if _deliver(fb, bot, job, pty, ws, marker) is False:
+            if job.get('_due_id'):
+                cron_due.record_queue_state(
+                    fb, bot, job['_due_id'], submitted=False, activity=activity, pty_status=busy, ws=ws, pty=pty,
+                )
             log(f"fire[{name}] 注入未确认提交：prompt 仍卡在输入框")
             return False
-    except Exception as e:                             # noqa: BLE001
+    except Exception as e:
         cron_due.error(fb, bot, job, e)
         log(f"fire[{name}] 注入失败：{e!r}")
         return False
+    if job.get('_due_id'):
+        cron_due.record_queue_state(
+            fb, bot, job['_due_id'], submitted=True, activity=activity, pty_status=busy, ws=ws, pty=pty,
+        )
     log(f"fire[{name}] → {bot_name} pty={pty} created={created} agentStatus={busy} OK")
     return True
 
@@ -514,6 +526,41 @@ def cmd_stop():
 
 def _last_registered(lastfire, job):
     return lastfire.get(f"{job.get('bot')}:{job.get('name')}", lastfire.get(job.get('name'), '—'))
+
+
+def queue_entries(bot_filter=None):
+    import feishu_bridge as fb
+    bots = [b for b in fb.load_bots() if not bot_filter or b.get('name') == bot_filter]
+    items = []
+    for bot in bots:
+        inbox = cron_due.Inbox(fb.STATE_DIR, bot['name'])
+        for row in inbox.due_rows():
+            items.append(cron_due.queue_snapshot(fb, bot, inbox, row))
+    return items
+
+
+def cmd_queue(bot_filter=None, as_json=False):
+    items = queue_entries(bot_filter=bot_filter)
+    if as_json:
+        print(json.dumps(items, ensure_ascii=False, indent=2))
+        return
+    if not items:
+        print("（当前无排队中的定时任务）")
+        return
+    for item in items:
+        state_label = {
+            'queued_in_busy_window': '窗口忙碌·已发过去排队中',
+            'waiting_idle_window': '窗口忙碌·待空闲后自动发送',
+            'submitted_to_window': '已发到窗口·等待执行',
+            'retrying_delivery': '已保存·自动重试投递中',
+            'stopped': '已停止自动投递',
+        }.get(item['status'], item['status'])
+        detail = f"（{item['activity_detail']}）" if item.get('activity_detail') else ''
+        print(
+            f"  [{item['bot']}/{item['runtime']}] {item['job_name']} ({item['stamp']}) "
+            f"状态={state_label}{detail} 队列第{item['queue_position']}/{item['pending_total']}位 "
+            f"submitted={item['submitted']} busy={item['window_busy']}"
+        )
 
 
 def cmd_status():
@@ -982,6 +1029,8 @@ def main():
         cmd_stop()
     elif cmd == "status":
         cmd_status()
+    elif cmd == "queue":
+        cmd_queue(_opt("--bot"), as_json="--json" in argv)
     elif cmd == "board":
         cmd_board()
     elif cmd in ("menu", "ui", "tui"):

@@ -255,7 +255,9 @@ def confirm(fb, bot, job, row, *, timeout=WAIT_SEC):
         raise RuntimeError('定时指令已变化或待交原文缺失；不补交')
     ws, pty = context['workspace_id'], context['pty']
     deadline = time.monotonic() + timeout
-    reason = '尚未取得原生接收回执'
+    reason = '消息已提交，等待会话开始处理'
+    last_activity = None
+    last_compacting = False
     while True:
         with injection_lock(fb.STATE_DIR, 'tui-inject', ws):
             current = inbox.get(row['id'])
@@ -267,11 +269,10 @@ def confirm(fb, bot, job, row, *, timeout=WAIT_SEC):
                 raise RuntimeError(f"定时投递已{current['state']}，不补交")
             _binding(fb, bot, ws, pty, row['session'])
             activity = fb.bridge_activity.read_activity(fb.STATE_DIR, bot)
+            last_activity = activity
             state = activity.get('state')
             if state in ('idle', 'active') and current['attempts'] < MAX_SUBMITS:
                 screen = fb.read_screen(pty, None)
-                # /close, /account, cancellation or a native receipt may arrive
-                # while the screen RPC is in flight. Revalidate before any key.
                 current = inbox.get(row['id'])
                 if accepted(current):
                     return True
@@ -280,33 +281,47 @@ def confirm(fb, bot, job, row, *, timeout=WAIT_SEC):
                 _binding(fb, bot, ws, pty, row['session'])
                 turn_recovery.require_open(fb, bot, job)
                 if is_compacting(screen):
+                    last_compacting = True
                     reason = 'compacting context'
                 elif (current.get('retry_safe') and empty_composer(screen)
                         and time.time() >= current.get('retry_at', 0)):
                     if accepted(inbox.get(row['id'])):
                         return True
                     _paste(fb, bot, inbox, current, pty, ws, marker, job=job)
-                    reason = '已按驱动未提交证明重新投递，等待原生接收回执'
+                    reason = '已按驱动未提交证明重新投递，等待会话开始处理'
                 elif draft_matches(screen, marker):
-                    # A hook can land while querying the native state/screen.
                     if accepted(inbox.get(row['id'])):
                         return True
                     if inbox.scheduled_attempt(row['id']):
                         fb.wmux('enter', pty, '--allow-ws', ws)
-                    reason = '已补交原草稿，等待原生接收回执'
+                    reason = '已补交原草稿，等待会话开始处理'
                 else:
                     reason = ('驱动已证未提交，等待可读空输入框及重试间隔；不绕过窗口保护'
                               if current.get('retry_safe') else
                               '未确认输入框含完整原草稿；不重贴、不冒称接收')
-            elif activity.get('state') != 'idle':
-                reason = '原生会话忙或状态未知，等待接收回执，不重复提交'
+            elif state == 'active':
+                reason = '窗口正在执行上一个任务，消息已提交并排队中'
+            elif state == 'waiting':
+                reason = '窗口正在等待用户确认，消息已提交并排队中'
+            elif state != 'idle':
+                reason = '暂未确认窗口空闲，消息已提交并等待会话开始处理'
             else:
-                reason = '提交已达有界重试上限，仍缺原生接收回执'
+                reason = '提交已达有界重试上限，仍未进入执行'
         if time.monotonic() >= deadline:
             current = inbox.get(row['id'])
             if accepted(current):
                 return True
             inbox.scheduled_error(row['id'], reason)
+            if current and current.get('schedule'):
+                import cron_due
+                act = {'state': 'compacting', 'reason': 'compacting context'} if last_compacting else last_activity
+                cron_due.record_queue_state(
+                    fb, bot, row['id'],
+                    submitted=not bool(current.get('retry_safe')),
+                    activity=act,
+                    ws=ws,
+                    pty=pty,
+                )
             raise RuntimeError(reason)
         time.sleep(POLL_SEC)
 
@@ -323,6 +338,15 @@ def submit(fb, bot, job, ws, pty, marker):
         if row['attempts'] == 0:
             inbox = Inbox(fb.STATE_DIR, bot['name'])
             _paste(fb, bot, inbox, row, pty, ws, marker, job=job)
+            if row.get('schedule'):
+                import cron_due
+                try:
+                    act = fb.bridge_activity.read_activity(fb.STATE_DIR, bot)
+                except Exception:
+                    act = None
+                cron_due.record_queue_state(
+                    fb, bot, row['id'], submitted=True, activity=act, ws=ws, pty=pty,
+                )
     return confirm(fb, bot, job, row)
 
 
