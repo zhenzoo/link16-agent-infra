@@ -596,6 +596,7 @@ def clear_codex_thread(bot_name):
     agy = STATE_DIR / f"bridge-agy-session-{bot_name}.json"
     if agy.exists():
         bridge_injection.atomic_write_json(agy, {"closed": True})
+    turn_delivery_guard.clear_route(STATE_DIR, bot_name)
 
 
 def _startup_failure_file(bot_name):
