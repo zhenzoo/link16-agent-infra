@@ -366,8 +366,70 @@ def _recover_pending(jobs):
                     inbox.scheduled_error(row['id'], exc)
 
 
+def _is_session_refresh(job):
+    return str((job or {}).get("action") or "").strip().lower() == "session_refresh"
+
+
+def _run_session_refresh(job, dry_run=False):
+    name = job.get("name", "job")
+    bot_name = job.get("bot")
+    guard_cmd = str(job.get("clear_guard_cmd") or "").strip() or None
+    if not bot_name:
+        log(f"refresh[{name}] 跳过：缺 bot")
+        return False
+    if dry_run:
+        print(f"[dry-run] action=session_refresh job={name} → bot={bot_name} guard={guard_cmd or 'none'}")
+        return True
+    if _watchdog_waiting_for_short_limit(bot_name):
+        log(f"refresh[{name}] 跳过：{bot_name} 正在等短时额度恢复")
+        return False
+    try:
+        import feishu_bridge as fb
+        import quota_recovery
+        import session_clear
+        import turn_recovery
+    except Exception as e:
+        log(f"refresh[{name}] import 失败：{e!r}")
+        return False
+    bot = {b["name"]: b for b in fb.load_bots()}.get(bot_name)
+    if not bot:
+        log(f"refresh[{name}] 目标 bot '{bot_name}' 不在名册")
+        return False
+    if quota_recovery.blocked(fb.STATE_DIR, bot_name, fb.agent_runtime.profile_name(bot, required=True)):
+        log(f"refresh[{name}] 跳过：{bot_name} 周额度耗尽，不重启会话")
+        return False
+    if turn_recovery.blocked(fb, bot):
+        log(f"refresh[{name}] 跳过：{bot_name} 正在崩溃恢复中")
+        return False
+    try:
+        res = session_clear.refresh_session_context(
+            fb,
+            bot,
+            guard_cmd=guard_cmd,
+            create=True,
+            reason=f"cron:{name}",
+        )
+    except session_clear.ClearDeferredError as exc:
+        log(f"refresh[{name}] → {bot_name} 跳过本轮刷新：{exc}")
+        return False
+    except Exception as exc:
+        log(f"refresh[{name}] → {bot_name} 刷新失败：{exc!r}")
+        return False
+    flag = ((res.get("guard") or {}).get("flag") or "idle")
+    if res.get("refreshed"):
+        log(
+            f"refresh[{name}] → {bot_name} ({res.get('runtime')}) "
+            f"已关闭旧会话并冷启全新空会话 ws={res.get('workspace_id')} pty={res.get('pty')} flag={flag}"
+        )
+    else:
+        log(f"refresh[{name}] → {bot_name} ({res.get('runtime')}) {res.get('reason', '无需刷新')}")
+    return True
+
+
 def fire(job, dry_run=False):
     """把 job 的 prompt 注入 job['bot'] 的 Claude Code 会话。返回 True=已注入。"""
+    if _is_session_refresh(job):
+        return _run_session_refresh(job, dry_run=dry_run)
     name = job.get("name", "job")
     bot_name = job.get("bot")
     marker = _marker(job)
@@ -478,6 +540,11 @@ def _tick(lastfire):
             stamp = now.strftime('%Y-%m-%d %H:%M')
             key = f"{bot['name']}:{job['name']}"
             if not cron_match(job['cron'], now) or lastfire.get(key, lastfire.get(job['name'])) == stamp:
+                continue
+            if _is_session_refresh(job):
+                lastfire[key] = stamp
+                _save_lastfire(lastfire)
+                fire(job)
                 continue
             cron_due.Inbox(fb.STATE_DIR, bot['name']).due_register(
                 job, stamp, fb.agent_runtime.profile_name(bot, required=True),
@@ -625,7 +692,7 @@ def _require_roster_bot(bot):
         sys.exit(2)
 
 
-def cmd_add(bot, name, cron, prompt=None, sop=None, tz=None, desc=None):
+def cmd_add(bot, name, cron, prompt=None, sop=None, tz=None, desc=None, action=None, clear_guard_cmd=None):
     if yaml is None:
         print("❌ 没装 pyyaml，无法写 per-bot yaml（pip install pyyaml）", file=sys.stderr)
         sys.exit(2)
@@ -638,10 +705,11 @@ def cmd_add(bot, name, cron, prompt=None, sop=None, tz=None, desc=None):
     except ValueError as e:
         print(f"❌ cron 表达式非法：{e}", file=sys.stderr)
         sys.exit(2)
-    if not prompt and not sop:
-        print("❌ 要么 --prompt \"…\" 要么 --sop <仓内 SOP 路径>", file=sys.stderr)
+    is_refresh = str(action or "").strip().lower() == "session_refresh"
+    if not is_refresh and not prompt and not sop:
+        print("❌ 要么 --prompt \"…\" 要么 --sop <仓内 SOP 路径>（或 --action session_refresh）", file=sys.stderr)
         sys.exit(2)
-    if sop and not prompt:                             # 大脑在 agent 自己仓的 SOP·触发词只是把它引过去（闹钟 vs 大脑）
+    if sop and not prompt and not is_refresh:
         prompt = f"定时任务触发：请执行本仓 {sop} 里定义的流程（按其步骤走、产出按该 SOP 交付）。"
     jobs = _load_bot_file(bot)
     if any(j.get("name") == name for j in jobs):
@@ -650,7 +718,14 @@ def cmd_add(bot, name, cron, prompt=None, sop=None, tz=None, desc=None):
     job = {"name": name, "cron": cron, "tz": tz or DEFAULT_TZ, "enabled": True}
     if desc:
         job["desc"] = desc
-    job["prompt"] = prompt
+    if is_refresh:
+        job["action"] = "session_refresh"
+        if clear_guard_cmd:
+            job["clear_guard_cmd"] = clear_guard_cmd
+    else:
+        job["prompt"] = prompt
+        if clear_guard_cmd:
+            job["clear_guard_cmd"] = clear_guard_cmd
     jobs.append(job)
     _save_bot_file(bot, jobs)
     nxt = (next_fires(cron, tz or DEFAULT_TZ, 1) or ["—"])[0]
@@ -1045,7 +1120,8 @@ def main():
             sys.exit(2)
         if cmd == "add":
             cmd_add(bot, name, _opt("--cron"), prompt=_opt("--prompt"), sop=_opt("--sop"),
-                    tz=_opt("--tz"), desc=_opt("--desc"))
+                    tz=_opt("--tz"), desc=_opt("--desc"), action=_opt("--action"),
+                    clear_guard_cmd=_opt("--clear-guard-cmd"))
         elif cmd == "rm":
             cmd_rm(bot, name)
         else:

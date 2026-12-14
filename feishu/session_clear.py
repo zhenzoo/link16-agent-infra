@@ -144,15 +144,159 @@ def _kimi_session_id(state_dir: Path, bot_name: str):
         return None
 
 
-def _clear_agy_local_state(state_dir: Path, bot_name: str, reason: str):
+def _clear_agy_local_state(state_dir: Path, bot_name: str, reason: str, *, keep_closed_tombstone: bool = False):
     agy_auto_continue.clear(state_dir, bot_name, reason=reason)
-    for fname in (f"bridge-agy-session-{bot_name}.json", f"bridge-agy-stop-cursor-{bot_name}.json"):
+    names = (f"bridge-agy-stop-cursor-{bot_name}.json",) if keep_closed_tombstone else (
+        f"bridge-agy-session-{bot_name}.json",
+        f"bridge-agy-stop-cursor-{bot_name}.json",
+    )
+    for fname in names:
         target = Path(state_dir) / fname
         try:
             if target.is_file():
                 target.unlink()
         except OSError:
             pass
+
+
+def _is_fresh_empty_session(state_dir: Path, bot_name: str, runtime: str, rec: dict) -> bool:
+    if runtime == "agy":
+        sess_path = Path(state_dir) / f"bridge-agy-session-{bot_name}.json"
+        if not sess_path.is_file():
+            return True
+        try:
+            data = json.loads(sess_path.read_text(encoding="utf-8"))
+            return isinstance(data, dict) and data.get("closed") is True
+        except (OSError, ValueError):
+            return False
+    if runtime == "kimi":
+        sess_path = Path(state_dir) / f"bridge-kimi-thread-{bot_name}.json"
+        if not sess_path.is_file():
+            return True
+        try:
+            data = json.loads(sess_path.read_text(encoding="utf-8"))
+            return isinstance(data, dict) and data.get("closed") is True
+        except (OSError, ValueError):
+            return False
+    return False
+
+
+def refresh_session_context(
+    fb,
+    bot,
+    *,
+    guard_cmd=None,
+    guard_timeout: int = 30,
+    create: bool = True,
+    reason: str = "cron:session_refresh",
+    check_inbox_blockers: bool = True,
+) -> dict:
+    bot_name = bot["name"]
+    runtime = fb.agent_runtime.runtime_name(bot)
+    state_dir = Path(fb.STATE_DIR)
+
+    with fb.bridge_injection.injection_lock(state_dir, "ensure-session", bot_name, timeout=2):
+        ws, pty, rec = _live_binding(fb, bot_name)
+        if rec.get("pending_launch"):
+            raise ClearDeferredError("会话仍在启动中，跳过本轮刷新")
+        expected_profile = fb.agent_runtime.profile_name(bot, required=True)
+        if ws and pty and rec.get("profile") and rec.get("profile") != expected_profile:
+            raise ClearDeferredError("会话账号绑定与当前配置不一致，跳过本轮刷新")
+
+        before_thread = _codex_thread_id(fb, bot)
+        if check_inbox_blockers:
+            inbox = Inbox(state_dir, bot_name)
+            if inbox.has_session_reset_blockers(before_thread):
+                raise ClearDeferredError("当前会话有待处理或尚未确认的消息，跳过本轮刷新")
+        if fb.bridge_outbox.picker_load(str(state_dir), bot_name):
+            raise ClearDeferredError("当前会话正在等待用户选择，跳过本轮刷新")
+        route = turn_delivery_guard.read_route(state_dir, bot_name)
+        if isinstance(route, dict) and route.get("active"):
+            raise ClearDeferredError("当前回合路由仍处于活跃状态，跳过本轮刷新")
+
+        if ws and pty:
+            if _is_fresh_empty_session(state_dir, bot_name, runtime, rec):
+                return {
+                    "ok": True,
+                    "refreshed": False,
+                    "status": "already_fresh",
+                    "bot": bot_name,
+                    "runtime": runtime,
+                    "workspace_id": ws,
+                    "pty": pty,
+                    "reason": "当前已是全新空会话，无需重复重启",
+                }
+            activity = fb.bridge_activity.read_activity(state_dir, bot) or {}
+            if activity.get("state") != "idle":
+                raise ClearDeferredError(
+                    f"当前会话尚未确认空闲：{activity.get('reason') or activity.get('state') or 'unknown'}"
+                )
+
+        guard_result = None
+        if guard_cmd:
+            cwd = rec.get("cwd") or bot.get("cwd")
+            if not cwd and hasattr(fb, "default_cwd"):
+                cwd = fb.default_cwd(bot)
+            guard_result = run_clear_guard(guard_cmd, cwd=cwd, timeout=guard_timeout)
+
+        codex_processes = {}
+        if runtime == "codex" and ws:
+            native = fb._codex_startup_record(bot) if hasattr(fb, "_codex_startup_record") else {}
+            if isinstance(native, dict) and native.get("worker_pid"):
+                rows = fb.kimi_process.inventory()
+                pids = {native.get(k) for k in ("worker_pid", "observer_pid", "tui_pid") if native.get(k)}
+                codex_processes = fb.kimi_process.descendants(rows, {r["pid"]: r for r in rows if r["pid"] in pids})
+
+        close_result = fb._close_session_unlocked(bot)
+        if codex_processes:
+            deadline = time.monotonic() + 15.0
+            while any(
+                codex_processes.get(r["pid"], {}).get("birth") == r["birth"]
+                for r in fb.kimi_process.inventory()
+                if r["pid"] in codex_processes
+            ):
+                if time.monotonic() >= deadline:
+                    raise ClearDeferredError("旧 Codex 进程尚未退出，暂停新建会话")
+                time.sleep(0.25)
+
+        if hasattr(fb, "_merge_session"):
+            fb._merge_session(bot_name, {
+                "workspace_id": None,
+                "pty": None,
+                "jsonl": None,
+                "daemon_fp": None,
+                "pending_launch": None,
+                "runtime_processes": None,
+            })
+        else:
+            fb.clear_session(bot_name)
+        fb.clear_codex_thread(bot_name)
+        fb.bridge_outbox.pending_clear(str(state_dir), bot_name)
+        fb.session_work.clear(bot_name, state_dir)
+        turn_delivery_guard.clear_route(state_dir, bot_name)
+        if runtime == "agy":
+            _clear_agy_local_state(state_dir, bot_name, reason, keep_closed_tombstone=True)
+
+        new_ws = None
+        new_pty = None
+        created = False
+        if create:
+            new_ws, new_pty, created, _ = fb._ensure_session_unlocked(bot)
+
+    return {
+        "ok": True,
+        "refreshed": True,
+        "status": "refreshed",
+        "bot": bot_name,
+        "runtime": runtime,
+        "had_session": bool(close_result.get("had_session")),
+        "old_workspace_id": ws,
+        "old_pty": pty,
+        "workspace_id": new_ws,
+        "pty": new_pty,
+        "created": bool(created),
+        "guard": guard_result,
+    }
 
 
 def clear_session_context(
@@ -269,6 +413,7 @@ def main():
     parser.add_argument("--guard-timeout", type=int, default=30)
     parser.add_argument("--allow-busy", action="store_true")
     parser.add_argument("--wait-timeout", type=float, default=10.0)
+    parser.add_argument("--refresh", action="store_true", help="关闭旧会话并冷启全新空会话（/close + /new，不注入 prompt）")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
@@ -278,21 +423,36 @@ def main():
     if not bot:
         raise SystemExit(f"未在本机名册找到 bot：{args.bot}")
     try:
-        res = clear_session_context(
-            fb,
-            bot,
-            require_idle=not args.allow_busy,
-            guard_cmd=args.guard_cmd,
-            guard_timeout=args.guard_timeout,
-            wait_timeout=args.wait_timeout,
-            reason="cli:/clear",
-        )
+        if args.refresh:
+            res = refresh_session_context(
+                fb,
+                bot,
+                guard_cmd=args.guard_cmd,
+                guard_timeout=args.guard_timeout,
+                create=True,
+                reason="cli:session_refresh",
+            )
+        else:
+            res = clear_session_context(
+                fb,
+                bot,
+                require_idle=not args.allow_busy,
+                guard_cmd=args.guard_cmd,
+                guard_timeout=args.guard_timeout,
+                wait_timeout=args.wait_timeout,
+                reason="cli:/clear",
+            )
     except ClearDeferredError as exc:
-        out = {"ok": False, "cleared": False, "deferred": True, "bot": args.bot, "reason": str(exc)}
+        out = {"ok": False, "cleared": False, "refreshed": False, "deferred": True, "bot": args.bot, "reason": str(exc)}
         print(json.dumps(out, ensure_ascii=False) if args.json else f"⏳ {out['reason']}")
         return 2
     if args.json:
         print(json.dumps(res, ensure_ascii=False))
+    elif args.refresh:
+        if res.get("refreshed"):
+            print(f"🔄 已安全关闭并冷启 {args.bot}（{res['runtime']}）全新空会话 ws={res.get('workspace_id')} pty={res.get('pty')}")
+        else:
+            print(f"🛌 {args.bot}：{res.get('reason', '无需刷新')}")
     elif res["cleared"]:
         print(f"🧹 已重置 {args.bot}（{res['runtime']}）上下文（/clear）")
     else:
