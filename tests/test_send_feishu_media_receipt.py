@@ -9,7 +9,7 @@ class MediaReceiptTests(unittest.TestCase):
     def invoke(self, root, publish_only, sent=True):
         media=root/'review.mp4';media.write_bytes(b'test-media')
         receipt=root/'receipt.json'
-        args=['send_feishu_media.py','--bot','fixture','--media',str(media),'--receipt',str(receipt),'--json']
+        args=['send_feishu_media.py','--bot','fixture','--as-document','--media',str(media),'--receipt',str(receipt),'--json']
         if publish_only:args.append('--publish-only')
         result={'url':'https://my.feishu.cn/docx/test','token':'test','items':[{'kind':'file','file':'review.mp4'}]}
         with contextlib.ExitStack() as stack:

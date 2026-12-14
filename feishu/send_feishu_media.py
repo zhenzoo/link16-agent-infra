@@ -1,25 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""send_feishu_media.py — 把本地【图片/视频/任意文件】嵌进一篇飞书在线文档，发【文档链接】到会话(DM/群)。
-
-「在线查看」第三种姿势（区别另外几种「发东西」）：
-  · `feishu_bridge.py send --image <图>`   → 图片【消息】（内联·下载进飞书缓存）
-  · `feishu_bridge.py send --doc <md/html>` → md/HTML 转飞书在线文档【链接】
-  · `send_feishu_file.py --file <文件>`     → 文件【附件】（对方下载打开）
-  · `send_feishu_voice.py --audio <音频>`   → 语音气泡
-  · **本工具 → 图/视频/任意媒体嵌进 docx，发【在线查看链接】**——你点链接在飞书里看图/放视频，
-    无需把原文件保存到手机；播放仍会使用网络和临时缓存。混排图片、视频、音频都走它。
-
-为什么单独成工具（2026-06-19 [飞书-explore] 调研确认）：① import 只吃 md/html、吃不下图/视频；
-② bot 没有个人「我的空间」根目录（root_folder_meta 对 tenant token 返 404）→ 图传不成独立网盘文件拿链接。
-唯一通路 = docx 块 API（创建空文档 → 逐个建块+传素材+绑 token）。引擎在 `feishu_docs.publish_media_as_doc`。
-需 `drive:drive` + `docx:document`(:create) 这组云文档 scope（同 send --doc·创建 docx 必须 docx·见 feishu_docs.CLOUD_DOC_SCOPES）。
-
-用法：
-  python feishu/send_feishu_media.py --bot explore --media cover.png
-  python feishu/send_feishu_media.py --bot explore --media a.jpg --media demo.mp4 --title "P150 封面+样片" --publish-only --receipt review.json
-  python feishu/send_feishu_media.py --bot explore --to oc_群 --media x.pdf --json
-"""
+"""图片和视频默认逐条发飞书聊天预览，显式指定文档时走云文档发布与验证。"""
 import argparse
 import asyncio
 import json
@@ -155,14 +136,14 @@ def verify_publication(result, paths, out):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="图片/视频/任意媒体嵌进飞书在线文档，发链接（在线预览，无需保存原文件）")
+    ap = argparse.ArgumentParser(description="图片、视频默认逐条发聊天预览，--as-document 指定云文档")
     ap.add_argument("--bot", required=True, help="哪个 bot（用它的飞书应用凭据发）")
     ap.add_argument("--media", action="append", required=True, metavar="PATH",
-                    help="本地媒体路径（可多次给 → 一篇文档混排多个·图/视频/pdf/任意）")
+                    help="聊天图片或 MP4，可重复指定。文档模式可以混排任意媒体")
     ap.add_argument("--caption", action="append", default=None, metavar="TEXT",
                     help="与 --media 一一对应的说明（嵌在每个媒体前·可省）")
     ap.add_argument("--title", default=None, help="文档标题（默认取首个文件名）")
-    ap.add_argument("--to", default=None, help="目标 chat_id(oc_)/open_id(ou_)；不给=该 bot 会话 chat_id")
+    ap.add_argument("--to", default=None, help="目标 chat_id(oc_)/open_id(ou_)；聊天默认用该应用已核实的本人私聊")
     ap.add_argument("--text", default=None, help="链接前附带的说明文字")
     ap.add_argument("--perm", default="view", choices=["view", "edit", "full_access"], help="授权级别（默认 view 只读）")
     ap.add_argument("--external-reason", default="", help="仅用户明确 external 时填写；默认组织内持链接可读")
@@ -177,6 +158,9 @@ def main():
     ap.add_argument('--index', type=int, help='在父块的第几个子块前插入（从0起）；默认追加')
     ap.add_argument('--resume-empty-block', help='修复已核查的空文件块；仅单个非图片媒体，不新建块或说明')
     ap.add_argument('--verify-out', type=Path, help='在新的目录自动逐项验证实际页面预览；失败不发消息')
+    ap.add_argument("--as-document", action="store_true", help="明确要在线文档时使用")
+    ap.add_argument("--check-size", action="store_true", help="仅离线核对全部聊天媒体大小，不上传或发送")
+    ap.add_argument("--check-receipt", action="store_true", help="仅回读已有聊天回执，不再发送")
     a = ap.parse_args()
     from bot_names import local_name
     a.bot = local_name(a.bot)
@@ -190,9 +174,33 @@ def main():
         ap.error('--index 不能为负数')
     if a.verify_out and (a.verify_out.exists() or not a.receipt):
         ap.error('--verify-out 必须是新目录且同时指定 --receipt')
-    if a.receipt and a.receipt.exists():
-        raise SystemExit('发布回执已经存在；先检查其中的文档，不能重复创建')
-    assert_sender_identity(a.bot)   # 身份闸：桥会话不得冒用别的 bot 发（PLAN-920）
+    if a.receipt and a.receipt.exists() and not a.check_receipt:
+        raise SystemExit("回执已经存在，请先核原消息或文档，勿重复发送")
+    assert_sender_identity(a.bot)
+    import chat_media
+    paths = [Path(p) for p in a.media]
+    document = a.as_document or doc_id or a.publish_only or a.verify_out or a.resume_empty_block or a.explicit_online
+    if a.check_size:
+        if document or a.check_receipt:
+            ap.error("--check-size 仅作本地聊天容量验证")
+        result = chat_media.size_report(paths)
+        print(json.dumps(result, ensure_ascii=False, indent=None if a.json else 2))
+        if not result["ok"]:
+            raise SystemExit(1)
+        return
+    native = any(chat_media.kind(p) for p in paths) and not document
+    if a.check_receipt and (not native or not a.receipt or not a.receipt.is_file() or a.dry):
+        ap.error("--check-receipt 只用于聊天预览，需要已有的 --receipt")
+    if native:
+        if a.title or a.caption or a.text or a.index is not None or a.external_reason or a.perm != "view":
+            ap.error("文档专用选项需要 --as-document，聊天预览只发媒体本身")
+        try:
+            result = chat_media.deliver(a.bot, paths, _bot_creds, to=a.to, receipt=a.receipt,
+                                        check=a.check_receipt, dry=a.dry)
+        except (ValueError, RuntimeError, OSError, KeyError, subprocess.CalledProcessError) as exc:
+            ap.error(f"聊天预览未核实，请核对回执及原会话，勿重发或改发文件。{exc}")
+        print(json.dumps(result, ensure_ascii=False, indent=None if a.json else 2))
+        return
     if not a.dry:
         try:
             artifact_delivery.require_online_publication(
@@ -201,7 +209,6 @@ def main():
         except artifact_delivery.OnlineArtifactDeliveryDisabled as exc:
             raise SystemExit(f"❌ {exc}") from exc
 
-    paths = [Path(p) for p in a.media]
     for p in paths:
         if not p.is_file():
             raise SystemExit(f"❌ 媒体不存在: {p}")
@@ -209,7 +216,6 @@ def main():
     target = a.to or sess.get("chat_id")
     if not target and not a.dry:
         raise SystemExit(f"❌ 没有可发目标（--to 没给，且 bridge-session-{a.bot}.json 无 chat_id·先 @ 它一次）")
-    # 文档授权对象 = 显式 ou_ 目标 > 会话 open_id（bot 建的文档必授权否则你打不开）
     grant_oid = (a.to if (a.to or "").startswith("ou_") else None) or sess.get("open_id")
     app_id, app_secret = _bot_creds(a.bot)
     insert_args = {'document_id': doc_id, 'parent_block': a.parent_block, 'index': a.index}
@@ -227,8 +233,6 @@ def main():
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         sys.exit(0)
 
-    # Reserve before any document mutation. A transport failure may occur after
-    # Feishu accepted a write; the next run must inspect it, not blindly repeat.
     if a.receipt:
         a.receipt.parent.mkdir(parents=True,exist_ok=True)
         with a.receipt.open('x',encoding='utf-8') as f:
@@ -260,7 +264,6 @@ def main():
     url = res.get("url")
     title = a.title or paths[0].stem
     kinds = "、".join(sorted({it["kind"] for it in res.get("items", [])})) or "媒体"
-    # SPEC-210 固定三行回执：标题行 / URL 行 / 每个媒体文件一行本机绝对路径
     link_line = artifact_delivery.render_artifact_receipt(
         title, url=url, local_paths=paths, icon="🖼",
         label=f"飞书在线文档·{len(paths)} 个{kinds}·在线预览，无需保存原文件",
@@ -287,8 +290,8 @@ def main():
 
 
 if __name__ == "__main__":
-    try:                       # PLAN-929：GBK 机器上 ✅❌ 打不出来会崩掉整条链，先把输出流顶成 UTF-8
+    try:
         from bridge_env import force_utf8_std as _f8; _f8()
-    except Exception:          # noqa: BLE001 — 顶不动也不许挡住本命令
+    except Exception:
         pass
     main()
