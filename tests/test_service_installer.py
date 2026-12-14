@@ -89,6 +89,7 @@ def test_fresh_plan_is_read_only_and_digest_is_stable(tmp_path):
     assert [row["operation"] for row in first["actions"]] == ["create", "create", "none"]
     assert first["digest"] == second["digest"]
     assert backend.calls == []
+    assert first["actions"][1]["after"]["trigger_delay"] == "PT15S"
 
 
 def test_apply_is_idempotent_and_rollback_removes_new_entries(tmp_path):

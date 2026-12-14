@@ -102,7 +102,7 @@ def desired_state(repo: Path, user: str, pythonw: Path, wmux_exe: Path, bot_coun
             "arguments": f'"{repo / "feishu" / "feishu_bridge.py"}" start',
             "working_directory": str(repo),
             "trigger_user": user,
-            "trigger_delay": "PT1M",
+            "trigger_delay": "PT15S",
             "trigger_enabled": True,
             "principal_user": user,
             "principal_account": user,
@@ -113,7 +113,7 @@ def desired_state(repo: Path, user: str, pythonw: Path, wmux_exe: Path, bot_coun
             "start_when_available": True,
             "disallow_start_on_batteries": False,
             "stop_if_going_on_batteries": False,
-            "description": "登录后延迟 1 分钟启动 Link16 飞书桥。",
+            "description": "登录后延迟 15 秒启动 Link16 飞书桥。",
         },
         "legacy_watchdog_task": {"exists": False, "enabled": False},
     }
