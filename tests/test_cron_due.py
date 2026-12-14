@@ -153,7 +153,11 @@ def test_delayed_cron_alert_is_read_free_once_and_does_not_stop_recovery(schedul
         due.alert_pending(s.fb, s.bot, lambda m: None)
     after = s.inbox.get(s.row['id'])
     s.fb._send_owner_card_message.assert_called_once()
-    assert '仍按原记录检查和有界恢复' in s.fb._send_owner_card_message.call_args.args[3]
+    notice = s.fb._send_owner_card_message.call_args.args[3]
+    assert '正在排队' in notice and '队列第 1 位' in notice and '不用重发' in notice
+    for forbidden in ('⚠️', '!', '！', '未完成接收确认', '尚未取得原生接收回执', '未知'):
+        assert forbidden not in notice
+    assert json.loads(after['schedule'])['queue']['status'] == 'retrying_delivery'
     s.fb._send_text_message.assert_not_called()
     assert after['state'] == before['state']
     assert after['attempts'] == before['attempts']
@@ -430,3 +434,131 @@ def test_removing_legacy_policy_preserves_pending_occurrence(scheduled, legacy_p
     assert s.events == ['reuse']
     s.fb._close_session_unlocked.assert_not_called()
     s.fb.clear_codex_thread.assert_not_called()
+
+
+@pytest.mark.parametrize('runtime', ['claude', 'codex', 'kimi', 'agy'])
+def test_busy_window_cron_notice_reports_explicit_queue_struct_across_all_platforms(scheduled, monkeypatch, runtime):
+    import time
+    s = scheduled
+    s.bot['agent'] = runtime
+    s.fb.bridge_activity.read_activity.return_value = {
+        'state': 'active', 'tool_running': True, 'reason': '工具尚未结束',
+    }
+    s.fb.wmux_session.pty_agent_status.return_value = 'active'
+    s.fb._inject.side_effect = None
+    s.fb._inject.return_value = True
+    if runtime == 'codex':
+        def submit_busy(fb, bot, job, pty, ws, marker):
+            row = s.inbox.track_scheduled(job['_due_id'], marker, 'codex-thread', {'job': job['name'], 'workspace_id': ws, 'pty': pty})
+            assert s.inbox.scheduled_attempt(row['id'])
+            due.record_queue_state(
+                fb, bot, row['id'], submitted=True,
+                activity={'state': 'active', 'tool_running': True, 'reason': '工具尚未结束'},
+                ws=ws, pty=pty,
+            )
+            s.inbox.scheduled_error(row['id'], '窗口正在执行上一个任务，消息已提交并排队中')
+            raise RuntimeError('窗口正在执行上一个任务，消息已提交并排队中')
+        monkeypatch.setattr(cron, '_deliver', submit_busy)
+    s.process()
+    row = s.inbox.get(s.row['id'])
+    sched = json.loads(row['schedule'])
+    q = sched['queue']
+    assert q['status'] == 'queued_in_busy_window'
+    assert q['submitted'] is True
+    assert q['window_busy'] is True
+    assert q['activity_state'] == 'active'
+    assert q['tool_running'] is True
+    assert q['queue_position'] == 1
+    assert q['runtime'] == runtime
+
+    with s.inbox.connect() as db:
+        db.execute('UPDATE messages SET received=? WHERE id=?', (time.time() - 121, s.row['id']))
+    s.fb.bridge_activity.read_activity.side_effect = AssertionError('no runtime probe')
+    due.alert_pending(s.fb, s.bot, lambda m: None)
+    s.fb._send_owner_card_message.assert_called_once()
+    msg = s.fb._send_owner_card_message.call_args.args[3]
+    assert '窗口正在忙碌中' in msg
+    assert '消息已发过去' in msg
+    assert '正在排队' in msg
+    assert '队列第 1 位' in msg
+    assert '当前任务完成后会自动执行并回复' in msg
+    for forbidden in ('⚠️', '!', '！', '未完成接收确认', '尚未取得原生接收回执', '未知', '这不表示智能体已开始执行'):
+        assert forbidden not in msg
+
+
+def test_busy_window_detected_from_local_active_route_without_runtime_probe(scheduled):
+    import time
+    import turn_delivery_guard
+    s = scheduled
+    s.fb._inject.side_effect = None
+    s.fb._inject.return_value = True
+    s.inbox.track_scheduled(s.row['id'], cron._marker(s.job), None, {'job': s.job['name']})
+    assert s.inbox.scheduled_attempt(s.row['id'])
+    turn_delivery_guard.activate(s.fb.STATE_DIR, s.bot['name'], {'kind': 'p2a'}, session='conv-1')
+    with s.inbox.connect() as db:
+        db.execute('UPDATE messages SET received=? WHERE id=?', (time.time() - 121, s.row['id']))
+    s.fb.bridge_activity.read_activity.side_effect = AssertionError('no runtime probe')
+    due.alert_pending(s.fb, s.bot, lambda m: None)
+    msg = s.fb._send_owner_card_message.call_args.args[3]
+    assert '窗口正在忙碌中' in msg and '消息已发过去' in msg
+    assert json.loads(s.inbox.get(s.row['id'])['schedule'])['queue']['status'] == 'queued_in_busy_window'
+
+
+def test_fresh_session_busy_wait_records_waiting_idle_window_struct(fresh_session):
+    import time
+    s = fresh_session
+    s.fb.bridge_activity.read_activity.return_value = {'state': 'active', 'tool_running': False, 'reason': '当前回合执行中'}
+    s.process()
+    row = s.inbox.get(s.row['id'])
+    q = json.loads(row['schedule'])['queue']
+    assert q['status'] == 'waiting_idle_window'
+    assert q['submitted'] is False
+    assert q['window_busy'] is True
+    with s.inbox.connect() as db:
+        db.execute('UPDATE messages SET received=? WHERE id=?', (time.time() - 121, s.row['id']))
+    s.fb.bridge_activity.read_activity.side_effect = AssertionError('no runtime probe')
+    due.alert_pending(s.fb, s.bot, lambda m: None)
+    msg = s.fb._send_owner_card_message.call_args.args[3]
+    assert '正在排队等待窗口空闲后发送' in msg and '窗口正在忙碌中' in msg
+    for forbidden in ('⚠️', '!', '！', '未完成接收确认', '尚未取得原生接收回执', '未知'):
+        assert forbidden not in msg
+
+
+def test_coalesced_dm_and_cron_prompt_confirms_both_rows(scheduled):
+    s = scheduled
+    dm_prompt = '查一下评分结果 [飞书 from=host to=target via=DM · route=p2a mid=om_user_coalesce]'
+    s.inbox.receive({'message': {'message_id': 'om_user_coalesce', 'chat_id': 'chat'}})
+    assert s.inbox.claim()['id'] == 'om_user_coalesce'
+    s.inbox.boundary('om_user_coalesce', prompt=dm_prompt, session='conv-99', handoff={'prompt': dm_prompt, 'chat_id': 'chat'})
+    s.inbox.finish('om_user_coalesce')
+
+    cron_prompt = cron._marker(s.job, stamp='2026-11-05 00:00')
+    assert 'mid=cron:nightly:2026-11-05T00:00' in cron_prompt
+    s.inbox.track_scheduled(s.row['id'], cron_prompt, None, {'job': s.job['name']})
+    assert s.inbox.scheduled_attempt(s.row['id'])
+
+    confirmed = s.inbox.confirm(f'{dm_prompt}\n{cron_prompt}', 'conv-99')
+    assert confirmed == 2
+    assert s.inbox.get('om_user_coalesce')['state'] == 'done'
+    assert s.inbox.get(s.row['id'])['state'] == 'done'
+    assert due.cron_delivery.accepted(s.inbox.get(s.row['id']))
+
+
+def test_cron_queue_cli_and_stopped_notice_have_clean_struct_and_no_exclamation(scheduled, capsys):
+    s = scheduled
+    s.fb.bridge_activity.read_activity.return_value = {'state': 'active', 'tool_running': True, 'reason': '工具尚未结束'}
+    s.fb._inject.side_effect = None
+    s.fb._inject.return_value = True
+    s.process()
+    cron.cmd_queue(bot_filter='target', as_json=True)
+    out = json.loads(capsys.readouterr().out)
+    assert len(out) == 1
+    assert out[0]['status'] == 'queued_in_busy_window'
+    assert out[0]['submitted'] is True
+    assert out[0]['window_busy'] is True
+    assert out[0]['queue_position'] == 1
+
+    stopped_msg = due.format_notice(out[0], '进程在启动事务中断，结果未知；不盲目重建', pending=False)
+    assert '自动投递已停止' in stopped_msg
+    for forbidden in ('⚠️', '!', '！', '未完成接收确认', '尚未取得原生接收回执', '未知'):
+        assert forbidden not in stopped_msg

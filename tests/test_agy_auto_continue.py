@@ -603,6 +603,90 @@ class BridgeAutoContinueExecutorTests(unittest.TestCase):
                 "PreInvocation",
             ))
 
+    def test_new_agy_session_after_stale_cross_runtime_active_route_is_not_misclassified(self):
+        from unittest.mock import patch
+        import bridge_agy_hook
+        import feishu_bridge
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp) / "state"
+            sd.mkdir(parents=True)
+            bot = "unit-agy-cross"
+            codex_sid = "01a27076-33b3-7353-87db-75e04c92f0b8"
+            agy_cid = "90de2434-45d9-40ea-b14b-3b0d40c3f44b"
+            tp = Path(tmp) / "agy.jsonl"
+            tp.write_text(
+                "\n".join([
+                    json.dumps({"step_index": 0, "type": "USER_INPUT", "status": "DONE",
+                                "content": "<USER_REQUEST>check bridge [飞书 from=host to=unit-agy-cross via=DM · route=p2a mid=om_x1]</USER_REQUEST>"}),
+                    json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                                "content": "桥已恢复正常。"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            turn_delivery_guard.activate(sd, bot, {"kind": "p2a"}, session=codex_sid)
+            (sd / f"bridge-agy-session-{bot}.json").write_text(json.dumps({"closed": True}), encoding="utf-8")
+
+            self.assertFalse(bridge_agy_hook._is_agy_subagent(
+                sd, bot, {"conversationId": agy_cid, "transcriptPath": str(tp), "lastUserInput": ""}, "SessionStart",
+            ))
+            self.assertFalse(bridge_agy_hook._is_agy_subagent(
+                sd, bot,
+                {"conversationId": agy_cid, "transcriptPath": str(tp),
+                 "lastUserInput": "check bridge [飞书 from=host to=unit-agy-cross via=DM · route=p2a mid=om_x1]"},
+                "PreInvocation",
+            ))
+
+            (sd / f"bridge-agy-session-{bot}.json").unlink()
+            self.assertFalse(bridge_agy_hook._is_agy_subagent(
+                sd, bot, {"conversationId": agy_cid, "transcriptPath": str(tp), "lastUserInput": ""}, "SessionStart",
+            ))
+            self.assertFalse(bridge_agy_hook._is_agy_subagent(
+                sd, bot,
+                {"conversationId": agy_cid, "transcriptPath": str(tp),
+                 "lastUserInput": "check bridge [飞书 from=host to=unit-agy-cross via=DM · route=p2a mid=om_x1]"},
+                "PreInvocation",
+            ))
+
+            script = ROOT / "feishu" / "hooks" / "bridge_agy_hook.py"
+            env = os.environ.copy()
+            env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            env["FEISHU_BRIDGE_SESSION"] = bot
+            env["FEISHU_BRIDGE_OUTBOX_DIR"] = str(sd)
+            env["LINK16_WORK_LINE"] = "off"
+            for payload in (
+                {"hookEventName": "SessionStart", "conversationId": agy_cid, "transcriptPath": str(tp), "cwd": tmp},
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "conversationId": agy_cid,
+                 "transcriptPath": str(tp), "cwd": tmp,
+                 "lastUserInput": "check bridge [飞书 from=host to=unit-agy-cross via=DM · route=p2a mid=om_x1]"},
+                {"hookEventName": "Stop", "conversationId": agy_cid, "transcriptPath": str(tp),
+                 "cwd": tmp, "terminationReason": "NO_TOOL_CALL", "continuationActive": False},
+            ):
+                done = subprocess.run(
+                    [sys.executable, str(script)],
+                    input=json.dumps(payload, ensure_ascii=False),
+                    capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+
+            outbox_rows = [
+                json.loads(line)
+                for line in (sd / f"bridge-outbox-{bot}.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual([r["kind"] for r in outbox_rows], ["answer"])
+            self.assertIn("桥已恢复正常", outbox_rows[0]["text"])
+            route_after = turn_delivery_guard.read_route(sd, bot)
+            self.assertEqual(route_after["session"], agy_cid)
+            self.assertFalse(route_after["active"])
+
+            turn_delivery_guard.activate(sd, bot, {"kind": "p2a"}, session=codex_sid)
+            with patch.object(feishu_bridge, "STATE_DIR", sd):
+                feishu_bridge.clear_codex_thread(bot)
+            cleared = turn_delivery_guard.read_route(sd, bot)
+            self.assertIsNotNone(cleared)
+            self.assertFalse(cleared.get("active"))
+
 
 class MidSession404RecoveryTests(unittest.TestCase):
     REAL_1653_404_ERR = (

@@ -73,20 +73,22 @@ description: Link16 飞书/Lark 统一入口。覆盖全套能力：① 读取�
 | 0 号位远程查态、派后验屏、换号或开关其他 bot 会话（一键组合·支持多目标并发） | `python feishu/bot_control.py status`（查权限与可控名单）；`inspect --target <bot>`（一次查 `/account` + `/screen` 与首调报错）；`verify-start --target <bot> --wait 25 --json`（派后等待冷启动自动验屏）；`switch --target <bot> --account agy --close [--new] [--hello "…" --no-wait-hello --verify-start]`（批量换号并自动等回执）；`run --target <bot> --cmd "/close" --cmd "/account agy"`（任意命令链，失败即停）。操作细则见下方「0 号位远程会话控制」 |
 | 已获授权、且本轮没有自动回址的额外主人通知 | `python feishu/proactive_report.py --bot <我> --batch <批次> --file <正文.md> [--send]` 或 `python feishu/feishu_bridge.py send --bot <我> --to <已核主人DM> --text "…"`；全链路（含 `send_feishu_msg.py`）由 `feishu/owner_card_guard.py` 强制过文本检查并转 Card 2.0 交互卡片（`msg_type="interactive"`），严禁向主人发出纯文本或降级纯文本；`send_feishu_msg.py` 支持 `--dry-run --json` 预检载荷 |
 | 查看可发送的 agent | `python feishu/send_feishu_msg.py --list-agents` |
-| 发图片、视频、音频、PDF 等媒体（默认唯一入口：在线文档） | `python feishu/send_feishu_media.py --bot <我> --media <路径> --title "…"` |
+| 用户说发图片或视频，默认聊天内预览 | `python feishu/send_feishu_media.py --bot <我> --media <路径> --receipt <新JSON>`，多项重复 `--media`，按顺序逐条发。图片为 `image`，视频为 `media`，同一条带首帧封面与时长 |
+| 本地验证聊天容量 | 同一命令加 `--check-size --json`，整批检查实际字节，图片上限 10 MB，视频上限 30 MB。超限返回非零，零上传、零消息 |
+| 音频、PDF 或明确指定文档的媒体 | `python feishu/send_feishu_media.py --bot <我> --media <路径> --as-document --title "…"` |
 | 新建媒体审阅文档并验证真实预览 | 上述入口加 `--publish-only --receipt <新的JSON> --verify-out <新目录>`；自动逐项检查真实页面，见 SOP-141 |
 | 往已有文档插入图片／音频／视频 | 同一 `send_feishu_media.py` 加 `--document <docx链接或token>`；默认末尾，指定位置加 `--parent-block <父块> --index <从0起的位置>`；保留原正文和权限，仍加 `--verify-out` |
 | 读全文、解析wiki链接、表格写回、查文档权限 | `python feishu/docio_cli.py --bot <我> inspect/read/write/doctor ...`；依 SOP-140，媒体插入走上一行；链接没分享给 bot 但主人能看时 `read <url> --into <目录> --as-user` 用主人账号读 |
 | 已有文档批量改字／逐点修订，须保留评论 | `python feishu/docio_cli.py --bot <我> edit-text "<URL>" --changes <changes.json> --state <新批次目录>`；默认全批预检、零在线写入，已授权后同命令加 `--resume --apply`；每项只填 `block_id/old/new`，工具生成最小补丁和全文目标。恢复继续用原目录和原清单，见下方与 SOP-140 §5 |
 | 发聊天语音条（仅用户本轮明确说“语音条”时） | `python feishu/send_feishu_voice.py --bot <我> --audio <路径> --text "…"`；其余音频走 `send_feishu_media.py` |
-| 图片直发私聊（仅用户本轮明确说“直接发图片”时） | `python feishu/feishu_bridge.py send --bot <我> --image <路径> [--text "…"]`；其余图片走 `send_feishu_media.py` |
+| 已有单图消息入口 | `python feishu/feishu_bridge.py send --bot <我> --image <路径>` 同样生成 `image`，新任务优先用上面的统一入口 |
 | 发布 Markdown / HTML 在线文档（默认唯一入口） | 全局开关开启后用 `python feishu/feishu_bridge.py send --bot <我> --doc <文件>`；用户仅本轮明确要求在线稿时加 `--explicit-online` |
 | 本地 Markdown 改了，同步到已有无评论在线文档（链接不变） | `python feishu/feishu_bridge.py send --bot <文档所属 bot> --doc <文件.md> --update <docx/wiki 链接>`：按块比对，只删改变化块；检测到原生评论引用就停止，改用上一行 `edit-text` 或 `docio write`，`--overwrite`不能绕过。线上有本地没有的图片等块时拒绝，确认以本地为准才加 `--overwrite`；并发正文修改中止。表格形态 `--table-layout auto|native|vertical`（auto 沿用线上形态）。不要自写比对脚本或直调 feishu_docs 内部函数 |
 | 参照现有表格新建同类型飞书Sheet | 读 [原生Sheet参考表复刻流程](references/SOP-020-native-sheet-from-reference.md)，再按 `lark-cli skills read lark-shared` 与 `lark-cli skills read lark-sheets` 调用飞书API；先只读参考表，声明式新建，最后回读工作簿、单元格、样式、合并、冻结、下拉和条件格式 |
 | 将已有 HTML、视频交互或三维查看器发布为妙搭应用链接 | 读 [HTML→妙搭流程](references/SOP-010-html-to-miaoda.md)，复用 `lark-apps`，保留已有应用入口；资源清单和发布核验用 `python feishu/miaoda_delivery.py --help` |
 | 新建资产或历史资产统一归属与权限 | `python feishu/docio_cli.py --bot <创建者> govern <url>` 预演，已授权后加 `--apply`：主人 owner、组织内链接可读、租户群 edit，三项回读；仅改 owner 的明确任务仍可用 `transfer-owner` |
 | 新建原生 Sheet / 多维表格并自动设 owner 与群编辑 | `python feishu/docio_cli.py create sheet|bitable --title "标题" --spec <参数.json> --state <本次目录>` 预检，已授权加 `--apply`；权限失败用相同输入和 `--resume` 续原资源，不能再次创建 |
-| 明确发送原文件附件 | `python feishu/send_feishu_file.py --bot <我> --to <oc_群/ou_人> --file <路径>` |
+| 明确要求文件、原文件或附件 | `python feishu/send_feishu_file.py --bot <我> --to <oc_群/ou_人> --file <路径>`，JPG 和 MP4 均为 `file` |
 | 明确把文件正文塞进聊天 | `python feishu/feishu_bridge.py send --bot <我> --file-as-text <路径>`（最后选择；长文可能拆条） |
 | 查某 bot 完整收发历史 | `python feishu/bridge_history.py --bot <bot> --recent 40 --full`（自动与主动出站均含 Feishu message_id） |
 | 查身份 | `python feishu/whoami.py` |
@@ -176,7 +178,7 @@ TC101S 的操作顺序、入口网址、父子粒度、全部16节点参数、�
 
 当前 turn 已有 `p2a`、`p2a-ext` 或 A2A 请求自动回址时，只输出正常最终答案。`send_feishu_msg.py` 在发送前拒绝向本轮自动回址/同一 peer 补投；不要绕过这道闸。怀疑漏发先查 `bridge_history.py`、receipt 和 outbox。真正额外的通知或同 peer 新请求才加 `--proactive`；收到 A2A 结果的轮次没有自动回信，显式新请求可正常发出。只有主人明确要求汇报、需拍板或故障需介入时才另通知主人。
 
-主动给主人汇报优先使用 `proactive_report.py` 或 `feishu_bridge.py send --text`；全仓所有面向主人的发送出口（含 `send_feishu_msg.py`、`feishu_bridge.py`、`bridge_outbox.py`、`send_feishu_media/voice/file.py`、`proactive_report.py` 与底层 `feishu_rest.py`）均已接入 `feishu/owner_card_guard.py`，命中主人目标时强制通过 `text_lint` 并渲染为飞书 Card 2.0 交互卡片（`msg_type="interactive"`），建卡或发送失败直接报错阻断，严禁静默降级为纯文本或输出裸 Markdown。面向其他智能体的 `--to-agent` A2A 协作与 0 号位 `/account`、`/screen`、`/close` 控制命令仍走纯文本通道。若在旧桥未重启环境下发现主人私聊出现纯文本，先回读真实消息 `msg_type` 与发送回执，核验对应机器是否已拉取最新代码并刷新运行中的桥进程，不为了换格式重复投递同一内容。
+主动给主人汇报优先使用 `proactive_report.py` 或 `feishu_bridge.py send --text`；全仓所有面向主人的发送出口（含 `send_feishu_msg.py`、`feishu_bridge.py`、`bridge_outbox.py`、`send_feishu_media/voice/file.py`、`proactive_report.py` 与底层 `feishu_rest.py`）均已接入 `feishu/owner_card_guard.py`，其中面向主人的文字回执强制通过 `text_lint` 并渲染为飞书 Card 2.0 交互卡片（`msg_type="interactive"`），建卡或发送失败直接报错阻断，严禁静默降级为纯文本或输出裸 Markdown。面向其他智能体的 `--to-agent` A2A 协作与 0 号位 `/account`、`/screen`、`/close` 控制命令仍走纯文本通道。若在旧桥未重启环境下发现主人私聊出现纯文本，先回读真实消息 `msg_type` 与发送回执，核验对应机器是否已拉取最新代码并刷新运行中的桥进程，不为了换格式重复投递同一内容。
 
 最终答案过长可以拆成多张卡；“不重复”指同一 answer 的同一内容分片不得被手动、自动或重试链再次投递，不是强制每轮只能一张卡。不要把隐藏推理、命令全文或工具输入/输出塞进最终卡片；用户可见进度只走桥定义的安全摘要。
 
@@ -185,8 +187,8 @@ TC101S 的操作顺序、入口网址、父子粒度、全部16节点参数、�
 持续任务的可见成果何时交付，遵循用户级共享沟通段；本 skill 只处理成果形成后的在线策略、回执与本机打开，不另设一套 Stage／Step 或时间节奏。
 
 - 每份可审阅产物的回执固定是一块三行（SPEC-210）：第一行 `📄 <中文标题>（飞书在线文档·登录飞书查看）：`，第二行真实 https URL，第三行本机绝对路径。三行连写、任何一行不得省略：没有在线副本时第二行写括号原因（`（本机在线开关 off，本轮未建在线副本）` / `（在线副本创建失败：<原因>）`），本机没有文件时第三行写 `（本地无此文件，仅在线文档）`。禁止只发路径、只发 URL 或“标题 + URL”两行。路径用普通可复制文字，不放代码块，也不写成 Markdown / `file:///` 假链接；飞书只对 `http://` / `https://` 提供可靠链接语义。
-- 三行块由 `python feishu/artifact_delivery.py receipt --title <标题> [--url <URL>] --path <文件>` 渲染；`send --doc`、`send_feishu_media.py` 和 drainer 的 final 对账块已内置同一渲染器，agent 手写回执时也用它输出，不自行拼行。
-- 创建在线副本前先运行 `python feishu/artifact_delivery.py decide --json`。默认全局开关为 off：不调用在线文档/媒体工具，第二行写开关 off 的括号原因；开关为 on 时才按文件类型调用在线工具并把真实 URL 放进第二行。用户本轮明确要求在线稿可在发送命令加 `--explicit-online` 单次覆盖，不修改全局值。
+- 三行块由 `python feishu/artifact_delivery.py receipt --title <标题> [--url <URL>] --path <文件>` 渲染；`send --doc`、`send_feishu_media.py` 的文档模式和 drainer 的 final 对账块已内置同一渲染器，agent 手写回执时也用它输出，不自行拼行。
+- 创建在线副本前先运行 `python feishu/artifact_delivery.py decide --json`。默认全局开关为 off：不创建在线副本，聊天预览独立处理，第二行写开关 off 的括号原因；开关为 on 时才按文件类型调用在线工具并把真实 URL 放进第二行。用户本轮明确要求在线稿可在发送命令加 `--explicit-online` 单次覆盖，不修改全局值。
 - `set-online on|off` 是持久用户偏好，不是一次发送的临时事务。单次在线交付必须用 `--explicit-online`，不得先开全局值再依赖 shell `finally` 恢复；外层执行器超时或被终止会让恢复语句来不及运行。
 - 用户要新建在线文档用 `send --doc`；失败时核验权限、频控与格式原因，**绝不自动发送本地原文件附件**。只有用户明确要“把文件内容发成聊天文字”时才用 `--file-as-text`，不得跨 bot 代发。
 - Markdown/TXT 优先走不依赖 `drive:drive` 的原生 docx；HTML/Office 才优先走 import。在线失败时按需运行权限审计并给修复入口，不擅自降低交付形态。
@@ -195,7 +197,9 @@ TC101S 的操作顺序、入口网址、父子粒度、全部16节点参数、�
 - Markdown创建的机械闸在 `feishu/doc_structure.py`：非PRD表格编译为原生字段列表并保留链接；PRD简单原生表格先检查全篇预算，复杂表格/媒体转 `lark-cli skills read lark-doc` 的专用资源流程。写入后完整分页回读正文、链接、样式和结构，`structure_verified=true`才准返回成功。失败不再纯文本降级，也不得用import绕过检查。
 - 更新已有在线文档：普通文字优先上方 `edit-text`；结构改动才先读 `lark-cli skills read lark-doc/references/lark-doc-xml.md`，再走 `python feishu/docio_cli.py write <url> --patch <json>`。补丁 `docx.format=xml`，绑定当前revision，已授权则加 `--apply`；局部替换必须提供 `expected_document` 完整XML。写前评论保护与写后全文/评论回读均通过才成功，整篇覆盖有评论文档被拒绝。整篇覆盖/追加自动构造全文目标；不直接调用裸 `lark-cli +update`，不把局部修订变成整篇覆盖。单补丁不确定结果只用 `--recover` 读取，禁止盲重试。
 - 这两道闸覆盖受管文字创建及XML更新；HTML/Office导入、媒体播放和手机视觉效果仍须按对应流程另外验证，不能把文字结构通过称作所有格式均已验证。
-- 发送入口没有旁路：图片、视频、音频、PDF 等媒体一律 `send_feishu_media.py`，Markdown / HTML 一律 `send --doc`。只有用户本轮明确说“文件”“附件”或“原文件”时，才使用 `send_feishu_file.py --file`；明确说“直接发图片”时才用 `send --image`；明确说“语音条”时才用 `send_feishu_voice.py`。在线开关、在线 URL 或 `$open-local` 成功都不能外推出这三种例外的授权。旧的 `send --file` 已机械拒绝，不能再用。
+- 用户说发图片、照片、截图或视频即按原生聊天消息发送，无需额外指定“直接发”。只制作、本机打开、在线开关或链接生成均不构成发送授权。默认核实本应用已登记的主人私聊，其他目标须明确指定。封面不单独发图。
+- 聊天入口先离线核全批容量，再核格式。超限报告文件名、字节数与上限，按本轮授权处理。未获授权不压缩、不发附件、不改建文档。媒体按顺序回读消息类型、应用、会话、图片或视频及封面。已有回执加 `--check-receipt` 只回读，结果不明先查原会话，禁止重发。
+- 明确要原文件或附件才走 `send_feishu_file.py --file`。明确要在线文档或插入已有文档才将图片、视频走文档模式。Markdown／HTML 走 `send --doc`。音频与 PDF 保留文档路径，明确要求语音条才走 `send_feishu_voice.py`。旧的 `send --file` 已停用。
 - 飞书在线文档和关键网页 URL 必须裸写或写成 `[标签](https://...)`，不得套反引号或代码围栏。
 - 本地路径是默认电脑定位信息；需要手机访问时，用户可以开启全局在线开关或在当前轮明确要求在线稿。
 - owner `p2a` 的成型可审阅产物在路径核对和回执后，默认立即调用用户级 `$open-local` 在这台配对电脑逐份打开；不要求 owner 每轮重复说“请打开”，也不以“是否在桌前”推断授权。本轮明确说“后台/无人值守/不要打开”时跳过；`p2a-ext`、cron 与 a2a 默认不启动 GUI，除非 owner 当前任务明确授权。Link16 bridge/drainer 不替 agent 启动本地应用。

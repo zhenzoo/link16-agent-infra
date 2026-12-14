@@ -125,9 +125,10 @@ def _is_agy_subagent(sd: Path, bot: str, inp: dict, event: str) -> bool:
     if not cid:
         return False
     binding = _read_session_binding(sd, bot)
+    binding_closed = isinstance(binding, dict) and bool(binding.get("closed"))
     bound_cid = (
         str(binding.get("conversation_id") or "").strip()
-        if isinstance(binding, dict) and not binding.get("closed")
+        if isinstance(binding, dict) and not binding_closed
         else ""
     )
     active_route = None
@@ -142,7 +143,17 @@ def _is_agy_subagent(sd: Path, bot: str, inp: dict, event: str) -> bool:
     )
     if cid == bound_cid or cid == active_cid:
         return False
+    if binding_closed:
+        return False
     if active_cid and active_cid != cid:
+        if bound_cid and active_cid == bound_cid:
+            return True
+        if _transcript_is_subagent(inp.get("transcriptPath"), active_cid):
+            return True
+        if event == "PreInvocation" and agy_events.strip_user_wrappers(inp.get("lastUserInput")):
+            return False
+        if event == "SessionStart" and not bound_cid:
+            return False
         return True
     if bound_cid and bound_cid != cid:
         if event == "PreInvocation" and not agy_events.strip_user_wrappers(inp.get("lastUserInput")):

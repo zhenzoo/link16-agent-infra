@@ -52,6 +52,19 @@ Claude PostToolUse 从 transcript 重放已成功返回的 `TodoWrite`、`TaskCr
 
 总计划或当前全部 P0、当前 P0、当前 Stage、当前 Step 四级绝对 ETA 由 agent 以自然语言 commentary 提供，renderer 不反向解析、不新增 schema。用户可见格式先写 `ETA HH:mm（预计 HH:mm 完成）`；“约 8–12 分钟”只能括号补充，禁止只写纯时长。runtime plan 使用共享沟通真源的明确身份：顶层为 `✅ Stage 1｜…` / `🔄 Stage 2｜…` / `⏳ Stage 3｜…`，不得再套一层 Markdown `1. / 2. / 3.`；Step 为全角缩进的 `　✅ 2.1 …`。计划块内部不留空白行，和相邻 commentary/receipt 之间恰有一个空行。已完成 Stage 在公开计划中折叠为一行；当前和所有待执行 Stage 展开已有 Step，不能只展开当前 Stage。每项写明对象、短目标/主要产物和 `实际 HH:mm` 或 `ETA HH:mm`；每一项必须脱离相邻文本也能说明“在改什么、交付什么”，不得只给 `resolver`、`清洁清单`、`白盒复盘` 等孤立内部名词。跨天写日期。迁移期 renderer 可去掉 agent 输入里旧的外层 `1.`，也可给裸 item 补所在位置的 `Stage N｜`；不得改写已有 Stage 编号、Step 编号、对象、时间或状态。Agent 切换 Step、产出可审阅成果或重算 ETA 时发新 commentary；连续执行 10 分钟没有其他可见事件时，心跳必须写出当前 Stage、当前 Step、比 Step 更细的正在处理对象/动作、本 Step 已用有效执行时间、当前 Step 绝对 ETA 和下一个可验证结果。“思考中”、工具次数、计划计数或重复 Step 标题不构成心跳。桥只负责原位增量更新，不替 agent 编造这些语义。
 
+用户说发图或视频时，默认发送聊天原生预览。制作、本机打开和在线文档授权不自动触发聊天投递。
+
+| 用户意图 | 入口 | 消息类型 |
+|---|---|---|
+| 发图、照片或截图 | `send_feishu_media.py --media 图.jpg` | `image` |
+| 发视频 | `send_feishu_media.py --media 片.mp4` | `media` |
+| 明确要求图片文件 | `send_feishu_file.py --file 图.jpg` | `file` |
+| 明确要求视频文件 | `send_feishu_file.py --file 片.mp4` | `file` |
+
+- `chat_media.py` 对整批本机原件做离线容量验证。图片上限 10,000,000 B，视频上限 30,000,000 B。取实际字节数与对应上限比较，缺失、为空、超限或未知类型时阻断整批，`--check-size --json` 返回各项状态和非零退出码。
+- 发送视频只生成一条消息，首帧封面与视频键同发。按回执回读应用、会话、类型和媒体信息。结果不明时查原会话，`--check-receipt` 只回读。超限或失败不改发附件、不自行压缩、不另建文档。
+- 用户指定在线媒体文档时用 `--as-document` 或 `--document`，按 SOP-141 验证真实播放器。聊天大小限制不适用于文档分片上传。在线副本开关不控制原生聊天消息。
+
 本地路径、在线副本、原文件附件和本地 GUI 打开是四个独立动作，但它们在用户可见回执里合成同一块。可审阅产物回执固定为一块三行：第一行 `📄 <中文标题>（飞书在线文档·登录飞书查看）：`，第二行真实 https URL，第三行本机绝对路径；三行连写、顺序固定、任何一行都不得省略。没有在线副本时第二行写括号原因（全局 off 时 `（本机在线开关 off，本轮未建在线副本）`，创建失败时 `（在线副本创建失败：<原因>）`）；本机没有对应文件时第三行写 `（本地无此文件，仅在线文档）`。唯一渲染器是 `feishu/artifact_delivery.py` 的 `render_artifact_receipt`（CLI `receipt`），`send --doc` 卡片、在线媒体卡片和 drainer 的 final 对账块都必须调用它；agent 自己写回执时同样只写这一块，不得只发“路径”“URL”或“标题 + URL”两行。路径行始终是普通可复制的本机绝对路径。是否创建在线副本只认 `feishu/artifact-delivery.local.json` 的本机全局值：文件缺失与 `online_artifacts=false` 都是 off；on 才允许 `send --doc` / 在线媒体链，用户本轮明确要求在线稿时可用 `--explicit-online` 单次覆盖但不得修改全局值。两个在线入口必须在网络请求前执行该闸。在线失败时如实返回，禁止自动把本地 HTML、Markdown、图片、视频、音频或其他原文件发进聊天。只有用户明确要求“附件”或“原文件”时，agent 才调用专用附件工具；在线 URL 成功、本地默认应用已打开，都不能外推出附件授权。
 
 本地 Markdown 链接、`file:///` 和 UNC 不得伪装为飞书可点击链接：sanitizer 解除链接并显示普通可复制路径，不使用代码块。只有 `http://`/`https://` 外链进入飞书链接语义；本地客户端未来若有可机械验证的能力，再另立合同启用。
