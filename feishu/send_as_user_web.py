@@ -81,15 +81,16 @@ def run_cmd(
     return p.returncode, p.stdout, p.stderr
 
 
-def discover_chrome_direct_browser(ba_path: str | None = None) -> dict[str, Any]:
+def list_browser_act_browsers(ba_path: str | None = None) -> dict[str, Any]:
     ba = ba_path or browser_act_bin()
     if not Path(ba).exists() and shutil.which(ba) is None:
         return {"ok": False, "error": f"browser-act binary not found: {ba}"}
     rc, out, err = run_cmd([ba, "browser", "list"], timeout=25)
     if rc != 0:
         return {"ok": False, "error": (err or out or f"rc={rc}").strip()}
-    preferred: dict[str, Any] | None = None
-    fallback: dict[str, Any] | None = None
+    browsers: list[dict[str, Any]] = []
+    managed_standalone: list[dict[str, Any]] = []
+    legacy_chrome_direct: list[dict[str, Any]] = []
     for line in out.splitlines():
         m = re.match(
             r'^id=(\S+)\s+name="([^"]*)"\s+type=(\S+)\s+state=(\S+)',
@@ -104,19 +105,53 @@ def discover_chrome_direct_browser(ba_path: str | None = None) -> dict[str, Any]
             "type": m.group(3),
             "state": m.group(4),
         }
-        if item["name"] == PREFERRED_AUTO_BROWSER_NAME and item["type"] == "chrome":
-            preferred = item
-            break
-        if item["type"] == "chrome-direct" and fallback is None:
-            fallback = item
-    if preferred:
-        return preferred
-    if fallback:
-        return fallback
+        browsers.append(item)
+        if item["type"] == "chrome":
+            managed_standalone.append(item)
+        elif item["type"] == "chrome-direct":
+            legacy_chrome_direct.append(item)
+    return {
+        "ok": True,
+        "browsers": browsers,
+        "managed_standalone": managed_standalone,
+        "legacy_chrome_direct": legacy_chrome_direct,
+    }
+
+
+def discover_chrome_direct_browser(
+    ba_path: str | None = None,
+    *,
+    allow_chrome_direct: bool = False,
+    preferred_name: str = PREFERRED_AUTO_BROWSER_NAME,
+) -> dict[str, Any]:
+    listed = list_browser_act_browsers(ba_path)
+    if not listed.get("ok"):
+        return {"ok": False, "error": listed.get("error")}
+    for item in listed["managed_standalone"]:
+        if item["name"] == preferred_name:
+            return item
+    if allow_chrome_direct and listed["legacy_chrome_direct"]:
+        return listed["legacy_chrome_direct"][0]
+    if listed["legacy_chrome_direct"]:
+        return {
+            "ok": False,
+            "blocked_type": "chrome-direct",
+            "chrome_direct_candidates": listed["legacy_chrome_direct"],
+            "error": (
+                f"standalone '{preferred_name}' (type=chrome) not found; refusing silent fallback to "
+                "popup-prone chrome-direct. Run: python feishu/feishu_oauth_auto.py setup --apply --headed-login"
+            ),
+        }
     return {
         "ok": False,
-        "error": "no link16-feishu-auto or chrome-direct browser configured in browser-act",
+        "error": (
+            f"no standalone '{preferred_name}' (type=chrome) browser configured in browser-act; "
+            "run: python feishu/feishu_oauth_auto.py setup --apply --headed-login"
+        ),
     }
+
+
+discover_managed_browser = discover_chrome_direct_browser
 
 
 def validate_file_paths(files: tuple[str | Path, ...] | list[str | Path]) -> list[dict[str, Any]]:

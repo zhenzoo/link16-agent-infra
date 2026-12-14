@@ -9,10 +9,11 @@ Why this tool exists:
     3. ``okr``        — 飞书 OKR 周期/目标/KR 进展查看 (``okr:*``)
 
   Just like ``feishu/send_as_user_web.py`` (which bridges Level-4
-  ``im:message.send_as_user``), this CLI operates the owner's already-logged-in
-  local Chrome ``chrome-direct`` browser via ``browser-act`` so any Link16 agent
+  ``im:message.send_as_user``), this CLI operates the standalone managed
+  ``link16-feishu-auto`` (``type=chrome``) browser via ``browser-act`` so any Link16 agent
   on any machine can read Attendance / Mail / OKR (and send confirmed Mail)
-  without requesting IT admin Level-4 approval or reinventing ad-hoc scripts.
+  without requesting IT admin Level-4 approval or triggering desktop Chrome
+  remote-debugging popups.
 
 Safety contract:
   - ``attendance`` and ``okr`` are strictly read-only.
@@ -246,8 +247,8 @@ def read_web_domain(
             return {
                 "ok": False,
                 **base,
-                "error": f"chrome-direct open failed: {err}",
-                "hint": "Confirm Chrome remote debugging prompt on desktop or re-run with --allow-restart-chrome.",
+                "error": f"managed headless browser open failed: {err}",
+                "hint": "Verify standalone link16-feishu-auto via: python feishu/feishu_oauth_auto.py check",
             }
 
         snap = _capture_hydrated_page(session, keywords=spec["nav_keywords"])
@@ -350,7 +351,7 @@ def send_mail_via_web(
             allow_restart_chrome=allow_restart_chrome,
         )
         if not opened:
-            return {"ok": False, **plan, "sent": False, "error": f"chrome-direct open failed: {err}"}
+            return {"ok": False, **plan, "sent": False, "error": f"managed headless browser open failed: {err}"}
 
         snap = _capture_hydrated_page(session, keywords=DOMAIN_ROUTES["mail"]["nav_keywords"])
         if snap.get("login_required"):
@@ -432,13 +433,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_chk = sub.add_parser("check", help="Check chrome-direct browser readiness and supported Level-4 web domains")
+    p_chk = sub.add_parser("check", help="Check managed headless browser readiness and supported Level-4 web domains")
     p_chk.add_argument("--host", default=DEFAULT_FEISHU_HOST)
 
     for dom in ("attendance", "okr"):
         p = sub.add_parser(dom, help=f"Read {DOMAIN_ROUTES[dom]['label']} via Feishu Web")
         p.add_argument("--host", default=DEFAULT_FEISHU_HOST)
-        p.add_argument("--browser-id", help="Explicit browser-act chrome-direct id")
+        p.add_argument("--browser-id", help="Explicit browser-act standalone chrome browser id")
         p.add_argument("--live", action="store_true", help="Actually open Feishu Web and read (default is --dry-run)")
         p.add_argument("--allow-restart-chrome", action="store_true")
         p.add_argument("--out", help="Optional UTF-8 JSON output path")
@@ -451,7 +452,7 @@ def main() -> int:
     p_mail.add_argument("--body", help="Email body (for --action send)")
     p_mail.add_argument("--body-file", help="Read UTF-8 email body from file")
     p_mail.add_argument("--host", default=DEFAULT_FEISHU_HOST)
-    p_mail.add_argument("--browser-id", help="Explicit browser-act chrome-direct id")
+    p_mail.add_argument("--browser-id", help="Explicit browser-act standalone chrome browser id")
     p_mail.add_argument("--live", action="store_true", help="Execute live read/search (default is --dry-run)")
     p_mail.add_argument("--send", action="store_true", help="Actually send email after explicit owner confirmation")
     p_mail.add_argument("--allow-restart-chrome", action="store_true")
