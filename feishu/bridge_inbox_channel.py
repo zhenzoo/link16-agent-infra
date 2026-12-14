@@ -297,18 +297,19 @@ class DurableFeishuChannel(FeishuChannel):
         while not self._stopping():
             if not self._wait_endpoint_ready():
                 return
-            if inflight is None or inflight.done():
+            if inflight is None:
                 inflight = self.schedule(fetch_bot_identity(self._client.config))
             identity = None
             err = None
             deadline = time.monotonic() + self._identity_fetch_timeout
             while not self._stopping():
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if remaining <= 0 and not inflight.done():
                     err = TimeoutError("bot identity fetch timed out")
                     break
                 try:
-                    identity = inflight.result(timeout=min(0.25, remaining))
+                    wait_sec = 0.0 if inflight.done() else min(0.25, max(0.0, remaining))
+                    identity = inflight.result(timeout=wait_sec)
                     break
                 except FutureTimeoutError as exc:
                     if not inflight.done():
@@ -326,6 +327,12 @@ class DurableFeishuChannel(FeishuChannel):
                         pass
                 return
             if inflight is not None and inflight.done():
+                if identity is None and (err is None or isinstance(err, TimeoutError)):
+                    try:
+                        identity = inflight.result(timeout=0.0)
+                        err = None
+                    except Exception as exc:  # noqa: BLE001
+                        err = exc
                 inflight = None
             if identity is not None and _valid_open_id(getattr(identity, "open_id", None)):
                 self._store_bot_identity(identity)
@@ -346,6 +353,11 @@ class DurableFeishuChannel(FeishuChannel):
             delay = self._retry_delays[min(attempt, len(self._retry_delays) - 1)]
             attempt += 1
             if not self._wait_interruptible(delay):
+                if inflight is not None and not inflight.done():
+                    try:
+                        inflight.cancel()
+                    except Exception:  # noqa: BLE001
+                        pass
                 return
 
     def _start_keepalive_watchdog(self) -> None:

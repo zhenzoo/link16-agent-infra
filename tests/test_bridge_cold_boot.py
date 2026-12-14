@@ -974,3 +974,45 @@ def test_slow_cold_identity_fetch_does_not_pile_up_duplicate_bg_tasks(tmp_path, 
     finally:
         ch.stop()
         t.join(timeout=5.0)
+
+
+def test_inflight_identity_completing_during_retry_delay_is_consumed_not_discarded(tmp_path, monkeypatch):
+    inbox = bi.Inbox(tmp_path, "tb26-singleflight-sleep")
+    cache = bic.identity_cache_path(tmp_path, "tb26-singleflight-sleep")
+    started_count = [0]
+
+    async def finish_during_retry_sleep(config):
+        started_count[0] += 1
+        await asyncio.sleep(0.08)
+        return BotIdentity(open_id="ou_consumed_ok", name="sf-sleep-bot", app_id="cli_sf_sleep")
+
+    created_ws: list[_FakeWSClient] = []
+    monkeypatch.setattr(bic, "fetch_bot_identity", finish_during_retry_sleep)
+    monkeypatch.setattr(
+        "lark_channel.channel.channel.WSClient",
+        lambda *a, **k: (created_ws.append(_FakeWSClient(*a, **k)) or created_ws[-1]),
+    )
+
+    ch = bic.DurableFeishuChannel(
+        inbox=inbox,
+        allow_dm=lambda _: True,
+        bot_name="tb26-singleflight-sleep",
+        identity_cache_path=cache,
+        endpoint_probe=lambda: True,
+        identity_fetch_timeout=0.03,
+        retry_delays=(0.18,),
+        app_id="cli_sf_sleep",
+        app_secret="sec_sf_sleep",
+    )
+    t = threading.Thread(target=ch.start, daemon=True)
+    t.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while not created_ws or not created_ws[0].ready_signal.is_set():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert started_count[0] == 1
+        assert ch.bot_identity is not None and ch.bot_identity.open_id == "ou_consumed_ok"
+    finally:
+        ch.stop()
+        t.join(timeout=5.0)
