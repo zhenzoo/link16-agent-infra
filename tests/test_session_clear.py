@@ -206,6 +206,217 @@ def test_codex_gateway_switches_thread_after_clear_and_mirrors_new_thread():
         up.shutdown()
 
 
+def test_codex_gateway_ignores_ephemeral_title_thread_and_keeps_mirroring_root():
+    switched = []
+    turn_results = []
+    accepted_efforts = []
+    modifier_threads = []
+
+    def modifier(raw):
+        msg = json.loads(raw)
+        modifier_threads.append((msg.get("params") or {}).get("threadId"))
+        return raw
+
+    def fake_upstream(ws):
+        for raw in ws:
+            msg = json.loads(raw)
+            method = msg.get("method")
+            params = msg.get("params") or {}
+            if method == "thread/start":
+                if params.get("ephemeral"):
+                    ws.send(json.dumps({
+                        "id": msg["id"],
+                        "result": {
+                            "thread": {
+                                "id": "thread-title",
+                                "cwd": "/repo",
+                                "ephemeral": True,
+                                "path": None,
+                                "source": "vscode",
+                                "canAcceptDirectInput": True,
+                            }
+                        },
+                    }))
+                else:
+                    ws.send(json.dumps({
+                        "id": msg["id"],
+                        "result": {
+                            "thread": {
+                                "id": "thread-root",
+                                "cwd": "/repo",
+                                "ephemeral": False,
+                                "path": "/sessions/root.jsonl",
+                                "source": "vscode",
+                                "threadSource": "user",
+                                "canAcceptDirectInput": True,
+                            }
+                        },
+                    }))
+            elif method == "turn/start":
+                tid = params.get("threadId")
+                if tid == "thread-title":
+                    ws.send(json.dumps({"id": msg["id"], "result": {"turn": {"id": "turn-title"}}}))
+                    ws.send(json.dumps({
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "thread-title",
+                            "turnId": "turn-title",
+                            "item": {
+                                "id": "title-msg",
+                                "type": "agentMessage",
+                                "phase": "final_answer",
+                                "text": '{"title":"梳理 CV 项目二和项目三"}',
+                            },
+                        },
+                    }))
+                else:
+                    ws.send(json.dumps({"id": msg["id"], "result": {"turn": {"id": "turn-root"}}}))
+                    ws.send(json.dumps({
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "thread-root",
+                            "turnId": "turn-root",
+                            "item": {
+                                "id": "root-commentary",
+                                "type": "agentMessage",
+                                "phase": "commentary",
+                                "text": "阶段进展更新",
+                            },
+                        },
+                    }))
+                    ws.send(json.dumps({
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "thread-root",
+                            "turnId": "turn-root",
+                            "item": {
+                                "id": "root-final",
+                                "type": "agentMessage",
+                                "phase": "final_answer",
+                                "text": "主线程最终结论",
+                            },
+                        },
+                    }))
+
+    up = serve(fake_upstream, "127.0.0.1", 0)
+    up_url = f"ws://127.0.0.1:{up.socket.getsockname()[1]}"
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    gateway = codex_startup.TuiGateway(
+        up_url,
+        lambda m, t: None,
+        turn_modifier=modifier,
+        on_turn_accepted=lambda effort, turn_id: accepted_efforts.append((effort, turn_id)),
+        on_turn_result=lambda req, turn_id: turn_results.append(((req.get("params") or {}).get("threadId"), turn_id)),
+        on_session_change=lambda m, t: switched.append((m, t["id"])),
+    )
+    gw_url = gateway.start()
+    try:
+        with connect(gw_url + "/events") as obs, connect(gw_url) as tui:
+            assert json.loads(obs.recv(timeout=2))["method"] == "_link16/listening"
+            tui.send(json.dumps({"id": 1, "method": "thread/start", "params": {"ephemeral": False}}))
+            assert json.loads(tui.recv(timeout=2))["result"]["thread"]["id"] == "thread-root"
+            s1 = json.loads(obs.recv(timeout=2))
+            assert s1["method"] == "_link16/session"
+            assert s1["params"]["thread"]["id"] == "thread-root"
+
+            tui.send(json.dumps({"id": 2, "method": "thread/start", "params": {"ephemeral": True}}))
+            assert json.loads(tui.recv(timeout=2))["result"]["thread"]["id"] == "thread-title"
+            tui.send(json.dumps({
+                "id": 3,
+                "method": "turn/start",
+                "params": {"threadId": "thread-title", "effort": "low"},
+            }))
+            assert json.loads(tui.recv(timeout=2))["result"]["turn"]["id"] == "turn-title"
+            assert json.loads(tui.recv(timeout=2))["params"]["threadId"] == "thread-title"
+
+            tui.send(json.dumps({
+                "id": 4,
+                "method": "turn/start",
+                "params": {"threadId": "thread-root", "effort": "xhigh"},
+            }))
+            assert json.loads(tui.recv(timeout=2))["result"]["turn"]["id"] == "turn-root"
+            assert json.loads(tui.recv(timeout=2))["params"]["item"]["id"] == "root-commentary"
+            assert json.loads(tui.recv(timeout=2))["params"]["item"]["id"] == "root-final"
+
+            ev1 = json.loads(obs.recv(timeout=2))
+            assert ev1["method"] == "_link16/event"
+            assert ev1["params"]["event"]["event_type"] == "commentary"
+            assert ev1["params"]["event"]["payload"]["text"] == "阶段进展更新"
+            obs.send(json.dumps({"method": "_link16/ack", "params": {"seq": ev1["params"]["seq"]}}))
+
+            ev2 = json.loads(obs.recv(timeout=2))
+            assert ev2["method"] == "_link16/event"
+            assert ev2["params"]["event"]["event_type"] == "final"
+            assert ev2["params"]["event"]["payload"]["text"] == "主线程最终结论"
+            obs.send(json.dumps({"method": "_link16/ack", "params": {"seq": ev2["params"]["seq"]}}))
+
+            assert switched == []
+            assert gateway.thread_info["id"] == "thread-root"
+            assert modifier_threads == ["thread-root"]
+            assert turn_results == [("thread-root", "turn-root")]
+            assert accepted_efforts == [("xhigh", "turn-root")]
+    finally:
+        gateway.close()
+        up.shutdown()
+
+
+def test_is_auxiliary_thread_distinguishes_helper_threads_from_clear():
+    assert codex_startup.is_auxiliary_thread({"id": "t", "ephemeral": True}) is True
+    assert codex_startup.is_auxiliary_thread({"id": "t"}, {"ephemeral": True}) is True
+    assert codex_startup.is_auxiliary_thread({"id": "t", "parentThreadId": "root"}) is True
+    assert codex_startup.is_auxiliary_thread({"id": "t", "attachedToThreadId": "root"}) is True
+    assert codex_startup.is_auxiliary_thread({"id": "t", "forkedFromId": "root"}) is True
+    assert codex_startup.is_auxiliary_thread({"id": "t", "source": {"subAgent": "review"}}) is True
+    assert codex_startup.is_auxiliary_thread({"id": "t", "canAcceptDirectInput": False}) is True
+    assert codex_startup.is_auxiliary_thread({"id": "t", "agentRole": "explorer"}) is True
+    assert codex_startup.is_auxiliary_thread({"id": "t"}, {"serviceName": "title"}) is True
+    assert codex_startup.is_auxiliary_thread({"id": "t", "threadSource": "title"}) is True
+    assert codex_startup.is_auxiliary_thread({"id": "t"}, {"sessionStartSource": "background"}) is True
+    assert codex_startup.is_auxiliary_thread(
+        {"id": "t2", "ephemeral": False, "source": "vscode", "threadSource": "user", "canAcceptDirectInput": True},
+        {"ephemeral": False, "sessionStartSource": "clear"},
+    ) is False
+
+
+def test_milestone_observer_stops_reattach_when_owner_exits(tmp_path):
+    import codex_app_server_worker as worker
+    import queue as queue_mod
+
+    class FakeRpc:
+        def __init__(self, msgs):
+            self.notifications = queue_mod.Queue()
+            for m in msgs:
+                self.notifications.put(m)
+            self.acked = []
+
+        def notify(self, method, params=None):
+            self.acked.append((method, params))
+
+    switched = []
+    reconnect_calls = []
+    rpc = FakeRpc([
+        {"method": "_link16/session", "params": {"seq": 1, "thread": {"id": "eph", "ephemeral": True}}},
+        {"method": "_link16/session", "params": {"seq": 2, "thread": {"id": "real-2", "cwd": str(tmp_path)}}},
+        {"method": "_transport_error", "params": {"message": "worker exited"}},
+    ])
+    obs = worker.MilestoneObserver(
+        rpc,
+        bot="bot-test",
+        root_thread="real-1",
+        state_dir=tmp_path,
+        workspace_root=tmp_path,
+        reconnect=lambda: reconnect_calls.append(obs.root_thread) or FakeRpc([]),
+        on_session_switch=lambda tid, cwd: switched.append(tid),
+        should_reattach=lambda: False,
+    )
+    obs._run()
+    assert obs.root_thread == "real-2"
+    assert switched == ["real-2"]
+    assert reconnect_calls == []
+    assert ("_link16/ack", {"seq": 1}) in rpc.acked
+    assert ("_link16/ack", {"seq": 2}) in rpc.acked
+
+
 def test_kimi_supervise_restarts_observer_on_rebind(monkeypatch):
     spawned = []
     terminated = []

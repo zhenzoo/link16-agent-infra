@@ -262,9 +262,11 @@ def _attach_rpc(url: str, *, thread_id: str, cwd) -> "RpcConnection":
 
 class MilestoneObserver:
     def __init__(self, rpc: RpcConnection, *, bot: str, root_thread: str, state_dir: Path, workspace_root: Path,
-                 reconnect=None):
+                 reconnect=None, on_session_switch=None, should_reattach=None):
         self.rpc = rpc
-        self.reconnect = reconnect   # 可调用对象 → 新 RpcConnection（断线自愈）；None = 断了就结束（老行为）
+        self.reconnect = reconnect
+        self.on_session_switch = on_session_switch
+        self.should_reattach = should_reattach
         self.bot = bot
         self.root_thread = root_thread
         self.state_dir = state_dir
@@ -295,13 +297,18 @@ class MilestoneObserver:
                 params = message.get("params") or {}
                 thread = params.get("thread") or {}
                 new_id = str(thread.get("id") or "")
-                if new_id and new_id != self.root_thread:
+                if new_id and new_id != self.root_thread and not codex_startup.is_auxiliary_thread(thread):
                     old_id = self.root_thread
                     self.root_thread = new_id
                     if thread.get("cwd"):
                         self.workspace_root = Path(thread["cwd"])
                     self.accumulator = MilestoneAccumulator()
                     _append_jsonl(ledger, {"kind": "session_switched", "ts": int(time.time()), "previous": old_id, "thread": new_id})
+                    if self.on_session_switch:
+                        try:
+                            self.on_session_switch(new_id, self.workspace_root)
+                        except Exception:  # noqa: BLE001
+                            pass
                 if params.get("seq") is not None:
                     self.rpc.notify("_link16/ack", {"seq": params["seq"]})
                 continue
@@ -339,10 +346,14 @@ class MilestoneObserver:
             return False
         delay, since, alerted = 1, time.time(), False
         while not self.stop.is_set():
+            if self.should_reattach and not self.should_reattach():
+                return False
             try:
                 self.rpc = self.reconnect()
-            except Exception as exc:          # noqa: BLE001 —— app-server 没起来/端口没了都算这类
+            except Exception as exc:  # noqa: BLE001
                 _append_jsonl(ledger, {"kind": "reattach_failed", "ts": int(time.time()), "message": repr(exc)})
+                if self.should_reattach and not self.should_reattach():
+                    return False
             else:
                 _append_jsonl(ledger, {"kind": "reattached", "ts": int(time.time()), "thread": self.root_thread})
                 if alerted:
@@ -605,7 +616,7 @@ def _new_root_thread(rpc, cwd, timeout=codex_startup.STARTUP_TIMEOUT_SEC):
         if msg.get("method") != "_link16/session":
             continue
         thread = (msg.get("params") or {}).get("thread") or {}
-        if thread.get("forkedFromId") or isinstance(thread.get("source"), dict):
+        if codex_startup.is_auxiliary_thread(thread):
             continue
         if not thread.get("id") or not thread.get("cwd"):
             raise RuntimeError("终端会话响应缺少 thread.id/cwd，协议不兼容")
@@ -719,15 +730,49 @@ def observe(args) -> int:
             rpc = _attach_rpc(args.url, thread_id=args.thread, cwd=cwd)
         elif not mirrored:
             raise RuntimeError("直连 app-server 的观察者需要已有 thread；新线程应观察 TUI 事件流")
+        owner_worker_pid = None
+        owner_profile = None
+        if args.startup_id:
+            for kind in ("ready", "startup"):
+                rec = codex_startup.read_state(codex_startup.state_path(state_dir, args.bot, kind))
+                if codex_startup.matches(rec, bot=args.bot, startup_id=args.startup_id):
+                    if rec.get("worker_pid"):
+                        owner_worker_pid = int(rec["worker_pid"])
+                    if rec.get("profile"):
+                        owner_profile = rec["profile"]
+                    if owner_worker_pid:
+                        break
         codex_startup.atomic_write_json(_thread_state_path(state_dir, args.bot), {
             "thread_id": args.thread, "cwd": str(cwd), "startup_id": args.startup_id,
-            "profile": os.environ.get(agent_runtime.PROFILE_ENV),
+            "profile": os.environ.get(agent_runtime.PROFILE_ENV) or owner_profile,
         })
+
+        def should_reattach():
+            if not args.startup_id:
+                return True
+            latest = codex_startup.read_state(codex_startup.state_path(state_dir, args.bot))
+            if latest.get("startup_id") and latest.get("startup_id") != args.startup_id:
+                return False
+            if owner_worker_pid and not codex_startup.process_alive(owner_worker_pid):
+                return False
+            return True
+
+        observer_ref = {}
+
+        def reconnect_rpc():
+            current_thread = observer_ref["obs"].root_thread if "obs" in observer_ref else args.thread
+            current_cwd = observer_ref["obs"].workspace_root if "obs" in observer_ref else cwd
+            if mirrored:
+                return _attach_event_stream(args.url, current_thread, current_cwd)
+            return _attach_rpc(args.url, thread_id=current_thread, cwd=current_cwd)
+
         observer = MilestoneObserver(
             rpc, bot=args.bot, root_thread=args.thread, state_dir=state_dir, workspace_root=cwd,
-            reconnect=(lambda: _attach_event_stream(args.url, args.thread, cwd)) if mirrored
-                      else (lambda: _attach_rpc(args.url, thread_id=args.thread, cwd=cwd)),
+            reconnect=reconnect_rpc,
+            on_session_switch=lambda tid, _cwd: _observer_status(args, "bound", thread_id=tid),
+            should_reattach=should_reattach,
         )
+        observer_ref["obs"] = observer
         observer.start()
         _observer_status(args, "bound", thread_id=args.thread)
         print(f"[{args.bot}] 速记员上岗 thread={args.thread} url={args.url}", flush=True)
@@ -843,6 +888,7 @@ def run(args) -> int:
                 codex_startup.atomic_write_json(_thread_state_path(state_dir, args.bot), {
                     "thread_id": new_id,
                     "cwd": str(thread.get("cwd") or cwd),
+                    "startup_id": startup_id,
                     "profile": os.environ.get(agent_runtime.PROFILE_ENV) or "",
                     "ts": int(time.time()),
                 })

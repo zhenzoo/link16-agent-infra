@@ -131,6 +131,31 @@ class StartupProgress:
                 print(f"[Link16 +{self.record['elapsed_sec']:g}s] {detail}", flush=True)
 
 
+def is_auxiliary_thread(thread, request_params=None) -> bool:
+    thread = thread if isinstance(thread, dict) else {}
+    params = request_params if isinstance(request_params, dict) else {}
+    if thread.get("ephemeral") is True or params.get("ephemeral") is True:
+        return True
+    if thread.get("forkedFromId") or thread.get("parentThreadId") or thread.get("attachedToThreadId"):
+        return True
+    if isinstance(thread.get("source"), dict):
+        return True
+    if thread.get("canAcceptDirectInput") is False:
+        return True
+    if thread.get("agentRole") or thread.get("agentNickname"):
+        return True
+    if params.get("serviceName"):
+        return True
+    for holder in (thread, params):
+        thread_source = holder.get("threadSource")
+        if isinstance(thread_source, str) and thread_source.strip() and thread_source.strip() != "user":
+            return True
+    start_source = params.get("sessionStartSource")
+    if isinstance(start_source, str) and start_source.strip() and start_source.strip() not in {"startup", "clear"}:
+        return True
+    return False
+
+
 class TuiGateway:
     """Forward native frames, optionally override new-turn effort, and correlate receipts.
 
@@ -186,6 +211,12 @@ class TuiGateway:
         with self.condition:
             self.thread_info = {"id": thread["id"], "cwd": thread["cwd"]}
             self.condition.notify_all()
+
+    def _targets_active_thread(self, params) -> bool:
+        target = (params or {}).get("threadId")
+        with self.condition:
+            current = (self.thread_info or {}).get("id")
+        return not target or not current or target == current
 
     def _mirror(self, message):
         if not self.thread_info:
@@ -306,7 +337,8 @@ class TuiGateway:
                                     continue
                                 if error:
                                     self.fail("account/read: " + error.get("message", "请求被拒绝"))
-                            method = pending.pop(msg.get("id"), None)
+                            pending_session = pending.pop(msg.get("id"), None)
+                            method, req_params = pending_session if pending_session else (None, None)
                             turn_request = pending_turns.pop(msg.get("id"), None)
                             if turn_request:
                                 result = {} if msg.get("error") else msg.get("result") or {}
@@ -321,21 +353,22 @@ class TuiGateway:
                                         accepted_effort = effective_effort(turn_request.get("params") or {})
                                         self.on_turn_accepted(accepted_effort, turn_id)
                                 except (OSError, ValueError, TimeoutError):
-                                    pass  # Local receipt failure must not disconnect the live TUI.
+                                    pass
                             session = None
                             if method and not self.attached.is_set():
                                 if msg.get("error"):
                                     self.fail(f"{method}: {(msg['error'] or {}).get('message', '请求被拒绝')}")
                                 else:
                                     thread = (msg.get("result") or {}).get("thread") or {}
-                                    if not thread.get("id") or not thread.get("cwd"):
-                                        raise RuntimeError(f"{method} 响应缺少 thread.id/cwd，无法确认会话接入")
-                                    self._set_session(thread)
-                                    self.before_session(method, thread)
-                                    session = {"source": method, "thread_id": thread["id"]}
+                                    if not is_auxiliary_thread(thread, req_params):
+                                        if not thread.get("id") or not thread.get("cwd"):
+                                            raise RuntimeError(f"{method} 响应缺少 thread.id/cwd，无法确认会话接入")
+                                        self._set_session(thread)
+                                        self.before_session(method, thread)
+                                        session = {"source": method, "thread_id": thread["id"]}
                             elif method and self.attached.is_set() and not msg.get("error"):
                                 thread = (msg.get("result") or {}).get("thread") or {}
-                                if thread.get("id") and not thread.get("forkedFromId") and not isinstance(thread.get("source"), dict):
+                                if thread.get("id") and not is_auxiliary_thread(thread, req_params):
                                     self._switch_session(method, thread)
                             self._mirror(msg)
                             client.send(raw)
@@ -354,15 +387,17 @@ class TuiGateway:
                         pending_accounts[msg["id"]] = msg
                         self.on_request("account/read")
                     if msg.get("method") in {"thread/start", "thread/resume"}:
-                        if not self.attached.is_set():
-                            if "id" not in msg:
-                                raise RuntimeError("TUI 会话请求缺少 request id")
-                            pending[msg["id"]] = msg["method"]
-                            self.session_requested.set()
-                            self.on_request(msg["method"])
-                        elif "id" in msg:
-                            pending[msg["id"]] = msg["method"]
-                    if msg.get("method") in ("turn/start", "turn/steer"):
+                        req_params = msg.get("params") or {}
+                        if not is_auxiliary_thread(None, req_params):
+                            if not self.attached.is_set():
+                                if "id" not in msg:
+                                    raise RuntimeError("TUI 会话请求缺少 request id")
+                                pending[msg["id"]] = (msg["method"], req_params)
+                                self.session_requested.set()
+                                self.on_request(msg["method"])
+                            elif "id" in msg:
+                                pending[msg["id"]] = (msg["method"], req_params)
+                    if msg.get("method") in ("turn/start", "turn/steer") and self._targets_active_thread(msg.get("params")):
                         forwarded = self.turn_modifier(raw) if msg["method"] == "turn/start" else raw
                         if "id" in msg:
                             pending_turns[msg["id"]] = json.loads(forwarded)
