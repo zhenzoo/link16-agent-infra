@@ -234,6 +234,9 @@ def status_text(record):
     status = record.get("status")
     if status == "checking":
         return "正在检查更新…"
+    if status == "account_route_wait":
+        return (f"Codex 工作区路由查询失败，正在检查原代理到 ChatGPT 的连接，最多等待 {record['seconds']} 秒。"
+                "连接恢复后自动新建一次空会话，可发 /stop 取消。")
     if status == "updating":
         if record.get('stage') == 'responded':
             return "官方更新器已响应，正在处理更新…"

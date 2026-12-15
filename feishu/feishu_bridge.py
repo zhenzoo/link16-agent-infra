@@ -62,6 +62,7 @@ REPLY_POLL_SEC = 2
 READY_TIMEOUT_SEC = 30            # legacy Codex/custom 的默认启动窗口
 CLAUDE_READY_TIMEOUT_SEC = 90     # Claude Code 2.1.240 新机冷启实测约 42s；30s 会误判并把启动命令重复塞进 TUI
 CODEX_APP_SERVER_READY_TIMEOUT_SEC = codex_startup.STARTUP_TIMEOUT_SEC
+CODEX_ROUTE_WAIT_SEC = 360
 READY_POLL_SEC = 1.5             # 轮询间隔（先读后睡·首轮不空等）
 STARTUP_FAILURE_MAX_AGE_SEC = 24 * 60 * 60  # /screen 可回看最近一次已关闭失败 pane 的现场
 HANDOFF_RETRY_MAX_AGE_SEC = 6 * 60 * 60     # 已快照但未完成的手动 handoff 可在无活会话时重试
@@ -1897,6 +1898,10 @@ def _cleanup_failed_launch(bot, launch):
                           'pending_launch': None, 'runtime_processes': None})
 
 
+class _CodexRouteUnavailable(RuntimeError):
+    pass
+
+
 def _ensure_session_unlocked(bot):
     """返回 (workspace_id, pty, created, jsonl)。jsonl=该会话钉死的 transcript 路径(str)或 None。
     复用活会话时带出已钉的 jsonl；新 spawn 时探测新建 jsonl 钉死它（彻底绕开 marker+mtime 猜文件的串台坑）。"""
@@ -1996,11 +2001,17 @@ def _ensure_session_unlocked(bot):
                   'daemon_fp': wmux_session.daemon_fingerprint()}
         _merge_session(bot['name'], {**launch, 'failed_launch': launch, 'pending_launch': None,
                                      'agent': agent_runtime.runtime_name(bot), 'cwd': cwd})
+        failure_type = RuntimeError
         try:
             _cleanup_failed_launch(bot, launch)
         except Exception as exc:  # noqa: BLE001
             blog(bot['name'], f'启动失败工作区保留，下一次启动先清理同一窗口：{exc}')
-        raise RuntimeError(
+        else:
+            record = _codex_startup_record(startup_bot)
+            if (record.get("stage") == "failed" and record.get("account_route_exhausted") is True
+                    and record.get("profile") == launch["profile"] and not record.get("thread_id")):
+                failure_type = _CodexRouteUnavailable
+        raise failure_type(
             f"{agent_runtime.display_name(bot)} 启动未完成："
             + ((_load_startup_failure(bot["name"]) or {}).get("reason") or "未取得就绪信号") + "。"
             "失败现场已保存，请发 /screen 查看；桥没有向仍在启动的 TUI 重复塞命令。"
@@ -2078,6 +2089,55 @@ def _close_session_runtime_unlocked(bot):
     return result
 
 
+def _wait_codex_route(bot, proxy):
+    progress = bot.get("_update_progress")
+    if progress:
+        progress({"status": "account_route_wait", "seconds": CODEX_ROUTE_WAIT_SEC})
+    deadline = time.monotonic() + CODEX_ROUTE_WAIT_SEC
+    consecutive = 0
+    while time.monotonic() < deadline:
+        _check_startup_cancelled(bot)
+        result = network_route.probe_route(
+            "https://chatgpt.com/cdn-cgi/trace", "proxy", proxy,
+            timeout=min(3, max(.1, deadline - time.monotonic())), sample_bytes=1)
+        _check_startup_cancelled(bot)
+        consecutive = consecutive + 1 if result.ok else 0
+        if consecutive == 2:
+            return time.monotonic() <= deadline
+        pause_until = min(deadline, time.monotonic() + (2 if consecutive else 10))
+        while (remaining := pause_until - time.monotonic()) > 0:
+            time.sleep(min(1, remaining))
+            _check_startup_cancelled(bot)
+    return False
+
+
+def _new_session_unlocked(bot):
+    try:
+        return _ensure_session_unlocked(bot)
+    except _CodexRouteUnavailable as exc:
+        proxy = network_route.proxy_url()
+        if not proxy or not network_route._is_loopback_proxy(proxy):
+            raise
+        name = bot["name"]
+        before = load_session(name) or {}
+        if not before.get("startup_id") or not before.get("daemon_fp"):
+            raise
+        blog(name, "Codex 工作区路由查询失败，正在通过原代理检查 ChatGPT 连通性")
+        if not _wait_codex_route(bot, proxy):
+            raise RuntimeError(f"原代理访问 ChatGPT 未稳定恢复，已停止自动新建。{exc}") from exc
+        current = load_session(name) or {}
+        if (current.get("startup_id") != before["startup_id"]
+                or current.get("daemon_fp") != wmux_session.daemon_fingerprint()
+                or current.get("daemon_fp") != before["daemon_fp"]
+                or current.get("profile") != agent_runtime.profile_name(bot, required=True)
+                or any(current.get(k) for k in ("pty", "workspace_id", "pending_launch", "failed_launch"))
+                or codex_startup.state_path(STATE_DIR, name, "thread").exists()):
+            raise
+        _check_startup_cancelled(bot)
+        blog(name, "ChatGPT 连续两次连通，重新启动一次 Codex 空会话")
+        return _ensure_session_unlocked(bot)
+
+
 def replace_session(bot, defaults, *, create=False):
     """/close and /new are one transaction with external session creators."""
     with bridge_injection.injection_lock(STATE_DIR, "ensure-session", bot["name"]):
@@ -2088,7 +2148,7 @@ def replace_session(bot, defaults, *, create=False):
         agent_runtime.reset_account(bot, defaults)
         if create:
             session_work.clear(bot["name"], STATE_DIR)
-            result["session"] = _ensure_session_unlocked(bot)
+            result["session"] = _new_session_unlocked(bot)
         return result
 
 

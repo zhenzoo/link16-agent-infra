@@ -41,7 +41,7 @@ feishu/cron-jobs/
 - **为什么 YAML**：prompt 常多行 → YAML `|` 块干净、可注释；JSON 多行要转义丑；markdown 机器解析脆。
 - **向后兼容**：旧扁平 `cron-jobs.json` 仍读（`load_jobs` 合并两源、`(bot,name)` 去重、per-bot 优先）；新任务一律进 per-bot yaml。
 
-一条 job 的字段：`name`（唯一）· `cron`（5 段：分 时 日 月 周·周0=日）· `tz`（默认 Asia/Shanghai）· `enabled` · `prompt`（触发词·`--sop` 会自动生成"执行本仓 SOP-xxx"）· `desc`（人读·可选）· `fresh_session`（可选布尔值，关旧会话重启）· `clear_before`（可选布尔值，触发前原地 `/clear` 清上下文不重启）· `clear_guard_cmd`（可选完成标志检查命令，退出码 0 才放行 `/clear`）。
+一条 job 的字段：`name`（唯一）· `cron`（5 段：分 时 日 月 周·周0=日）· `tz`（默认 Asia/Shanghai）· `enabled` · `prompt`（触发词·`--sop` 会自动生成"执行本仓 SOP-xxx"；`action: session_refresh` 时可省）· `desc`（人读·可选）· `action`（可选，`session_refresh` 表示夜间静默安全 `/close` + `/new` 且不注入 prompt）· `fresh_session`（可选布尔值，关旧会话重启后派活）· `clear_before`（可选布尔值，触发前原地 `/clear` 清上下文不重启）· `clear_guard_cmd`（可选完成标志检查命令，退出码 0 才放行 `/clear` 或 `session_refresh`）。
 
 ## 3. 多机：只跑本机的 bot（零硬编码 host）
 守护进程每 tick **只【真触发】`job.bot ∈ 本机名册(bridge-bots.local.json)` 的任务**。
@@ -94,6 +94,8 @@ Claude/Kimi 仍走原有受保护提交分支；由守护进程登记的到点�
 需要按自然日隔离上下文的任务，可在本机对应任务的 YAML 中设置 `fresh_session: true`。到点登记后，Cron 确认旧会话空闲且当前交接已处理，再关闭旧工作区和原生运行进程、解除自动恢复指针，并启动新会话。回合忙、状态不明或有未确认交接时保留到点任务，等待下一次检查。开始投递后仍以原会话的原生回执为准。启动失败时沿原记录恢复，关闭后新出现的其他会话会保留。历史会话档案仍可查阅。手动 `fire` 沿用当前会话，适用于主人已先执行 `/close` 再回到新会话的补启动。
 
 需要跨档清除上下文记忆但不想反复关闭重启面板的任务，可在 YAML 中设置 `clear_before: true`（可选叠加 `clear_guard_cmd` 显式检查业务完成标志，例如 `python scripts/daily_batch.py check-clear-ready`）。到点后由唯一共享原语 `feishu/session_clear.py`（同时服务飞书 DM `/clear`、`bot_control.py clear` 与 Cron）先确认会话空闲、无待处理收件与活跃路由、且 `clear_guard_cmd` 返回 `0`，再按四平台统一发 `/clear` 并同步刷新底层会话绑定（AGY 清 route/session/cursor、Claude 清 route、Codex 网关与观察者跟随新 `thread/start`、Kimi 切换 `WireObserver` 到新 `wire.jsonl`）。若会话忙碌或完成标志未就绪，本轮不消耗启动预算，保持原会话并按 20 秒节拍延后复查。
+
+需要在夜间静默期单独执行一次安静的 `/close` + `/new`、且不注入任何触发 prompt 的任务，可在 YAML 中设置 `action: session_refresh`（可省略 `prompt`，推荐配 `clear_guard_cmd` 检查业务在途状态）。到点后 `bridge_cron.py` 记账本分钟一次并调用 `session_clear.refresh_session_context()`：先确认会话空闲、无未确认收件、无活跃路由、无弹窗选择且 `clear_guard_cmd` 返回 `0`（若已是未跑过回合的全新空会话则直接跳过），随后安全关闭旧工作区与所属运行时进程（Codex/Kimi 一并回收，保留 `chat_id`/`open_id`/`cwd`/`profile`）、写入闭合墓碑并冷启干净空会话。若当时会话忙碌或有在途任务，直接记录原因并跳过本轮刷新，绝不强杀或延后到白天打断手动任务。
 提交未确认时，后续恢复仍在原会话核对回执和草稿；原生接收合同见 [PLAN-1200](PLAN-1200-cron-native-receipt.md)。
 
 ### 4.2 到点先登记，受阻后继续恢复

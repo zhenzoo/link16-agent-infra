@@ -468,3 +468,128 @@ def test_kimi_supervise_restarts_observer_on_rebind(monkeypatch):
         kimi_native_worker.supervise(FakeNative(), ["obs"], log, bind=None, check_rebind=fake_rebind)
     assert len(spawned) == 2
     assert 1 in terminated
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex", "kimi", "agy"])
+def test_refresh_session_context_all_four_platforms_closes_and_starts_empty_without_prompt(clear_scene, runtime):
+    s = clear_scene
+    s.bot["agent"] = runtime
+    sd = Path(s.fb.STATE_DIR)
+    if runtime == "agy":
+        (sd / f"bridge-agy-session-{s.bot['name']}.json").write_text(
+            json.dumps({"conversation_id": "old-cid", "transcript_path": str(sd / "old.jsonl")}),
+            encoding="utf-8",
+        )
+        (sd / f"bridge-agy-stop-cursor-{s.bot['name']}.json").write_text(
+            json.dumps({"conversation_id": "old-cid"}),
+            encoding="utf-8",
+        )
+    elif runtime == "kimi":
+        (sd / f"bridge-kimi-thread-{s.bot['name']}.json").write_text(
+            json.dumps({"session": "kimi-old"}),
+            encoding="utf-8",
+        )
+    elif runtime == "codex":
+        s.fb._codex_startup_record = Mock(return_value={"thread_id": "codex-old"})
+
+    merged = []
+    s.fb._close_session_unlocked = Mock(return_value={"had_session": True, "reaped_pids": []})
+    s.fb._merge_session = Mock(side_effect=lambda name, patch: merged.append((name, patch)))
+    s.fb.clear_codex_thread = Mock()
+    s.fb._ensure_session_unlocked = Mock(return_value=("ws-new", "pty-new", True, {}))
+
+    res = session_clear.refresh_session_context(s.fb, s.bot, create=True, reason="cron:nightly")
+    assert res["ok"] is True
+    assert res["refreshed"] is True
+    assert res["status"] == "refreshed"
+    assert res["runtime"] == runtime
+    assert res["workspace_id"] == "ws-new"
+    assert res["pty"] == "pty-new"
+    s.fb._close_session_unlocked.assert_called_once_with(s.bot)
+    s.fb.clear_codex_thread.assert_called_once_with(s.bot["name"])
+    s.fb._ensure_session_unlocked.assert_called_once_with(s.bot)
+    s.fb._inject.assert_not_called()
+    assert merged and merged[0][1]["workspace_id"] is None
+    if runtime == "agy":
+        assert not (sd / f"bridge-agy-stop-cursor-{s.bot['name']}.json").exists()
+
+
+def test_refresh_session_context_skips_busy_active_route_guard_fail_and_already_fresh(clear_scene):
+    s = clear_scene
+    s.bot["agent"] = "agy"
+    sd = Path(s.fb.STATE_DIR)
+    s.fb._close_session_unlocked = Mock(return_value={"had_session": True})
+    s.fb._ensure_session_unlocked = Mock(return_value=("ws-new", "pty-new", True, {}))
+
+    already = session_clear.refresh_session_context(s.fb, s.bot, create=True)
+    assert already["ok"] is True
+    assert already["refreshed"] is False
+    assert already["status"] == "already_fresh"
+    s.fb._close_session_unlocked.assert_not_called()
+
+    (sd / f"bridge-agy-session-{s.bot['name']}.json").write_text(
+        json.dumps({"conversation_id": "live-cid"}),
+        encoding="utf-8",
+    )
+    s.fb.bridge_activity.read_activity.return_value = {"state": "active", "reason": "running"}
+    with pytest.raises(session_clear.ClearDeferredError):
+        session_clear.refresh_session_context(s.fb, s.bot, create=True)
+    s.fb._close_session_unlocked.assert_not_called()
+
+    s.fb.bridge_activity.read_activity.return_value = {"state": "idle"}
+    turn_delivery_guard.activate(sd, s.bot["name"], {"kind": "p2a"}, session="live-cid")
+    with pytest.raises(session_clear.ClearDeferredError):
+        session_clear.refresh_session_context(s.fb, s.bot, create=True)
+    turn_delivery_guard.clear_route(sd, s.bot["name"])
+    s.fb._close_session_unlocked.assert_not_called()
+
+    guard_script = sd / "busy_guard.py"
+    guard_script.write_text(
+        "import json, sys; print(json.dumps({'ready_to_clear': False, 'flag': 'post_in_flight'})); sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(session_clear.ClearDeferredError, match="post_in_flight"):
+        session_clear.refresh_session_context(s.fb, s.bot, guard_cmd=f'python "{guard_script}"', create=True)
+    s.fb._close_session_unlocked.assert_not_called()
+
+
+def test_bridge_cron_tick_runs_session_refresh_once_without_inbox_prompt(clear_scene, monkeypatch):
+    s = clear_scene
+    s.bot["agent"] = "agy"
+    sd = Path(s.fb.STATE_DIR)
+    (sd / f"bridge-agy-session-{s.bot['name']}.json").write_text(
+        json.dumps({"conversation_id": "old-cid"}),
+        encoding="utf-8",
+    )
+    s.fb._close_session_unlocked = Mock(return_value={"had_session": True})
+    s.fb._merge_session = Mock()
+    s.fb.clear_codex_thread = Mock()
+    s.fb._ensure_session_unlocked = Mock(return_value=("ws-0405", "pty-0405", True, {}))
+    s.fb.load_bots = Mock(return_value=[s.bot])
+    refresh_job = {
+        "bot": s.bot["name"],
+        "name": "nightly-refresh",
+        "cron": "* * * * *",
+        "tz": "Asia/Shanghai",
+        "enabled": True,
+        "action": "session_refresh",
+    }
+    monkeypatch.setitem(sys.modules, "feishu_bridge", s.fb)
+    monkeypatch.setattr(cron, "load_jobs", lambda: [refresh_job])
+    monkeypatch.setattr(cron, "_save_lastfire", lambda d: None)
+    monkeypatch.setattr(cron, "_recover_pending", lambda jobs: None)
+    monkeypatch.setattr(cron, "_watchdog_waiting_for_short_limit", lambda name: False)
+
+    assert cron.fire(refresh_job, dry_run=True) is True
+    s.fb._close_session_unlocked.assert_not_called()
+
+    lastfire = {}
+    cron._tick(lastfire)
+    assert f"{s.bot['name']}:nightly-refresh" in lastfire
+    s.fb._close_session_unlocked.assert_called_once()
+    s.fb._ensure_session_unlocked.assert_called_once()
+    s.fb._inject.assert_not_called()
+    assert s.inbox.due_rows() == []
+
+    cron._tick(lastfire)
+    assert s.fb._close_session_unlocked.call_count == 1

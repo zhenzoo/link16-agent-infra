@@ -89,6 +89,22 @@ class ReadyContractTests(unittest.TestCase):
                 worker._wait_rpc("ws://127.0.0.1:1", server=server)
             connect_rpc.assert_not_called()
 
+    def test_only_new_threads_using_the_configured_local_proxy_can_wait(self):
+        proxy = "http://127.0.0.1:7890"
+        env = {"HTTPS_PROXY": proxy}
+        gateway = startup.TuiGateway("unused", mock.Mock())
+        with mock.patch.object(bridge.network_route, "proxy_url", return_value=proxy):
+            self.assertFalse(worker._route_wait_eligible(gateway, None, env))
+            gateway.route_exhausted = True
+            self.assertTrue(worker._route_wait_eligible(gateway, None, env))
+            self.assertFalse(worker._route_wait_eligible(gateway, "existing", env))
+            for other in ({}, {"HTTPS_PROXY": proxy + "1"}, {**env, "NO_PROXY": "chatgpt.com"}):
+                self.assertFalse(worker._route_wait_eligible(gateway, None, other))
+            for event in (gateway.turn_requested, gateway.session_requested, gateway.attached):
+                event.set()
+                self.assertFalse(worker._route_wait_eligible(gateway, None, env))
+                event.clear()
+
     def test_disconnected_rpc_wakes_pending_request_immediately(self):
         def upstream(ws):
             ws.recv()
@@ -109,7 +125,7 @@ class ReadyContractTests(unittest.TestCase):
 class GatewayTests(unittest.TestCase):
     def account_case(self, *, failures=1, message="workspace routing discovery timed out",
                      code=-32603, params=None, method="account/read", attached=False,
-                     session_requested=False):
+                     session_requested=False, turn_requested=False):
         calls, retries = [], []
         def upstream(ws):
             for raw in ws:
@@ -128,6 +144,8 @@ class GatewayTests(unittest.TestCase):
                 gateway.attached.set()
             if session_requested:
                 gateway.session_requested.set()
+            if turn_requested:
+                gateway.turn_requested.set()
             try:
                 with connect(gateway.start(), proxy=None) as tui:
                     request = {"id": "account-1", "method": method,
@@ -139,6 +157,7 @@ class GatewayTests(unittest.TestCase):
                     self.assertEqual(gateway.attached.is_set(), attached)
                 # Connection teardown must not erase the original RPC failure.
                 gateway.failed.wait(.1)
+                self.assertEqual(gateway.route_exhausted, len(calls) == 3 and "error" in reply)
                 return reply, calls, retries, gateway.error
             finally:
                 gateway.close()
@@ -173,7 +192,7 @@ class GatewayTests(unittest.TestCase):
         for overrides in ({"message": "authentication required", "code": 401},
                           {"params": {"refreshToken": True}},
                           {"method": "turn/start"}, {"attached": True},
-                          {"session_requested": True}):
+                          {"session_requested": True}, {"turn_requested": True}):
             with self.subTest(overrides=overrides):
                 reply, calls, retries, _ = self.account_case(**overrides)
                 self.assertIn("error", reply)
