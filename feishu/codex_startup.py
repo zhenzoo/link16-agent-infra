@@ -149,6 +149,8 @@ class TuiGateway:
         self.on_retry = on_retry or (lambda method, attempt, limit: None)
         self.on_session_change = on_session_change or (lambda method, thread: None)
         self.account_retries = 0
+        self.route_exhausted = False
+        self.turn_requested = threading.Event()
         self.session_requested = threading.Event()
         self.attached = threading.Event()
         self.failed = threading.Event()
@@ -284,7 +286,8 @@ class TuiGateway:
                                 # Retry only that explicit transient, read-only
                                 # failure. Never replay auth refreshes or turns.
                                 with self.condition:
-                                    retry = (not self.session_requested.is_set()
+                                    route = (not self.session_requested.is_set()
+                                             and not self.turn_requested.is_set()
                                              and not self.attached.is_set()
                                              and not self.failed.is_set()
                                              and not self.stopped
@@ -293,8 +296,10 @@ class TuiGateway:
                                              and error.get("code") == -32603
                                              and error.get("message") in {
                                                  "workspace routing discovery timed out",
-                                                 "workspace routing discovery failed"}
-                                             and self.account_retries < ACCOUNT_DISCOVERY_ATTEMPTS - 1)
+                                                 "workspace routing discovery failed"})
+                                    retry = route and self.account_retries < ACCOUNT_DISCOVERY_ATTEMPTS - 1
+                                    if route and not retry:
+                                        self.route_exhausted = True
                                     if retry:
                                         self.account_retries += 1
                                         attempt = self.account_retries + 1
@@ -363,6 +368,7 @@ class TuiGateway:
                         elif "id" in msg:
                             pending[msg["id"]] = msg["method"]
                     if msg.get("method") in ("turn/start", "turn/steer"):
+                        self.turn_requested.set()
                         forwarded = self.turn_modifier(raw) if msg["method"] == "turn/start" else raw
                         if "id" in msg:
                             pending_turns[msg["id"]] = json.loads(forwarded)

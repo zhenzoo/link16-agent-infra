@@ -745,6 +745,18 @@ def observe(args) -> int:
         slot.release()
 
 
+def _route_wait_eligible(gateway, root_thread, env):
+    if (not gateway.route_exhausted or root_thread or gateway.session_requested.is_set()
+            or gateway.turn_requested.is_set() or gateway.attached.is_set()):
+        return False
+    import network_route
+    from urllib.request import proxy_bypass_environment
+    proxy = env.get("https_proxy") or env.get("HTTPS_PROXY") or env.get("all_proxy") or env.get("ALL_PROXY")
+    bypass = env.get("no_proxy") or env.get("NO_PROXY", "")
+    return bool(proxy and proxy == network_route.proxy_url() and network_route._is_loopback_proxy(proxy)
+                and proxy.startswith("http://") and not proxy_bypass_environment("chatgpt.com", {"no": bypass}))
+
+
 def run(args) -> int:
     codex = Path(args.codex).expanduser().resolve()
     cwd = Path(args.cwd).expanduser().resolve()
@@ -887,6 +899,8 @@ def run(args) -> int:
             deadline = time.monotonic() + codex_startup.STARTUP_TIMEOUT_SEC
             while not gateway.attached.wait(.05):
                 if gateway.failed.is_set():
+                    if _route_wait_eligible(gateway, root_thread, env):
+                        progress.record["account_route_exhausted"] = True
                     raise RuntimeError(gateway.error)
                 if tui.poll() is not None:
                     raise RuntimeError(f"Codex 终端在会话接入前退出，退出码 {tui.returncode}")
