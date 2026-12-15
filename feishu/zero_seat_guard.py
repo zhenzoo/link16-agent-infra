@@ -11,9 +11,9 @@ Enforces the owner's 2026-11-30 hard rule for registered 0-seat orchestrators
     consuming their own context window or doing specialist work directly.
   - Legitimate 0-seat coordination operations remain explicitly allowed:
       * Coordination CLIs: ``session_work.py``, ``send_feishu_msg.py``,
-        ``send_feishu_file.py``, ``bot_control.py``, ``bridge_history.py``,
-        ``proactive_*.py``, ``refresh-board.py``, ``text_lint.py``,
-        ``open_local.py``, ``agent_profile_cli.py platforms``,
+        ``send_feishu_media.py``, ``send_feishu_file.py``, ``bot_control.py``,
+        ``bridge_history.py``, ``proactive_*.py``, ``refresh-board.py``,
+        ``text_lint.py``, ``open_local.py``, ``agent_profile_cli.py platforms``,
         ``zero_seat_guard.py``.
       * Coordination files: ``PLAN-890*``, own ``scratch/`` delegation briefs
         and lint drafts, own ``feishu/_state/proactive/<bot>/`` state files,
@@ -83,6 +83,7 @@ SEARCH_OR_WEB_TOOLS = frozenset({
 ALLOWED_COORD_SCRIPTS = frozenset({
     "session_work.py",
     "send_feishu_msg.py",
+    "send_feishu_media.py",
     "send_feishu_file.py",
     "bot_control.py",
     "bridge_history.py",
@@ -1111,7 +1112,7 @@ def _deny_message(bot: str, tool_name: str, detail: str) -> str:
         "按主人 11/30 硬约束：调研、查仓库/历史、改代码/文档、跑业务脚本一律通过 `send_feishu_msg.py` / "
         "`proactive_dispatch.py` 派给对应专业智能体（如 `tb26-link16`、`tb26-baseball-2..8`、`tx26-3d-model`），"
         "严禁 0 号位亲自查代码/查历史占用上下文或越界修改。\n"
-        "允许的 0 号位合法动作：`session_work.py`、`send_feishu_msg.py`、`bot_control.py`、`bridge_history.py`、"
+        "允许的 0 号位合法动作：`session_work.py`、`send_feishu_msg.py`、`send_feishu_media.py`、`send_feishu_file.py`、`bot_control.py`、`bridge_history.py`、"
         "`proactive_*` / `refresh-board.py`、`text_lint.py`、读写 `PLAN-890` / `scratch/` 转交稿与自有 `proactive/<bot>/` 状态，"
         "以及只读自身收件箱附件 `feishu/_state/inbox/<bot>/`。"
     )

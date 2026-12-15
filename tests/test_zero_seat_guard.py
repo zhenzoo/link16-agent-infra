@@ -31,6 +31,8 @@ def test_zero_seat_allows_all_legitimate_coordination_commands_and_files():
     allowed_cmds = [
         'python "C:/410_VibeCoding/Post/link16-agent-infra/feishu/session_work.py" decide --turn-key k --action keep',
         'python feishu/send_feishu_msg.py --bot tb26-baseball --to-agent tb26-link16 --text "阶段1；核对 | 回报"',
+        'python feishu/send_feishu_media.py --bot tb26-baseball --media "C:/tmp/fig1.png" --media "C:/tmp/fig2.png" --check-size --json',
+        'python feishu/send_feishu_media.py --bot tb26-baseball --media "C:/tmp/fig1.png" --receipt "C:/tmp/scratch/media-receipt.json"',
         'python feishu/bot_control.py inspect --target tb26-baseball-4',
         'python feishu/bridge_history.py --bot tb26-baseball-8 --recent 10',
         'python feishu/proactive_workbench_sync.py status --bot tb26-baseball',
@@ -83,6 +85,8 @@ def test_zero_seat_blocks_self_research_code_edit_history_and_chained_smuggling(
         ("exec_command", {"cmd": "python feishu/session_work.py show && git diff"}),
         ("run_command", {"CommandLine": "python feishu/text_lint.py $(whoami)"}),
         ("run_command", {"CommandLine": "python feishu/feishu_bridge.py status"}),
+        ("run_command", {"CommandLine": 'python feishu/send_feishu_media.py --bot tb26-baseball --media "C:/tmp/fig1.png" --check-size && git status'}),
+        ("run_command", {"CommandLine": "python scripts/business_job.py --run"}),
     ]
     for tool, args in blocked_cases:
         res = zsg.evaluate_tool_call(
@@ -259,3 +263,78 @@ def test_zero_seat_allows_own_inbox_attachments_readonly_and_blocks_other_bots_o
     assert deny_proc.returncode == 0
     assert json.loads(deny_proc.stdout)["decision"] == "deny"
     assert (tmp_path / "zero-seat-audit-tb26-baseball.jsonl").is_file()
+
+
+@pytest.mark.parametrize(
+    "runtime,tool_key,tool_name,arg_key",
+    [
+        ("agy", "toolCall", "run_command", "CommandLine"),
+        ("claude", "flat", "Bash", "command"),
+        ("codex", "flat", "PowerShell", "command"),
+        ("kimi", "kimi", "Shell", "command"),
+    ],
+)
+def test_unified_pretool_hook_allows_send_feishu_media_across_all_4_platforms(
+    tmp_path, runtime, tool_key, tool_name, arg_key
+):
+    env = os.environ.copy()
+    env["FEISHU_BRIDGE_SESSION"] = "tb26-baseball"
+    env["FEISHU_BRIDGE_OUTBOX_DIR"] = str(tmp_path)
+    env["LINK16_ZERO_SEAT_GUARD"] = "enforce"
+    cmds = [
+        'python feishu/send_feishu_media.py --bot tb26-baseball --media "C:/tmp/a.png" --media "C:/tmp/b.png" --check-size --json',
+        'python "C:/410_VibeCoding/Post/link16-agent-infra/feishu/send_feishu_media.py" --bot tb26-baseball --media "C:/tmp/a.png" --receipt "C:/tmp/scratch/r.json"',
+    ]
+    for cmd in cmds:
+        if tool_key == "toolCall":
+            payload = {"toolCall": {"name": tool_name, "args": {arg_key: cmd}}}
+        elif tool_key == "kimi":
+            payload = {"client_type": "kimi_code_cli", "tool_name": tool_name, "tool_input": {arg_key: cmd}}
+        else:
+            payload = {"tool_name": tool_name, "tool_input": {arg_key: cmd}}
+        proc = subprocess.run(
+            [sys.executable, str(HOOK_SCRIPT), "--runtime", runtime],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+        )
+        assert proc.returncode == 0, f"{runtime} failed: {proc.stdout} {proc.stderr}"
+        if runtime == "agy":
+            assert json.loads(proc.stdout) == {"decision": "allow"}
+        else:
+            assert proc.stdout.strip() == ""
+            assert proc.stderr.strip() == ""
+    assert not (tmp_path / "zero-seat-audit-tb26-baseball.jsonl").exists()
+
+
+def test_send_feishu_media_preserves_plan920_cross_bot_identity_isolation(tmp_path):
+    media_script = ROOT / "feishu" / "send_feishu_media.py"
+    img = tmp_path / "sample.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+    for caller, target_bot in (
+        ("tb26-baseball-8", "tb26-baseball"),
+        ("tb26-baseball", "tb26-baseball-8"),
+    ):
+        env = os.environ.copy()
+        env["FEISHU_BRIDGE_SESSION"] = caller
+        env["PYTHONIOENCODING"] = "utf-8"
+        blocked = subprocess.run(
+            [sys.executable, str(media_script), "--bot", target_bot, "--media", str(img), "--check-size", "--json"],
+            capture_output=True, text=True, encoding="utf-8", env=env, timeout=30,
+        )
+        blob = (blocked.stdout or "") + (blocked.stderr or "")
+        assert blocked.returncode != 0
+        assert "身份越界" in blob
+
+    self_env = os.environ.copy()
+    self_env["FEISHU_BRIDGE_SESSION"] = "tb26-baseball"
+    self_env["PYTHONIOENCODING"] = "utf-8"
+    allowed = subprocess.run(
+        [sys.executable, str(media_script), "--bot", "tb26-baseball", "--media", str(img), "--check-size", "--json"],
+        capture_output=True, text=True, encoding="utf-8", env=self_env, timeout=30,
+    )
+    assert allowed.returncode == 0, f"expected self check-size pass: {allowed.stdout} {allowed.stderr}"
+    data = json.loads(allowed.stdout)
+    assert data["ok"] is True
+    assert data["items"][0]["msg_type"] == "image"
+    assert data["items"][0]["status"] == "ok"
