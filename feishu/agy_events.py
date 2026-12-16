@@ -98,6 +98,15 @@ _HARD_ERROR_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "模型或服务端接口不存在（404 NOT_FOUND）",
     ),
     (
+        "inline_media_budget",
+        re.compile(
+            r"(?:mediaresolve|inline\s+media\s+budget\s+exceeded|"
+            r"request\s+media\s+exceeds\s+limit)",
+            re.IGNORECASE,
+        ),
+        "内联媒体超 24 MiB 单请求硬上限（需 /new 清会话并改用单视频子代理审片）",
+    ),
+    (
         "policy_or_budget",
         re.compile(
             r"(?:invalid_argument|invalid_prompt|policy\s+violation|safety\s+block|"

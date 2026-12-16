@@ -32,6 +32,7 @@ for _p in (str(FEISHU_DIR), str(HOOKS_DIR)):
 import a2a_anti_loop  # noqa: E402
 import agy_auto_continue  # noqa: E402
 import agy_events  # noqa: E402
+import agy_media_guard  # noqa: E402
 import bridge_env  # noqa: E402
 import bridge_inbox  # noqa: E402
 import bridge_injection  # noqa: E402
@@ -47,6 +48,8 @@ AGY_BRIDGE_POLICY = (
     "3) 群聊（a2a/p2a-ext）仅需消化其他 bot 回执或验收结单、无需回群时，"
     "最终只输出 [NO_REPLY] 即可静默结单，不发群卡片也不触发互回循环；"
     "主人私聊（p2a）严禁使用 [NO_REPLY] 静默结单或刷字面 [NO_REPLY] 卡片。"
+    "4) Antigravity 单请求内联媒体硬上限为 24 MiB（25,165,824 字节，Base64 膨胀约 1.33 倍，超限会永久锁死会话）；"
+    "严禁在主会话直接 read_file >3 MiB 视频/音频，每条原片须委派一次性 invoke_subagent（每子代理只审 1 条，单条 >13.5 MiB 先用 ffmpeg 转 <=6 MiB 审片副本），多张图片先缩至 <=720px JPG 再 read_file。"
 )
 
 
@@ -357,9 +360,9 @@ def _handle_pre_invocation(sd: Path, bot: str, inp: dict) -> None:
         _emit({})
 
 
-def _handle_pre_tool_use(inp: dict) -> None:
+def _handle_pre_tool_use(inp: dict, *, is_subagent: bool = False) -> None:
     tool_call = inp.get("toolCall") if isinstance(inp.get("toolCall"), dict) else {}
-    if tool_call.get("name") == "ask_question":
+    if not is_subagent and tool_call.get("name") == "ask_question":
         _emit({
             "decision": "deny",
             "reason": (
@@ -368,6 +371,10 @@ def _handle_pre_tool_use(inp: dict) -> None:
                 "并继续不依赖该决定的工作。"
             ),
         })
+        return
+    media_deny = agy_media_guard.check_pre_tool_use(inp, is_subagent=is_subagent)
+    if media_deny:
+        _emit(media_deny)
         return
     _emit({"decision": "allow"})
 
@@ -765,6 +772,17 @@ def main() -> int:
     event = str(inp.get("hookEventName") or "")
     bot = os.environ.get("FEISHU_BRIDGE_SESSION")
     if not bot:
+        if event == "PreToolUse":
+            is_sub = bool(
+                bridge_env.nested_agent(inp)
+                or inp.get("parentConversationId")
+                or inp.get("isSubagent")
+                or inp.get("subagentType")
+            )
+            media_deny = agy_media_guard.check_pre_tool_use(inp, is_subagent=is_sub)
+            if media_deny:
+                _emit(media_deny)
+                return 0
         if event == "PostToolUse" and not bridge_env.nested_agent(inp):
             lint_resp = _post_tool_file_lint(inp)
             if lint_resp:
@@ -787,10 +805,20 @@ def main() -> int:
         _noop(event)
         return 0
     if bridge_env.nested_agent(inp):
+        if event == "PreToolUse":
+            media_deny = agy_media_guard.check_pre_tool_use(inp, is_subagent=True)
+            if media_deny:
+                _emit(media_deny)
+                return 0
         _noop(event)
         return 0
     sd = _state_dir()
     if _is_agy_subagent(sd, bot, inp, event):
+        if event == "PreToolUse":
+            media_deny = agy_media_guard.check_pre_tool_use(inp, is_subagent=True)
+            if media_deny:
+                _emit(media_deny)
+                return 0
         _noop(event)
         return 0
     if event == "SessionStart":

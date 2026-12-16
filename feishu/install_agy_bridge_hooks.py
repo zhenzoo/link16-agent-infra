@@ -47,6 +47,10 @@ def bridge_hook_spec(repo: Path) -> dict:
                 "hooks": [{"type": "command", "command": cmd, "timeout": 10}],
             },
             {
+                "matcher": "read_file",
+                "hooks": [{"type": "command", "command": cmd, "timeout": 10}],
+            },
+            {
                 "matcher": "*",
                 "hooks": [{"type": "command", "command": zero_seat_cmd, "timeout": 5}],
             },
@@ -96,6 +100,7 @@ def hooks_plan(agy_home: Path, repo: Path) -> tuple[dict, str | None]:
     required_files = [
         repo / "feishu" / "hooks" / "bridge_agy_hook.py",
         repo / "feishu" / "hooks" / "bridge_zero_seat_pretool.py",
+        repo / "feishu" / "agy_media_guard.py",
     ]
     missing = [str(path) for path in required_files if not path.is_file()]
     if missing:
