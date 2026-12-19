@@ -22,10 +22,11 @@ RESPONSE_TTL_SECONDS = 600.0
 POLL_INTERVAL_SECONDS = 0.25
 HEARTBEAT_INTERVAL_SECONDS = 5.0
 _GLOB_CHARS = frozenset("*?[]")
+ALLOWED_DESKTOP_LAUNCHABLES = frozenset({".exe", ".msi", ".lnk"})
 BLOCKED_EXTENSIONS = frozenset({
-    ".exe", ".bat", ".cmd", ".com", ".msi", ".msp",
+    ".bat", ".cmd", ".com", ".msp",
     ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse",
-    ".wsf", ".wsh", ".scr", ".pif", ".hta", ".lnk", ".reg",
+    ".wsf", ".wsh", ".scr", ".pif", ".hta", ".reg",
     ".msc", ".cpl", ".jar", ".dll", ".sys", ".drv", ".ocx",
 })
 

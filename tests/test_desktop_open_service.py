@@ -18,7 +18,7 @@ if OPEN_LOCAL_SCRIPTS.is_dir():
 import desktop_open_service as dos
 
 
-def test_validate_request_path_blocks_executables_and_unsafe_targets(tmp_path):
+def test_validate_request_path_allows_desktop_executables_and_blocks_scripts(tmp_path):
     ok_html = tmp_path / "board.html"
     ok_html.write_text("<html><title>Board</title></html>", encoding="utf-8")
     assert dos.validate_request_path(str(ok_html)) == ok_html.resolve()
@@ -27,7 +27,12 @@ def test_validate_request_path_blocks_executables_and_unsafe_targets(tmp_path):
     ok_png.write_bytes(b"\x89PNG\r\n\x1a\n")
     assert dos.validate_request_path(str(ok_png)) == ok_png.resolve()
 
-    for ext in (".exe", ".bat", ".cmd", ".ps1", ".vbs", ".lnk", ".msi"):
+    for ext in (".mp4", ".exe", ".lnk", ".msi"):
+        good = tmp_path / f"app{ext}"
+        good.write_bytes(b"MZ" if ext == ".exe" else b"data")
+        assert dos.validate_request_path(str(good)) == good.resolve()
+
+    for ext in (".bat", ".cmd", ".ps1", ".vbs", ".reg", ".dll"):
         bad = tmp_path / f"danger{ext}"
         bad.write_text("x", encoding="utf-8")
         with pytest.raises(ValueError, match="blocked_extension"):
@@ -178,3 +183,65 @@ def test_windows_visibility_html_title_and_preexisting_activation(tmp_path):
     sel2, err2 = wv.select_target(after_photo, before_photo, png_file, before_foreground=999, current_foreground=202)
     assert err2 is None and sel2 is not None
     assert sel2[1] == "exact_filename_activated_after_open" and sel2[2] is True
+
+
+def test_windows_visibility_exe_mp4_and_process_detachment(tmp_path):
+    if not OPEN_LOCAL_SCRIPTS.is_dir():
+        pytest.skip("open-local scripts not installed")
+    import windows_visibility as wv
+
+    exe_file = tmp_path / "TopSAP.exe"
+    exe_file.write_bytes(b"MZ")
+    mp4_file = tmp_path / "kunpeng_demo_clip.mp4"
+    mp4_file.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+    class FakeDesktop:
+        def __init__(self, images, ptable, alive_pids, cmdlines=None):
+            self._images = images
+            self._ptable = ptable
+            self._alive = alive_pids
+            self._cmdlines = cmdlines or {}
+
+        def process_image(self, pid):
+            return self._images.get(pid, "")
+
+        def process_table(self):
+            return dict(self._ptable)
+
+        def is_process_alive(self, pid):
+            return pid in self._alive
+
+        def query_command_lines(self, pids):
+            return {p: self._cmdlines[p] for p in pids if p in self._cmdlines}
+
+        def cmdline_or_media_identity(self, windows, before, eff_path, *, before_pids=None, before_foreground=0, current_foreground=0):
+            return wv.Desktop.cmdline_or_media_identity(
+                self, windows, before, eff_path,
+                before_pids=before_pids, before_foreground=before_foreground, current_foreground=current_foreground,
+            )
+
+    fake = FakeDesktop(
+        images={7352: str(exe_file), 8801: r"C:\Windows\System32\ApplicationFrameHost.exe"},
+        ptable={7352: (2872, "TopSAP.exe"), 8801: (1000, "ApplicationFrameHost.exe"), 9102: (2872, "Microsoft.Media.Player.exe"), 9900: (5000, "child.exe")},
+        alive_pids={7352, 8801, 9102, 9900},
+        cmdlines={},
+    )
+
+    win_exe = [wv.Window(301, 7352, "天融信", "Chrome_WidgetWin_1", True, False, False, (100, 100, 900, 700))]
+    sel_exe, err_exe = wv.select_target(win_exe, [], exe_file, desktop=fake, before_pids={1000})
+    assert err_exe is None and sel_exe is not None
+    assert sel_exe[1] == "exe_process_image_match" and sel_exe[2] is True
+
+    win_mp4_stem = [wv.Window(302, 8802, "kunpeng_demo_clip - PotPlayer", "PotPlayer64", True, False, False, (100, 100, 900, 700))]
+    sel_stem, err_stem = wv.select_target(win_mp4_stem, [], mp4_file, desktop=fake, before_pids={1000})
+    assert err_stem is None and sel_stem is not None
+    assert sel_stem[1] == "filename_stem_after_open" and sel_stem[2] is True
+
+    win_uwp_mp4 = [wv.Window(303, 8801, "媒体播放器", "ApplicationFrameWindow", True, False, False, (100, 100, 900, 700))]
+    sel_uwp, err_uwp = wv.select_target(win_uwp_mp4, [], mp4_file, desktop=fake, before_pids={1000, 8801})
+    assert err_uwp is None and sel_uwp is not None
+    assert sel_uwp[1] == "media_player_process_confirmed" and sel_uwp[2] is True
+
+    desk_helper = wv.Desktop.__new__(wv.Desktop)
+    assert desk_helper.is_detached_from_caller(7352, 5000, ptable=fake.process_table()) is True
+    assert desk_helper.is_detached_from_caller(9900, 5000, ptable=fake.process_table()) is False
