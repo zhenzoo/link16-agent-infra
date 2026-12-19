@@ -441,6 +441,46 @@ class WmuxRpcPasteRecoveryTests(unittest.TestCase):
 
 
 class WmuxAutonomySettingsTests(unittest.TestCase):
+    def owners(self, windows, listeners, processes=None):
+        return dict(windows=windows, wmux=processes or windows,
+                    listeners=[dict(LocalPort=port, OwningProcess=pid) for port, pid in listeners])
+
+    def test_foreign_listener_never_receives_requests_and_only_live_workspace_continues(self):
+        with tempfile.TemporaryDirectory() as temp:
+            claims = Path(temp) / ".cache" / "wmux-cdp"
+            claims.mkdir(parents=True)
+            (claims / "wmux-cdp-18825.lock").write_text("123 uptime=81")
+            (claims / "wmux-cdp-18826.lock").write_text("456")
+            snapshot = self.owners([123], [(18825, 789), (18826, 456)])
+            with mock.patch.object(wmux_session.Path, "home", return_value=Path(temp)), \
+                    mock.patch("codex_startup.process_alive", return_value=True), \
+                    mock.patch.object(wmux_session, "_wmux_port_owners", return_value=snapshot), \
+                    mock.patch.object(wmux_session, "workspaces", return_value=[{"id": "ws-live"}]), \
+                    mock.patch("urllib.request.build_opener") as opener, \
+                    mock.patch("websockets.sync.client.connect") as connect:
+                self.assertEqual(wmux_session.enable_autonomy("ws-live"),
+                                 dict(changed=False, mode=None, reason="cdp_port_conflict"))
+                with self.assertRaisesRegex(RuntimeError, "18825"):
+                    wmux_session.enable_autonomy("ws-gone")
+                opener.return_value.open.assert_not_called()
+                connect.assert_not_called()
+
+    def test_unverified_or_ambiguous_listener_is_not_a_confirmed_conflict(self):
+        for snapshot in [
+            self.owners([123], []),
+            self.owners([123], [(18825, 0)]),
+            self.owners([123], [(18825, 456), (18825, 123)]),
+            self.owners([123, 456], [(18825, 789)]),
+            self.owners([123], [(18825, 456)], [123, 456]),
+            self.owners([456], [(18825, 789)]),
+        ]:
+            with self.subTest(snapshot=snapshot), \
+                    mock.patch.object(wmux_session, "_wmux_port_owners", return_value=snapshot):
+                self.assertEqual(wmux_session._wmux_claimed_ports({18825: 123}), set())
+        with mock.patch.object(wmux_session, "_wmux_settings_targets", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "0 个"):
+                wmux_session.enable_autonomy("ws-test")
+
     def test_legacy_without_claims_finds_only_packaged_wmux_in_known_range(self):
         seen = []
 
@@ -470,6 +510,8 @@ class WmuxAutonomySettingsTests(unittest.TestCase):
             opener = mock.Mock()
             opener.open.return_value = io.BytesIO(b"[]")
             with mock.patch.object(wmux_session.Path, "home", return_value=Path(temp)), \
+                    mock.patch.object(wmux_session, "_wmux_port_owners",
+                                      return_value=self.owners([123], [(18808, 123)])), \
                     mock.patch("codex_startup.process_alive", return_value=True):
                 self.assertEqual(wmux_session._wmux_settings_targets(opener), [])
             opener.open.assert_called_once_with("http://127.0.0.1:18808/json/list", timeout=0.5)
@@ -499,6 +541,8 @@ class WmuxAutonomySettingsTests(unittest.TestCase):
                 return io.BytesIO(json.dumps([row]).encode())
 
             with mock.patch.object(wmux_session.Path, "home", return_value=Path(temp)), \
+                    mock.patch.object(wmux_session, "_wmux_port_owners",
+                                      return_value=self.owners([456], [(18802, 456)])), \
                     mock.patch("codex_startup.process_alive", return_value=True):
                 targets = wmux_session._wmux_settings_targets(mock.Mock(open=open_url))
             self.assertEqual(targets, [endpoint])

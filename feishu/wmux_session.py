@@ -425,6 +425,50 @@ def _create_workspace(name):
     )
 
 
+class _WmuxCdpConflict(RuntimeError):
+    pass
+
+
+def _wmux_port_owners():
+    if os.name != "nt":
+        return None
+    import bridge_process
+    script = """
+$ErrorActionPreference = 'Stop'
+$session = (Get-Process -Id $PID).SessionId
+$apps = @(Get-Process -Name wmux)
+$windows = @($apps | Where-Object {
+    $_.SessionId -eq $session -and $_.MainWindowHandle -ne 0
+} | Select-Object -ExpandProperty Id)
+$listeners = @(Get-NetTCPConnection -State Listen | Where-Object {
+    $_.LocalAddress -in '127.0.0.1','0.0.0.0'
+} | Select-Object LocalPort,OwningProcess)
+@{ok=$true; windows=$windows; wmux=@($apps.Id); listeners=$listeners} | ConvertTo-Json -Depth 3 -Compress
+"""
+    return bridge_process._envelope(bridge_process._powershell(script, 10))
+
+
+def _wmux_claimed_ports(claims):
+    snapshot = _wmux_port_owners()
+    if snapshot is None:
+        return set(claims)
+    windows = snapshot["windows"]
+    wmux = set(snapshot["wmux"])
+    active = {port: pid for port, pid in claims.items() if pid in wmux}
+    ports = set()
+    for port, pid in active.items():
+        owners = {row["OwningProcess"] for row in snapshot["listeners"] if row["LocalPort"] == port}
+        if len(owners) != 1:
+            continue
+        owner = owners.pop()
+        if owner == pid:
+            ports.add(port)
+        elif (windows == [pid] and len(active) == 1 and type(owner) is int
+              and owner > 0 and owner not in wmux):
+            raise _WmuxCdpConflict(f"Wmux 登记的本机端口 {port} 正由其他进程监听")
+    return ports
+
+
 def _wmux_settings_targets(opener):
     """Find the unique settings window, including Wmux before CDP lock files."""
     from concurrent.futures import ThreadPoolExecutor
@@ -441,7 +485,7 @@ def _wmux_settings_targets(opener):
         except (OSError, ValueError, KeyError, TypeError):
             return []
 
-    ports = set()
+    claims = {}
     for claim in (Path.home() / ".cache" / "wmux-cdp").glob("wmux-cdp-*.lock"):
         try:
             port = int(claim.stem.removeprefix("wmux-cdp-"))
@@ -454,13 +498,14 @@ def _wmux_settings_targets(opener):
             from codex_startup import process_alive
             if not process_alive(int(owner[1])):
                 continue
-            ports.add(port)
+            claims[port] = int(owner[1])
         except (OSError, ValueError, KeyError):
             continue
     # v3.55 chooses a random port in this exact loopback range without a claim.
     # Probe only Wmux's documented range; retain the unique-window requirement.
+    ports = _wmux_claimed_ports(claims) if claims else range(18800, 18900)
     with ThreadPoolExecutor(max_workers=12) as pool:
-        targets = [target for group in pool.map(probe, ports or range(18800, 18900)) for target in group]
+        targets = [target for group in pool.map(probe, ports) for target in group]
     return sorted(set(targets))
 
 
@@ -478,7 +523,13 @@ def enable_autonomy(workspace_id):
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", workspace_id):
         raise ValueError("invalid workspace id")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    targets = _wmux_settings_targets(opener)
+    try:
+        targets = _wmux_settings_targets(opener)
+    except _WmuxCdpConflict as exc:
+        if not _ws(workspace_id):
+            raise
+        print(f"[wmux] {exc}，工作区已确认，保留现有权限，未更改 Autonomy", file=sys.stderr)
+        return {"changed": False, "mode": None, "reason": "cdp_port_conflict"}
     if len(targets) != 1:
         raise RuntimeError(f"Wmux 设置窗口尚未唯一就绪（{len(targets)} 个），未更改 Autonomy")
     expression = """(async () => {
