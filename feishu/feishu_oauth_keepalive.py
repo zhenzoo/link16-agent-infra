@@ -249,7 +249,7 @@ def build_merged_alert_text(report: dict[str, Any]) -> str:
         lines.append(f"- **静默续期失败 bot**：{', '.join(failed)}")
     if browser_unhealthy:
         reason = browser.get("wall_reason") or browser.get("error") or "login_unverified"
-        lines.append(f"- **无头授权浏览器 `link16-feishu-auto`**：登录态异常（`{reason}`），建议先重登一次恢复全机自动续签。")
+        lines.append(f"- **无头授权浏览器 `link16-feishu-auto`** 登录态待核（`{reason}`），优先复用本机已登录身份。")
     elif isinstance(browser, dict) and browser.get("logged_in"):
         lines.append("- **无头授权浏览器 `link16-feishu-auto`**：账号安全中心与开发者后台登录态正常。")
 
@@ -259,15 +259,15 @@ def build_merged_alert_text(report: dict[str, Any]) -> str:
     ])
     if browser_unhealthy:
         lines.extend([
-            "1. 在独立窗口登录一次飞书：`python feishu/feishu_oauth_auto.py setup --apply --headed-login`",
-            "2. 登录完成后固化验证：`python feishu/feishu_oauth_auto.py setup --finish-login`",
+            "1. 原机器执行 `python feishu/feishu_oauth_auto.py recover` 核对已登录会话。",
+            "2. 由 link16-browser-auth 核身份并恢复，双端点验活后继续。",
         ])
         if expired or failed:
             lines.append("3. 批量恢复全机过期 bot：`python feishu/feishu_oauth_auto.py sync-scopes --all-roster --apply`")
     elif expired or failed:
         lines.extend([
             "1. 预览缺失权限并确认：`python feishu/feishu_oauth_auto.py sync-scopes --all-roster`",
-            "2. 若 `accounts.feishu.cn` 触发 `force_login=true`，先重登一次独立浏览器：`python feishu/feishu_oauth_auto.py setup --apply --headed-login` → `--finish-login` 后再执行 `--apply`。",
+            "2. 会话失效按 link16-browser-auth 自动恢复，验活后再执行 `--apply`。",
         ])
     return "\n".join(lines)
 

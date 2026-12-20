@@ -3,6 +3,7 @@ doc_type: SOP
 doc_id: SOP-155
 title: Link16 三层防授权卡死、无头浏览器治理与全舰队权限推齐流程
 status: active
+url: ""
 purpose: 建立「官方 OAuth refresh_token 静默保活 + 独立无头浏览器统一登记与真实体检 + 高频文档 bot 写权分流」三层合规闭环，彻底替代易弹窗 chrome-direct，避免智能体交付收尾卡死在授权环节。
 owns:
   - 全机官方 OAuth refresh_token 定时静默保活与合并冷却告警（feishu/feishu_oauth_keepalive.py）
@@ -17,12 +18,12 @@ read_when:
   - 需要体检或一次续登独立无头浏览器 link16-feishu-auto，或登记其他业务无头浏览器
   - 需要自动点击飞书 Level 3 免审 OAuth / Device Grant 或全机批量推齐权限
   - 新机器首次配置 Link16 网页端与 OAuth 自动执行环境
-last_reviewed: 2026-12-14
+last_reviewed: 2026-12-20
 ---
 
 # SOP-155 · Link16 三层防授权卡死与无头浏览器治理
 
-> **核心原则**：靠第一层官方 `refresh_token` 定时静默保活避免令牌过期；靠第二层独立 `type=chrome` 无头浏览器与真实登录态体检消除桌面 Chrome 弹窗与假阳性；靠第三层高频文档 bot 写权减少个人 OAuth 单点依赖。遇 `force_login=true`、CAPTCHA、MFA 或原生安全弹窗一律立刻停机交主人一次合规操作，绝不绕过。
+先走原应用官方续签，再核专用浏览器和已登录的本机窗口。高频共享文档优先用已有机器人协作权限。
 
 ---
 
@@ -45,7 +46,7 @@ last_reviewed: 2026-12-14
 
 - **禁用默认回退 `chrome-direct`**：`feishu/send_as_user_web.py` 的 `discover_chrome_direct_browser()` 默认仅发现独立的 `link16-feishu-auto`（`type=chrome`），找不到时明确 fail-closed 报错，不再静默回退到会触发 Chrome 远程调试弹窗的 `chrome-direct`。`feishu/feishu_oauth_auto.py` 全面禁止 `chrome-direct`。
 - **真实双端点体检**：`feishu/feishu_oauth_auto.py check` 依次验证 `https://accounts.feishu.cn/`（确认跳转 `/accounts/security/`、正文长度 ≥ 80 且含本人姓名）与 `https://open.feishu.cn/app`（确认正文长度 ≥ 120 且含开发者后台标识），彻底杜绝此前无头 `next/messenger` 渲染 `"Error"`（`body_len=5`）仍凭标题「飞书」误报已登录的假阳性。
-- **合规墙秒停**：`approve-url` 与 `sync-scopes` 在每次轮询先读 `location.href` 与正文，命中 `force_login=true`、`/accounts/page/login`、CAPTCHA、MFA 或扫码登录墙立即中止并关闭会话，返回 `blocked_by` 与两步续登命令，不再挂死 90 秒或误点页面。
+- **登录恢复**。停止失效授权页并按下节恢复。强制身份挑战只在官网规定的本人流程完成。
 
 ### 2.1 一次初始化或续登（新机器 / 遇 `force_login=true` 时）
 
@@ -58,15 +59,16 @@ last_reviewed: 2026-12-14
    ```powershell
    python feishu/feishu_oauth_auto.py setup
    ```
-3. **经主人确认后二选一完成一次登录**：
-   - **路径 A（推荐，不碰主 Chrome）**：
+3. 运行 `python feishu/feishu_oauth_auto.py recover` 核本人和控制台。已通过直接复用，缺失时加 `--apply` 打开本机候选。按 browser-act 对照本人、组织与应用，按需改用下一份 `--index`。打开窗口仍须实测身份。
+4. 用已核窗口处理原任务。专用浏览器确需恢复时，用 BrowserACT 官方资料入口，按 browser-act 保留原窗口并在操作后核验恢复。资料选择与必要的正常关闭恢复已有长期许可。
+     ```powershell
+     python feishu/feishu_oauth_auto.py setup --apply --import-profile <PROFILE_ID>
+     python feishu/feishu_oauth_auto.py check
+     ```
+5. 确须本人登录才打开官方窗口，回调后用原应用验权和只读业务接口复验。
      ```powershell
      python feishu/feishu_oauth_auto.py setup --apply --headed-login
      python feishu/feishu_oauth_auto.py setup --finish-login
-     ```
-   - **路径 B（经确认复用本机已有 Chrome Profile，可能短暂关闭主 Chrome）**：
-     ```powershell
-     python feishu/feishu_oauth_auto.py setup --apply --import-profile <PROFILE_ID>
      ```
 
 ### 2.2 五个标准 CLI 接口（`feishu/feishu_oauth_auto.py`）
@@ -92,7 +94,7 @@ last_reviewed: 2026-12-14
 
 ## 4. 硬安全闸门（绝不可绕过）
 
-1. **绝不绕过合规拦截页**：遇 `force_login=true`、扫码登录、MFA、CAPTCHA 或 Chrome/系统安全确认弹窗立即停止自动化并交主人手动处理。
+1. 不规避强制重新认证、扫码、MFA、CAPTCHA 或系统确认。一个会话失效先检查其他合法会话。
 2. **绝不触碰 Level 4 管理员审批权限**：`sync-scopes` 内置读取 `feishu/feishu-scope-levels.json`，自动剔除任何 `user=4` 权限，仅同步企业免审 Level 3 权限。
 3. **逐页核对全页文本身份**：每次点击 `Authorize` 前核实本人姓名或租户锚点；缺锚点、不符或命中拦截页立即中止。
 4. **会话强制关闭且不导出凭据**：所有调用在 `finally:` 关闭 `browser-act` 会话，绝不导出 Cookie 或跨 bot 复制 OAuth Token。

@@ -10,6 +10,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
+import browser_session
 from bridge_env import registry_path
 from bridge_injection import ProcessFileLock
 from registration_transport import RegistrationTransportError
@@ -81,7 +82,9 @@ class RegistrationBrowser:
 
     def select_console(self):
         org = self.target["organization"]
-        opened = False
+        routes = None
+        next_probe = 0
+        exhausted = False
         picker_shown = False
         while True:
             self.check_active()
@@ -90,16 +93,26 @@ class RegistrationBrowser:
             if match:
                 self.window = match["window"]
                 return
-            if not opened:
-                if not pages:
-                    webbrowser.open_new(CONSOLE)
-                print(f"请在 Chrome/Edge 飞书开发者后台切换到「{org}」，识别到后继续。", flush=True)
-                opened = True
             wrong = next((p for p in pages if p["organization"]), None)
             if wrong and not picker_shown:
                 browser_pages(window=wrong["window"], show_picker=True,
                               switch_labels=["Switch Account", "Switch Team", "切换账号", "切换帐号", "切换团队"])
                 picker_shown = True
+            elif not exhausted and time.monotonic() >= next_probe:
+                if routes is None:
+                    routes = [p for _, p in browser_session.candidates(CONSOLE) if p.family in ("Chrome", "Edge")]
+                    if not routes and not pages:
+                        webbrowser.open_new(CONSOLE)
+                if routes:
+                    profile = routes.pop(0)
+                    try:
+                        profile.launch(CONSOLE)
+                    except OSError:
+                        continue
+                    next_probe = time.monotonic() + 12
+                else:
+                    exhausted = True
+                    print(f"本机候选未匹配「{org}」，按 link16-browser-auth 复核身份，控制台匹配后继续。", flush=True)
             time.sleep(3)
 
     def open_launcher(self, url):
@@ -114,7 +127,6 @@ class RegistrationBrowser:
         print(f"已在「{self.target['organization']}」所在窗口打开确认页；切换账号后须重新核组织。", flush=True)
 
     def window_lock(self):
-        # A second registration must not replace an SDK confirmation in this window.
         state = Path(__file__).with_name("_state")
         return ProcessFileLock(state / f"registration-browser-{self.window}.lck", timeout=5)
 

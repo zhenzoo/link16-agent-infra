@@ -21,10 +21,12 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 FEISHU_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(FEISHU_DIR))
 import bridge_scope_audit as audit
+import browser_session
 import send_as_user_web as web_send
 
 SCOPE_LEVELS_PATH = FEISHU_DIR / "feishu-scope-levels.json"
@@ -33,8 +35,8 @@ DEFAULT_ACCOUNTS_CHECK_URL = "https://accounts.feishu.cn/"
 DEFAULT_OPEN_CONSOLE_URL = "https://open.feishu.cn/app"
 
 HEADED_RECOVERY_COMMANDS = (
-    "python feishu/feishu_oauth_auto.py setup --apply --headed-login",
-    "python feishu/feishu_oauth_auto.py setup --finish-login",
+    "python feishu/feishu_oauth_auto.py recover",
+    "python feishu/feishu_oauth_auto.py recover --apply",
 )
 
 CAPTCHA_OR_MFA_MARKERS = (
@@ -192,9 +194,7 @@ def verify_consent_identity(
     if expected_user and expected_user not in body_text:
         return False, f"expected user {expected_user!r} not found"
     if expected_app:
-        low_body = body_text.lower()
-        tokens = [t for t in re.split(r"[-_\s]+", expected_app.lower()) if len(t) >= 2]
-        if expected_app.lower() not in low_body and not any(t in low_body for t in tokens):
+        if not re.search(r"(?<![\w-])" + re.escape(expected_app) + r"(?![\w-])", body_text, re.I):
             return False, f"expected app hint {expected_app!r} not found"
     return True, "matched"
 
@@ -315,7 +315,7 @@ def _probe_accounts_page(ba: str, session: str, *, expected_user: str = "", max_
         if body_len >= 80 and txt.strip().lower() != "error":
             user_matched = (not expected_user) or (expected_user in txt)
             sec_route = "/accounts/security/" in obs_url.lower() or "安全中心" in obs_title or "security" in obs_title.lower()
-            if sec_route and user_matched:
+            if sec_route and user_matched and obs_url.startswith("https://accounts.feishu.cn/"):
                 return {
                     "ok": True,
                     "wall_reason": None,
@@ -369,7 +369,8 @@ def _probe_open_console(ba: str, session: str, *, max_polls: int = 6) -> dict[st
                 "body_preview": txt[:200],
             }
         low_txt = txt.lower()
-        if body_len >= 120 and txt.strip().lower() != "error" and any(m in low_txt for m in OPEN_CONSOLE_MARKERS):
+        if (obs_url.startswith("https://open.feishu.cn/") and body_len >= 120
+                and txt.strip().lower() != "error" and any(m in low_txt for m in OPEN_CONSOLE_MARKERS)):
             return {
                 "ok": True,
                 "wall_reason": None,
@@ -449,6 +450,29 @@ def check_auto_browser(
             web_send.run_cmd([ba, "session", "close", session], timeout=20)
 
 
+def recover_session(*, apply=False, index=1, expected_user=""):
+    user = expected_user or resolve_default_user()
+    check = check_auto_browser(expected_user=user)
+    if check.get("logged_in") and user:
+        return {"ok": True, "mode": "dedicated", "identity_verified": True}
+    wall = check.get("wall_reason")
+    if wall == "captcha_or_mfa":
+        return {"ok": False, "blocked_by": wall}
+    try:
+        routes = browser_session.discover(DEFAULT_OPEN_CONSOLE_URL, launch=apply, index=index)
+    except OSError:
+        return {"ok": False, "error": "local_browser_unavailable"}
+    return {**routes, "ok": False, "mode": "verify_local_identity", "blocked_by": wall or "unverified"}
+
+
+def trusted_consent(url):
+    try:
+        parsed = urlsplit(url)
+        return parsed.scheme == "https" and parsed.netloc in {"accounts.feishu.cn", "open.feishu.cn"}
+    except ValueError:
+        return False
+
+
 def approve_single_in_session(
     ba: str,
     browser_id: str,
@@ -463,6 +487,8 @@ def approve_single_in_session(
     device_code: str | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Open/navigate to one OAuth URL, fail fast on login/CAPTCHA walls, verify identity, click Authorize."""
+    if not trusted_consent(url):
+        return opened, {"ok": False, "error": "untrusted consent origin"}
     ok_nav, err_nav = _open_or_navigate(ba, browser_id, session, url, opened)
     if not ok_nav:
         return opened, {"ok": False, "error": f"navigation failed: {err_nav}"}
@@ -473,17 +499,17 @@ def approve_single_in_session(
         return opened, {
             "ok": False,
             "blocked_by": wall_reason,
-            "observed_url": obs_url,
-            "error": f"stopped at Feishu compliance wall ({wall_reason}); manual owner authorization required",
-            "body_preview": body_text[:300],
-            "recovery_commands": list(HEADED_RECOVERY_COMMANDS),
+            "error": f"Feishu verification required ({wall_reason})",
+            "recovery_commands": [] if wall_reason == "captcha_or_mfa" else list(HEADED_RECOVERY_COMMANDS),
         }
 
+    if not trusted_consent(obs_url):
+        return opened, {"ok": False, "error": "untrusted consent redirect"}
     ok_id, id_reason = verify_consent_identity(
         body_text,
         expected_tenant=expected_tenant,
         expected_user=expected_user,
-        expected_app=expected_app,
+        expected_app=expected_app or bot,
     )
     if not ok_id:
         return opened, {
@@ -696,7 +722,7 @@ def setup_auto_browser(
     )
 
     rc_p, prof_out, _ = web_send.run_cmd([ba, "browser", "list-profiles"], timeout=25)
-    profiles_raw = [ln.strip() for ln in prof_out.splitlines() if ln.strip()] if rc_p == 0 else []
+    profiles_raw = re.findall(r"^\s*(local_profile_[\w-]+)\s", prof_out, re.M) if rc_p == 0 else []
 
     if not apply:
         chk = check_auto_browser(browser_id=binfo["browser_id"]) if dedicated_exists else None
@@ -711,6 +737,7 @@ def setup_auto_browser(
             "check": chk,
             "available_profiles": profiles_raw,
             "recommended_next_steps": {
+                "existing_session": list(HEADED_RECOVERY_COMMANDS),
                 "path_a_headed_first_login": [
                     "python feishu/feishu_oauth_auto.py setup --apply --headed-login",
                     "python feishu/feishu_oauth_auto.py setup --finish-login",
@@ -914,6 +941,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    recovery = sub.add_parser("recover", help="Check Feishu first and locate a local console for identity verification")
+    recovery.add_argument("--apply", action="store_true")
+    recovery.add_argument("--index", type=int, default=1)
+    recovery.add_argument("--expected-user", default="")
     p_setup = sub.add_parser("setup", help="Inspect or initialize link16-feishu-auto headless browser for a new machine/user")
     p_setup.add_argument("--apply", action="store_true", help="Create link16-feishu-auto and execute chosen login/import path")
     p_setup.add_argument("--import-profile", help="One-time import from an existing browser profile ID (from browser-act browser list-profiles)")
@@ -955,7 +986,9 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    if args.cmd == "setup":
+    if args.cmd == "recover":
+        res = recover_session(apply=args.apply, index=args.index, expected_user=args.expected_user)
+    elif args.cmd == "setup":
         res = setup_auto_browser(
             apply=bool(args.apply),
             import_profile=args.import_profile,
