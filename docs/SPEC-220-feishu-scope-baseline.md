@@ -18,7 +18,7 @@ read_when:
   - 判断某个 scope 能不能自助开通
   - 新增或修改智能体权限基线
   - 把这套机制搬到另一个租户或另一台机器
-last_reviewed: 2026-11-18
+last_reviewed: 2026-12-20
 related:
   - ARCH-130
   - SOP-140
@@ -99,7 +99,8 @@ level 4  →  self_serve = false  →  需要租户管理员审批
 | 能力 | 基线 scope（level 3） | 被替代的高权限伞形 scope（level 4·不依赖） |
 |---|---|---|
 | 私聊收发 | `im:message:send_as_bot`、`im:message.p2p_msg:readonly`、`im:resource` | — |
-| 群内 @ 与 a2a | `im:chat:read`、`im:message.group_at_msg:readonly` | — |
+| 群内 @ 与智能体寻址 | `im:chat:read`、`im:message.group_at_msg:readonly`、`im:chat.members:read` | — |
+| 读取机器人所在群的普通消息 | `im:message.group_msg` | — |
 | 文档创建与写入 | `docx:document`、`docx:document:create`、`docx:document:write_only`、`docx:document.block:convert` | `docs:doc` |
 | 文档读取 | `docx:document:readonly`、`docs:document.content:read` | `docs:doc` |
 | 表格读写 | `sheets:spreadsheet`、`sheets:spreadsheet:read`、`sheets:spreadsheet:write_only`、`sheets:spreadsheet:create`、`sheets:spreadsheet.meta:read`、`sheets:spreadsheet.meta:write_only` | — |
@@ -113,7 +114,12 @@ level 4  →  self_serve = false  →  需要租户管理员审批
 | 知识库 | `wiki:node:read`、`wiki:node:retrieve`、`wiki:space:read` | `wiki:wiki` |
 | 文档版本 | `drive:drive:version`、`drive:drive:version:readonly` | `drive:drive` |
 
-**登记结论**：对应身份需审批的scope不进自助基线；文档常见需求优先使用表内窄权限替代。不能声称所有管理员权限都有等价免审替代。
+个人租户新应用按表内应用身份权限预填。
+
+- 群成员核验优先申请 `im:chat.members:read`。原应用已有 `im:chat`、`im:chat:readonly` 或 `im:chat.group_info:readonly` 之一时，复用已有权限。
+- 群列表和群内 @ 授权不能替代成员读取。普通群消息读取权限只用于已授权的业务范围，不改变现有消息路由。
+
+验收时用原应用在登记群内查询成员，核对目标应用唯一对应的成员地址，再读取群消息。空结果只能证明接口放行。对应身份需要审批的权限不进入自助基线。
 
 ## 6 · 一致性要求
 
@@ -122,7 +128,7 @@ level 4  →  self_serve = false  →  需要租户管理员审批
 - `bridge_scope_audit.py` 以本文件为准，报告每只 bot 相对基线缺哪几条，
   并只为 level 3 的缺口生成开通链接；遇到 level 4 缺口直接说明"需管理员审批、
   基线不依赖它"，不生成误导性的开通链接。
-- 注册目标真源为 `bridge_scope_audit.registration_scope_plan(capabilities, granted_pairs, tenant_kind)`：企业返回tenant/user两份免审增量，其他租户保留旧基线；dry-run、登记打印、Monitor共用。实际授权保留scope_type；只有tenant同名权限不能抵消user缺口。开通URL按身份生成，不能把user-only搜索塞进tenant链接。
+- 注册预演、首次确认和启动监督共用 `bridge_scope_audit.registration_scope_plan(capabilities, granted_pairs, tenant_kind)`。企业租户分别计算应用与用户的免审增量，个人租户按应用身份计算。回读按 `scope_type` 区分身份，同名权限不能互相抵消。开通链接按身份生成。
 - `register_feishu_app` 将同一目标交给官方SDK addons，首次本人确认预填两身份免审权限并保留基础事件preset；已知原AppID续接只补可核缺口，不再固定两轮后台操作。`registration_monitor` 只对实际缺口生成补办链接，初始30秒传播期及读取失败仅继续只读核实；已齐不排重复人工事件。`permissions_ready` 同时要求
   capability 与基线开满，并在里程碑翻绿前独立再读一次接口、两次一致才回调；其后每一轮
   （含 `ready`）继续重读，最终回调不骑在旧读数上。

@@ -512,7 +512,7 @@ def main():
         permission_plan = bridge_scope_audit.registration_scope_plan(capabilities, tenant_kind=tenant_kind)
         sdk_version = registration_transport.preflight()
         args.app_id = _recovery_app_id(args.app_id, id_key, args.bot or args.name)
-        if (args.app_id and tenant_kind == "enterprise"
+        if (args.app_id
                 and bridge_scope_audit._env_val(id_key) == args.app_id and bridge_scope_audit._env_val(sec_key)):
             held, error = bridge_scope_audit.granted_scope_pairs(id_key, sec_key)
             if error:

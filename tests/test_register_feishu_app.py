@@ -44,6 +44,29 @@ class DeviceGrantRecoveryTests(unittest.TestCase):
             self.assertNotIn("corehr:", text)
             grant.assert_not_called()
 
+    def test_personal_existing_app_prefills_missing_bot_scopes_only(self):
+        audit = register.bridge_scope_audit
+        held = {(s, "tenant") for s in audit.BASELINE_SCOPES if s != audit.MEMBER_READ}
+        held.add((audit.MEMBER_READ, "user"))
+        for runtime in sorted(register.agent_runtime._PROFILE_RUNTIMES):
+            profile = mock.Mock()
+            profile.name, profile.runtime = "chosen", runtime
+            with self.subTest(runtime=runtime), contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(register.agent_runtime, "profile_spec", return_value=profile))
+                stack.enter_context(mock.patch.object(register.agent_runtime, "profile_doctor", return_value={"ok": True}))
+                stack.enter_context(mock.patch.object(register.registration_transport, "preflight", return_value="test-sdk"))
+                stack.enter_context(mock.patch.object(register, "_recovery_app_id", return_value="cli_existing"))
+                stack.enter_context(mock.patch.object(audit, "_env_val", return_value="cli_existing"))
+                stack.enter_context(mock.patch.object(audit, "granted_scope_pairs", return_value=(held, None)))
+                grant = stack.enter_context(mock.patch.object(register, "_run_device_grant"))
+                stack.enter_context(mock.patch.object(sys, "argv", ["register", "--name", "test", "--bot", "test",
+                                     "--profile", "chosen", "--tenant-kind", "personal", "--group", "test-group", "--dry-run"]))
+                output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                register.main()
+                plan = json.loads(output.getvalue().split("prefilled_scopes_by_identity=")[1].splitlines()[0])
+                self.assertEqual(plan, {"tenant": ["im:chat.members:read"], "user": []})
+                grant.assert_not_called()
+
     def test_explicit_kimi_runtime_registration_dry_run_is_read_only(self):
         profile = mock.Mock(name="kimi_profile")
         profile.name = "kimi-work"

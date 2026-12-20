@@ -2,6 +2,7 @@ import json
 import re
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "feishu"))
@@ -85,5 +86,34 @@ class RegistrationBaselineTests(unittest.TestCase):
         self.assertNotIn("drive:drive", full)
         held = set(audit.BASELINE_SCOPES)
         remaining = audit.registration_scopes(("core", "group-a2a", "group-listen"), held)
-        self.assertEqual(remaining, ("im:message.group_msg",))
+        self.assertEqual(remaining, ())
         self.assertEqual(audit.registration_scopes(("core", "group-a2a"), held), ())
+
+    def test_personal_group_reads_are_application_grants(self):
+        reads = {"im:chat.members:read", "im:message.group_msg"}
+        self.assertTrue(reads <= set(audit.registration_scope_plan(tenant_kind="personal")["tenant"]))
+        old = set(audit.BASELINE_SCOPES) - reads
+        pairs = {(s, "tenant") for s in old} | {(s, "user") for s in reads}
+        plan = audit.registration_scope_plan(granted=pairs, tenant_kind="personal")
+        self.assertEqual(set(plan["tenant"]), reads)
+        self.assertEqual(plan["user"], ())
+        with patch.object(audit, "granted_scope_pairs", return_value=(pairs, None)):
+            item = audit.audit_entry("APP_ID", "APP_SECRET", baseline=True, tenant_kind="personal")
+        self.assertEqual(item["status"], "missing")
+        self.assertEqual(set(item["baseline"]["self_serve"]), reads)
+        self.assertFalse(item["capabilities"]["group-a2a"])
+
+    def test_unknown_or_restricted_tenant_scope_is_not_requested(self):
+        for level in (None, 4, 10):
+            with self.subTest(level=level), patch.dict(audit._LEVELS_CACHE, {"im:chat.members:read": level}, clear=True):
+                self.assertNotIn("im:chat.members:read", audit.registration_scopes())
+
+    def test_legacy_member_access_never_substitutes_for_message_access(self):
+        held = set(audit.BASELINE_SCOPES) - {"im:chat.members:read", "im:message.group_msg"}
+        for older in ("im:chat", "im:chat:readonly", "im:chat.group_info:readonly"):
+            with self.subTest(older=older):
+                actual = held | {older}
+                self.assertTrue(audit.capability_status(actual)["group-a2a"])
+                self.assertEqual(audit.registration_scopes(granted=actual), ("im:message.group_msg",))
+                self.assertEqual(audit.baseline_gap(actual)["self_serve"], ["im:message.group_msg"])
+                self.assertFalse(audit.registration_scopes(granted=actual | {"im:message.group_msg"}))

@@ -29,6 +29,18 @@ PROJECT = Path(__file__).resolve().parent.parent
 
 # Every group is OR; all groups in one capability are AND. Keep checks tied to
 # tested runtime branches, not to broad umbrella scopes that merely imply them.
+MEMBER_READ = "im:chat.members:read"
+GROUP_MESSAGES = "im:message.group_msg"
+GROUP_READ_OPTIONS = {
+    MEMBER_READ: (MEMBER_READ, "im:chat:readonly", "im:chat", "im:chat.group_info:readonly"),
+    GROUP_MESSAGES: (GROUP_MESSAGES, "im:message.group_msg:readonly"),
+}
+
+
+def covers_scope(held, scope):
+    return any(item in held for item in GROUP_READ_OPTIONS.get(scope, (scope,)))
+
+
 CAPABILITY_SPECS = {
     "core": {
         "label": "私聊收发",
@@ -45,9 +57,10 @@ CAPABILITY_SPECS = {
         "groups": [
             ["im:chat", "im:chat:read", "im:chat:readonly"],
             ["im:message.group_at_msg:readonly", "im:message.group_at_msg"],
+            GROUP_READ_OPTIONS[MEMBER_READ],
         ],
-        "requested": [],  # official preset supplies the granular chat/@ scopes
-        "fix_scopes": ["im:chat:read", "im:message.group_at_msg:readonly"],
+        "requested": [MEMBER_READ],
+        "fix_scopes": ["im:chat:read", "im:message.group_at_msg:readonly", MEMBER_READ],
     },
     "docs-text": {
         "label": "文字云文档创建/写入/主人归属与组织内链接",
@@ -104,8 +117,8 @@ CAPABILITY_SPECS = {
     },
     "group-listen": {
         "label": "监听未@的全群消息",
-        "groups": [["im:message.group_msg", "im:message.group_msg:readonly"]],
-        "requested": ["im:message.group_msg"],
+        "groups": [GROUP_READ_OPTIONS[GROUP_MESSAGES]],
+        "requested": [GROUP_MESSAGES],
     },
 }
 DEFAULT_CAPABILITIES = ("core", "group-a2a")
@@ -130,6 +143,7 @@ BASELINE_SCOPES = (
     # 私聊收发 / 群内 @ 与 a2a
     "im:message:send_as_bot", "im:message.p2p_msg:readonly", "im:resource",
     "im:chat:read", "im:message.group_at_msg:readonly",
+    MEMBER_READ, GROUP_MESSAGES,
     # 文档创建 / 写入 / 读取
     "docx:document", "docx:document:create", "docx:document:write_only",
     "docx:document.block:convert", "docx:document:readonly",
@@ -308,8 +322,9 @@ def scope_levels():
         try:
             data = json.loads(SCOPE_LEVELS_PATH.read_text(encoding="utf-8"))
             _LEVELS_CACHE.update({
-                row["scope"]: int(row.get("level") or 0)
-                for row in data.get("scopes") or [] if row.get("scope")
+                row["scope"]: int(row["identity_levels"]["tenant"])
+                for row in data.get("scopes") or []
+                if row.get("scope") and (row.get("identity_levels") or {}).get("tenant")
             })
         except (OSError, ValueError, TypeError, KeyError):
             _LEVELS_CACHE["__unavailable__"] = 0
@@ -323,12 +338,12 @@ def self_serve(scope):
     one-click grant; callers say "unknown", they do not silently generate a link.
     """
     level = scope_levels().get(scope)
-    return bool(level and level <= 3)
+    return level == 3
 
 
 def baseline_gap(scopes):
     """Split the baseline shortfall into self-serve, approval-gated and unknown."""
-    missing = [s for s in BASELINE_SCOPES if s not in scopes]
+    missing = [s for s in BASELINE_SCOPES if not covers_scope(scopes, s)]
     levels = scope_levels()
     return {
         "self_serve": [s for s in missing if self_serve(s)],
@@ -370,12 +385,9 @@ def registration_scopes(capabilities=None, granted=None, tenant_kind=None, scope
     if tenant_kind == "enterprise":
         return registration_scope_plan(capabilities, {(s, scope_type) for s in (granted or ())},
                                        tenant_kind)[scope_type]
-    planned = tuple(dict.fromkeys(
-        list(requested_scopes(capabilities, for_fix=True))
-        + [s for s in BASELINE_SCOPES if self_serve(s)]
-    ))
+    planned = dict.fromkeys((*requested_scopes(capabilities, for_fix=True), *BASELINE_SCOPES))
     held = set(granted or ())
-    return tuple(s for s in planned if s not in held)
+    return tuple(s for s in planned if not covers_scope(held, s) and self_serve(s))
 
 
 def capability_status(scopes, capabilities=None):
@@ -469,7 +481,7 @@ def granted_scope_pairs(id_env, sec_env):
 
 def granted_scopes(id_env, sec_env):
     pairs, error = granted_scope_pairs(id_env, sec_env)
-    return {s for s, _t in pairs}, error
+    return {s for s, identity in pairs if identity == "tenant"}, error
 
 
 def reviewer_status(id_env, sec_env):
@@ -583,7 +595,8 @@ def audit_entry(id_env, sec_env, capabilities=None, raw=False, reviewers=False, 
         "scopes": sorted(scopes) if raw else None,
     }
     app_id = _env_val(id_env)
-    scopes_to_request = requested_scopes(missing, for_fix=True)
+    scopes_to_request = [s for s in requested_scopes(missing, for_fix=True)
+                         if not covers_scope(scopes, s) and self_serve(s)]
     result["fix_link"] = fix_auth_url(app_id, scopes_to_request) if app_id and scopes_to_request else None
     if baseline:
         gap = baseline_gap(scopes)
