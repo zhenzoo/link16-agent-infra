@@ -212,6 +212,49 @@ class ProfileBootstrapTests(unittest.TestCase):
             self.assertEqual(text.count(pb.BASH_BEGIN), 1)
             self.assertIn("# my setting", text)
 
+    def test_skills_only_upgrades_managed_copy_without_bootstrapping_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pb, "bootstrap") as full, \
+                mock.patch.object(pb, "retired_vendor_skill_rows") as retire, mock.patch("builtins.print"):
+            home = Path(tmp) / "home"
+            source = Path(tmp) / "link16-browser-auth"
+            source.mkdir()
+            (source / "SKILL.md").write_text("old", encoding="utf-8")
+            argv = ["--home", str(home), "--skills-only", "--profile", "cxp", "--profile", "ccp"]
+            self.assertEqual(pb.main(argv + ["--doctor"]), 2)
+            self.assertFalse(home.exists())
+            with mock.patch.object(pb, "MANAGED_SKILL_SOURCES", (source,)):
+                self.assertEqual(pb.main(argv + ["--apply"]), 0)
+            self.assertEqual(pb.main(argv + ["--doctor"]), 2)
+            self.assertEqual(pb.main(argv + ["--apply"]), 0)
+            self.assertEqual(pb.main(argv + ["--doctor"]), 0)
+            for folder in (home / ".agents", home / ".claude-personal"):
+                target = folder / "skills" / source.name / "SKILL.md"
+                self.assertEqual(target.read_bytes(), (pb.BROWSER_AUTH_SKILL_SOURCE / "SKILL.md").read_bytes())
+                self.assertEqual({f.name for f in folder.iterdir()}, {"skills"})
+            self.assertEqual({f.name for f in home.iterdir()}, {".agents", ".claude-personal"})
+            full.assert_not_called()
+            retire.assert_not_called()
+
+    def test_skills_only_defaults_to_registered_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("builtins.print"), \
+                mock.patch.object(pb, "_selected_specs", return_value=[mock.Mock(), mock.Mock()]) as specs, \
+                mock.patch.object(pb, "sync_managed_skills", return_value=[{"status": "ok"}]) as sync:
+            specs.return_value[0].name = "one"
+            specs.return_value[1].name = "two"
+            self.assertEqual(pb.main(["--home", tmp, "--skills-only", "--doctor", "--json"]), 0)
+            specs.assert_called_once_with(None)
+            self.assertEqual(sync.call_args.args[1], ("one", "two"))
+
+    def test_skills_only_reports_and_preserves_local_edits(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("builtins.print"):
+            argv = ["--home", tmp, "--skills-only", "--profile", "cxp", "--json"]
+            self.assertEqual(pb.main(argv + ["--apply"]), 0)
+            target = Path(tmp) / ".agents/skills/link16-browser-auth/SKILL.md"
+            target.write_text("local", encoding="utf-8")
+            self.assertEqual(pb.main(argv + ["--apply"]), 2)
+            self.assertEqual(pb.main(argv + ["--doctor"]), 2)
+            self.assertEqual(target.read_text(encoding="utf-8"), "local")
+
     def test_skill_install_is_idempotent_and_user_drift_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

@@ -683,6 +683,19 @@ def _profile_target(home: Path, spec) -> Path:
     return _home_relative_target(home, spec.home)
 
 
+def sync_managed_skills(home: Path, profile_names, *, apply=False, registry_path=None):
+    rows = []
+    for source in MANAGED_SKILL_SOURCES:
+        for target in _skill_targets(
+                home, profile_names, registry_path=registry_path, skill_name=source.name):
+            before = _skill_status(source, target)
+            if apply and before["status"] in {"missing", "adoptable", "outdated"}:
+                _apply_skill(source, target)
+            after = _skill_status(source, target) if apply else before
+            rows.append({**after, "before": before["status"]})
+    return rows
+
+
 def bootstrap(home: Path, *, apply=False, profiles=None, registry_path=None,
               migrate_legacy_feishu_adapter=False):
     specs = _selected_specs(profiles, registry_path)
@@ -722,14 +735,7 @@ export CLAUDE_CONFIG_DIR="${{CLAUDE_CONFIG_DIR:-$HOME/{config_relative}}}"
         ) == _normalized(row["desired"]) else before
         rows.append({"kind": "shell-function", "path": str(row["path"]),
                      "status": after, "before": before})
-    for source in MANAGED_SKILL_SOURCES:
-        for target in _skill_targets(
-                home, profile_names, registry_path=registry_path, skill_name=source.name):
-            before = _skill_status(source, target)
-            if apply and before["status"] in {"missing", "adoptable", "outdated"}:
-                _apply_skill(source, target)
-            after = _skill_status(source, target)
-            rows.append({**after, "before": before["status"]})
+    rows.extend(sync_managed_skills(home, profile_names, apply=apply, registry_path=registry_path))
     skill_dirs = {target.parent for target in _skill_targets(home, profile_names, registry_path=registry_path)}
     rows.extend(retired_vendor_skill_rows(home, sorted(skill_dirs), apply=apply))
     for spec in specs:
@@ -768,6 +774,8 @@ def main(argv=None) -> int:
     parser.add_argument("--home", help="测试/特殊用户目录；默认当前用户 home")
     parser.add_argument("--json", action="store_true")
     operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--skills-only", action="store_true",
+                           help="仅核对或安装 Link16 受管技能，保留账号、登录、Shell 和 hooks")
     operation.add_argument("--migrate-registry", action="store_true",
                            help="把 legacy committed registry 无损迁入本机 local registry")
     operation.add_argument("--init-registry", action="store_true",
@@ -802,6 +810,8 @@ def main(argv=None) -> int:
         parser.error("--login 需要 --select 或 --interactive")
     if args.apply and args.doctor:
         parser.error("--apply 与 --doctor 不能同时使用")
+    if args.skills_only and args.migrate_legacy_feishu_adapter:
+        parser.error("--skills-only 不执行旧版迁移")
     home = Path(args.home).resolve() if args.home else Path.home()
     if args.choices or args.select or args.interactive:
         choices = account_choices(home=home)
@@ -867,6 +877,11 @@ def main(argv=None) -> int:
         )]
     elif args.sync_installed:
         rows = sync_installed_platforms(home=home, apply=args.apply)
+    elif args.skills_only:
+        names = tuple(spec.name for spec in _selected_specs(args.profile or None))
+        if not names:
+            parser.error("本机尚未登记 profile，请先按 SOP-100 初始化")
+        rows = sync_managed_skills(home, names, apply=args.apply)
     else:
         selected = tuple(args.profile) if args.profile else None
         rows = bootstrap(
@@ -877,7 +892,8 @@ def main(argv=None) -> int:
         print(json.dumps({"applied": args.apply, "rows": rows}, ensure_ascii=False, indent=2))
     else:
         action = "已应用" if args.apply else ("体检" if args.doctor else "只预览")
-        print(f"{action}：Link16 profiles / Shell 函数 / " + " + ".join(p.name for p in MANAGED_SKILL_SOURCES) + " skills")
+        scope = "Link16 " if args.skills_only else "Link16 profiles / Shell 函数 / "
+        print(f"{action}：{scope}" + " + ".join(p.name for p in MANAGED_SKILL_SOURCES) + " skills")
         status_text = {
             "ok": "✅ 已对齐",
             "missing": "⏳ 缺失",
@@ -898,7 +914,7 @@ def main(argv=None) -> int:
             print(f"  {label:<18} {row['kind']:<24} {row['path']}")
         if args.sync_installed and not rows:
             print("  ✅ 本机已安装的 Link16 平台均已登记 profile")
-        if not (args.migrate_registry or args.init_registry or args.register_profile or args.sync_installed):
+        if not (args.migrate_registry or args.init_registry or args.register_profile or args.sync_installed or args.skills_only):
             unregistered = agent_runtime.unregistered_installed_platforms()
             if unregistered:
                 names = " / ".join(row["runtime"] for row in unregistered)
@@ -907,6 +923,8 @@ def main(argv=None) -> int:
                     "运行 python feishu/profile_bootstrap.py --sync-installed --apply"
                 )
             print("下一步：重开 Git Bash，用所选 profile 函数启动并在各自浏览器页面登录。")
+    if args.skills_only and (args.doctor or args.apply):
+        return 0 if rows and all(row["status"] == "ok" for row in rows) else 2
     bad = {"missing", "outdated", "conflict", "drift", "manifest-drift", "name-conflict", "planned", "ready-to-migrate", "ready-to-retire"}
     return 2 if args.doctor and any(row.get("status") in bad for row in rows) else 0
 

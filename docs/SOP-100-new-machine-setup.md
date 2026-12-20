@@ -250,7 +250,11 @@ git branch --show-current
 git rev-list --left-right --count origin/main...HEAD
 ```
 
-验收：当前分支是 `main`，最后一行是 `0 0`。日常更新只用 `git pull --ff-only origin main`。
+当前分支应为 `main`，最后一行应为 `0 0`。首次安装继续到账号登记。日常更新在 `git pull --ff-only origin main` 之后，即使没有新提交，也核验已登记账号的技能副本。
+
+1. 在 Link16 根目录执行 `python feishu/profile_bootstrap.py --skills-only --doctor`。
+2. 缺失或版本旧时，核对差异后执行 `python feishu/profile_bootstrap.py --skills-only --apply`，再运行同一检查。保留本机修改，冲突单独处理。此命令不改登录、Shell 或 hooks。
+3. 浏览器能力按 SOP-155 核验本机 CLI 与登录态。Link16 部署 feishu 和 link16-browser-auth。已选用 claude-config 的机器还要按该仓 SOP-020 验收通用 browser-act 和用户级入口。两仓不传递登录态。
 
 隐私边界：private collaborator 可见整个 Git 历史和 committed registry 中的主机/open_id/chat_id；
 这些不是密钥，但是私有运维元数据。不同同事绝不复制 `.env`、`auth.json`、provider home 或 session 历史。
