@@ -73,7 +73,7 @@ def test_compacting_notice_matches_live_footer_without_enter_or_false_receipt(sc
     settle(scene)
     fb.wmux.assert_not_called()
     scene.channel.add_reaction.assert_not_called()
-    fb.card_send.assert_awaited_once_with(scene.channel, 'chat', '⏳ Codex 正在整理当前对话。桥已保存你的消息，你不用重发。', 'target')
+    fb.card_send.assert_awaited_once_with(scene.channel, 'chat', '⏳ Codex 正在压缩对话 Compacting context。桥已保存你的消息，你不用重发。', 'target')
     fb.read_screen.return_value = '• Working (2m • esc to interrupt)\n› \n\nstatus'
     settle(scene)
     fb.card_send.assert_awaited_once()
@@ -112,7 +112,7 @@ def test_pending_notice_can_upgrade_to_compacting_once(scene):
     settle(scene)
     settle(scene)
     assert [call.args[2] for call in fb.card_send.call_args_list] == [
-        '⏳ 桥已收到你的消息，正在等 Codex 确认。你不用重发。', '⏳ Codex 正在整理当前对话。桥已保存你的消息，你不用重发。']
+        '⏳ 桥已收到你的消息，正在等 Codex 确认。你不用重发。', '⏳ Codex 正在压缩对话 Compacting context。桥已保存你的消息，你不用重发。']
 
 
 def test_normal_recovery_resumes_after_compaction_without_another_warning(scene):

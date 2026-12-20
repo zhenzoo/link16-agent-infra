@@ -3216,7 +3216,7 @@ async def settle_inbound_handoffs(bot, inbox, channel):
             if not compacting and context.get('notice') == 'pending':
                 continue
             if compacting:
-                status = 'Codex 正在整理当前对话。桥已保存你的消息，你不用重发。'
+                status = 'Codex 正在压缩对话 Compacting context。桥已保存你的消息，你不用重发。'
             elif context.get('enter_at'):
                 status = '桥已按 Enter 提交这条消息，正在等 Codex 确认收到。你不用重发。'
             elif context.get('queue_key_at'):
