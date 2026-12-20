@@ -537,5 +537,177 @@ class AgyHookAndProfileTests(unittest.TestCase):
             self.assertNotIn("login", argv)
 
 
+    def test_pre_invocation_recovers_missed_cold_start_prior_turn(self):
+        script = ROOT / "feishu" / "hooks" / "bridge_agy_hook.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            ws = root / "ws"
+            ws.mkdir()
+            tp = root / "transcript.jsonl"
+            tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE",
+                 "content": "<USER_REQUEST>\n第一轮分析 [飞书 from=host to=testbot via=DM · route=p2a mid=om_t1]\n</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                 "thinking": "PRIVATE_T1",
+                 "content": "第一轮完整诊断结果。"},
+                {"step_index": 2, "type": "USER_INPUT", "status": "DONE",
+                 "content": "<USER_REQUEST>\n第二轮追问 [飞书 from=host to=testbot via=DM · route=p2a mid=om_t2]\n</USER_REQUEST>"},
+            ]) + "\n", encoding="utf-8")
+            (state_dir / "bridge-agy-stop-cursor-testbot.json").write_text(
+                json.dumps({"conversation_id": "old-conv", "user_step": 0, "answer_step": 9}),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["FEISHU_BRIDGE_OUTBOX_DIR"] = str(state_dir)
+            env["FEISHU_BRIDGE_SESSION"] = "testbot"
+            env["LINK16_WORKLINE_GATE"] = "0"
+            done = subprocess.run(
+                [sys.executable, str(script)],
+                input=json.dumps({
+                    "hookEventName": "PreInvocation",
+                    "invocationNum": 0,
+                    "conversationId": "conv-cold",
+                    "transcriptPath": str(tp),
+                    "cwd": str(ws),
+                    "lastUserInput": "第二轮追问 [飞书 from=host to=testbot via=DM · route=p2a mid=om_t2]",
+                }, ensure_ascii=False),
+                capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            outbox_rows = [
+                json.loads(ln)
+                for ln in (state_dir / "bridge-outbox-testbot.jsonl").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(len(outbox_rows), 1)
+            self.assertEqual(outbox_rows[0]["kind"], "answer")
+            self.assertEqual(outbox_rows[0]["anchor"], "agy:conv-cold:0")
+            self.assertIn("第一轮完整诊断结果。", outbox_rows[0]["text"])
+            self.assertNotIn("PRIVATE_T1", outbox_rows[0]["text"])
+            cursor = json.loads((state_dir / "bridge-agy-stop-cursor-testbot.json").read_text(encoding="utf-8"))
+            self.assertEqual(cursor["conversation_id"], "conv-cold")
+            self.assertEqual(cursor["user_step"], 0)
+
+    def test_is_ready_accepts_agy_161_hydrated_and_wrapped_placeholder_and_rejects_drafts(self):
+        bot = {"name": "lab4", "profile": "agy"}
+        hydrated = (
+            "      ▄▀▀▄        Antigravity CLI 1.6.1\n"
+            "     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)\n"
+            "    ▀▀▀▀▀▀▀▀      Gemini Neon (XHigh)\n"
+            "   ▄▀▀    ▀▀▄     D:/repo\n"
+            "  ▄▀▀      ▀▀▄\n"
+            " ┃ Introducing Gemini Helium\n"
+            " ┃ The next evolution of Gemini models for efficient, fast tasks.\n"
+            " ┃ esc to dismiss\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts       auto · Gemini Neon · xhigh"
+        )
+        wrapped = hydrated.replace(
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+            "> Auto mode: edits & safe commands\n  auto-approved (shift+tab to cycle)",
+        )
+        scrollback_plus_draft = (
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "● Ran command\n"
+            "────────────────────────────────────────\n"
+            "> unsent user draft\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts       auto · Gemini Neon · xhigh"
+        )
+        with patch.object(runtime, "profile_spec", return_value=runtime.ProfileSpec("agy", "agy", "~/.gemini", "direct")):
+            self.assertTrue(runtime.is_ready(bot, hydrated))
+            self.assertTrue(runtime.is_ready(bot, wrapped))
+            self.assertTrue(runtime.is_ready(bot, hydrated.replace("Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", "Plan mode: read-only planning (shift+tab to cycle)")))
+            self.assertTrue(runtime.is_ready(bot, hydrated.replace("Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", "Type a message...")))
+            self.assertFalse(runtime.is_ready(bot, "Sign in with Google\n" + hydrated))
+            self.assertFalse(runtime.is_ready(bot, scrollback_plus_draft))
+
+    def test_agy_cold_start_settle_succeeds_after_hydration_and_records_evidence_on_failure(self):
+        import feishu_bridge as fb
+
+        bot = {"name": "lab4", "profile": "agy"}
+        bare_screen = (
+            "      ▄▀▀▄        Antigravity CLI 1.6.1\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts"
+        )
+        hydrated_screen = (
+            "      ▄▀▀▄        Antigravity CLI 1.6.1\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts       auto · Gemini Neon · xhigh"
+        )
+        blocked_screen = (
+            "      ▄▀▀▄        Antigravity CLI 1.6.1\n"
+            "Sign in with Google\n"
+            "Enter to confirm"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            spec = runtime.ProfileSpec("agy", "agy", "~/.gemini", "direct")
+            screens = [bare_screen, hydrated_screen]
+            idx = {"i": 0}
+
+            def fake_read(_pty, tail=30):
+                val = screens[min(idx["i"], len(screens) - 1)]
+                idx["i"] += 1
+                return val
+
+            with patch.object(fb, "STATE_DIR", state_dir), \
+                 patch.object(fb, "AGY_COLD_START_SETTLE_SEC", 0.01), \
+                 patch.object(fb, "READY_POLL_SEC", 0.0), \
+                 patch.object(fb, "read_screen", side_effect=fake_read), \
+                 patch.object(fb.time, "sleep", lambda _: None), \
+                 patch.object(runtime, "profile_spec", return_value=spec):
+                self.assertTrue(fb._finish_worker_startup(bot, "ws-ok", "pty-ok", tmp, started=100.0))
+
+            fail_screens = [bare_screen, blocked_screen, blocked_screen]
+            fidx = {"i": 0}
+
+            def fake_fail_read(_pty, tail=30):
+                val = fail_screens[min(fidx["i"], len(fail_screens) - 1)]
+                fidx["i"] += 1
+                return val
+
+            with patch.object(fb, "STATE_DIR", state_dir), \
+                 patch.object(fb, "AGY_COLD_START_SETTLE_SEC", 0.01), \
+                 patch.object(fb, "READY_POLL_SEC", 0.0), \
+                 patch.object(fb, "_ready_timeout", return_value=0.05), \
+                 patch.object(fb, "read_screen", side_effect=fake_fail_read), \
+                 patch.object(fb, "_startup_retryable_shell", return_value=False), \
+                 patch.object(fb.wmux_session, "daemon_fingerprint", return_value="d1"), \
+                 patch.object(fb.wmux_session, "workspaces", return_value=[{"id": "ws-bad", "ptyIds": ["pty-bad"]}]), \
+                 patch.object(fb.wmux_session, "close", return_value={}) as close_mock, \
+                 patch.object(fb.time, "sleep", lambda _: None), \
+                 patch.object(runtime, "profile_spec", return_value=spec):
+                self.assertFalse(fb._finish_worker_startup(bot, "ws-bad", "pty-bad", tmp, started=100.0))
+                failure = fb._load_startup_failure("lab4")
+                self.assertIsNotNone(failure)
+                self.assertEqual(failure["workspace_id"], "ws-bad")
+                self.assertEqual(failure["pty"], "pty-bad")
+                self.assertIn("Sign in with Google", failure["screen_tail"])
+                launch = {
+                    "workspace_id": "ws-bad",
+                    "pty": "pty-bad",
+                    "startup_id": "s1",
+                    "profile": "agy",
+                    "daemon_fp": "d1",
+                }
+                fb._merge_session("lab4", {**launch, "failed_launch": launch})
+                fb._cleanup_failed_launch(bot, launch)
+                close_mock.assert_called_once_with("ws-bad")
+                self.assertIsNone(fb.load_session("lab4")["failed_launch"])
+
+
 if __name__ == "__main__":
     unittest.main()

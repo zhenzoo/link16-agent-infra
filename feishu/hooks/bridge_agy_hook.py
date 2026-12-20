@@ -278,6 +278,42 @@ def _flush_pending_before_wakeup(sd: Path, bot: str, cid: str, tp: str | None, p
         pass
 
 
+def _flush_missed_prior_turns(sd: Path, bot: str, cid: str, tp: str | None) -> None:
+    if not tp or not cid:
+        return
+    missed = agy_events.completed_prior_turn_records(
+        tp,
+        conversation_id=cid,
+        stop_cursor=_read_stop_cursor(sd, bot),
+    )
+    for item in missed:
+        prompt = item.get("prompt") or ""
+        if prompt:
+            try:
+                bridge_inbox.confirm_prompt(sd, bot, prompt, cid)
+            except Exception:
+                pass
+        ans = item["answer"]
+        pub_route = item["route"]
+        try:
+            if not a2a_anti_loop.should_suppress_no_reply(
+                ans.get("latest_text"),
+                pub_route,
+                internal_wakeup=False,
+            ):
+                _append_outbox(sd, bot, ans)
+            _save_stop_cursor(
+                sd,
+                bot,
+                cid,
+                int(item["user_step"]),
+                answer_step=ans.get("answer_step") if isinstance(ans.get("answer_step"), int) else None,
+                termination_reason="PRIOR_TURN_RECOVERY",
+            )
+        except OSError:
+            pass
+
+
 def _handle_pre_invocation(sd: Path, bot: str, inp: dict) -> None:
     _save_session_binding(sd, bot, inp)
     inv_num = inp.get("invocationNum")
@@ -286,6 +322,9 @@ def _handle_pre_invocation(sd: Path, bot: str, inp: dict) -> None:
         return
     prompt = agy_events.strip_user_wrappers(inp.get("lastUserInput"))
     cid = str(inp.get("conversationId") or "")
+    if cid and inp.get("transcriptPath"):
+        with bridge_injection.injection_lock(sd, "agy-stop", bot):
+            _flush_missed_prior_turns(sd, bot, cid, inp.get("transcriptPath"))
     bridge_inbox.confirm_prompt(sd, bot, prompt, cid or None)
     route = turn_delivery_guard.route_from_prompt(prompt)
     restored_route = agy_auto_continue.on_new_user_turn(

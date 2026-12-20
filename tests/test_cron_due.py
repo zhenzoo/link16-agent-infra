@@ -562,3 +562,67 @@ def test_cron_queue_cli_and_stopped_notice_have_clean_struct_and_no_exclamation(
     assert '自动投递已停止' in stopped_msg
     for forbidden in ('⚠️', '!', '！', '未完成接收确认', '尚未取得原生接收回执', '未知'):
         assert forbidden not in stopped_msg
+
+
+@pytest.mark.parametrize('runtime', ['claude', 'codex', 'kimi', 'agy'])
+@pytest.mark.parametrize('mode', ['daemon_restart_saved_fp', 'daemon_restart_session_fp', 'workspace_closed'])
+def test_dead_unconfirmed_cron_retires_without_replay_and_unblocks_next_occurrence(
+    scheduled, monkeypatch, runtime, mode
+):
+    s = scheduled
+    s.bot['agent'] = runtime
+    old_job = dict(s.job, _scheduled_stamp='2026-11-04 00:00')
+    old_row = s.inbox.due_register(old_job, '2026-11-04 00:00', 'test', cron._marker(old_job))
+    ctx = {'job': 'nightly', 'workspace_id': 'ws-old', 'pty': 'pty-old'}
+    if mode == 'daemon_restart_saved_fp':
+        ctx['daemon_fp'] = '111:100'
+    s.inbox.track_scheduled(old_row['id'], cron._marker(old_job), 'old-thread' if runtime == 'codex' else None, ctx)
+    s.inbox.scheduled_attempt(old_row['id'])
+
+    if mode == 'daemon_restart_saved_fp':
+        s.fb.wmux_session.daemon_fingerprint = Mock(return_value='222:200')
+        s.fb.wmux_session.workspaces = Mock(return_value=[{'id': 'ws-old', 'ptyIds': ['pty-old']}])
+    elif mode == 'daemon_restart_session_fp':
+        s.fb.wmux_session.daemon_fingerprint = Mock(return_value='222:200')
+        s.fb.load_session.return_value = {'workspace_id': 'ws-old', 'pty': 'pty-old', 'daemon_fp': '111:100'}
+        s.fb.wmux_session.workspaces = Mock(return_value=[{'id': 'ws-old', 'ptyIds': ['pty-old']}])
+    else:
+        s.fb.wmux_session.daemon_fingerprint = Mock(return_value='111:100')
+        s.fb.wmux_session.workspaces = Mock(return_value=[{'id': 'ws-other', 'ptyIds': ['pty-other']}])
+
+    if runtime == 'codex':
+        monkeypatch.setattr(due.cron_delivery, 'confirm', Mock(side_effect=RuntimeError('observer gone')))
+        def submit_new(fb, bot, job, pty, ws, marker):
+            s.events.append('codex_submit')
+            row = s.inbox.track_scheduled(job['_due_id'], marker, 'new-thread', {'job': job['name'], 'workspace_id': ws, 'pty': pty})
+            assert s.inbox.scheduled_attempt(row['id'])
+            return s.inbox.confirm(marker, 'new-thread')
+        monkeypatch.setattr(cron, '_deliver', submit_new)
+
+    s.process()
+
+    retired = s.inbox.get(old_row['id'])
+    assert retired['state'] == 'failed'
+    assert json.loads(retired['schedule'])['phase'] == 'stopped'
+    assert retired['attempts'] == 1
+    assert s.inbox.scheduled_pending() == []
+    assert not s.inbox.has_session_reset_blockers(None)
+    assert s.inbox.get(s.row['id'])['state'] == 'done'
+    assert s.inbox.get(s.row['id'])['attempts'] == 1
+    s.fb._send_owner_card_message.assert_called_once()
+    assert '不重复补发' in s.fb._send_owner_card_message.call_args.args[3]
+
+
+def test_expired_awaiting_confirmation_cron_transitions_to_failed_and_clears_pending(scheduled):
+    s = scheduled
+    old_job = dict(s.job, _scheduled_stamp='2026-11-04 00:00')
+    old_row = s.inbox.due_register(old_job, '2026-11-04 00:00', 'test', cron._marker(old_job))
+    s.inbox.track_scheduled(old_row['id'], cron._marker(old_job), None, {'job': 'nightly'})
+    s.inbox.scheduled_attempt(old_row['id'])
+    with s.inbox.connect() as db:
+        db.execute('UPDATE messages SET received=received-? WHERE id=?', (due.MAX_AGE_SEC + 1, old_row['id']))
+    s.process()
+    assert s.inbox.get(old_row['id'])['state'] == 'failed'
+    assert s.inbox.scheduled_pending() == []
+    assert not s.inbox.has_session_reset_blockers(None)
+    assert s.inbox.get(s.row['id'])['state'] == 'done'

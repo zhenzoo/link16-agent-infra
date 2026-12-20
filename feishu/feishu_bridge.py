@@ -1376,12 +1376,39 @@ def _paste_rejected_launcher(screen, command):
     )
 
 
+AGY_COLD_START_SETTLE_SEC = 8.0
+
+
+def _settle_agy_cold_start(bot, workspace_id, pty, since):
+    deadline = time.monotonic() + AGY_COLD_START_SETTLE_SEC
+    max_ticks = max(1, int(AGY_COLD_START_SETTLE_SEC / 0.25) + 4)
+    for _ in range(max_ticks):
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        _check_startup_cancelled(bot)
+        time.sleep(min(0.25, rem))
+    _check_startup_cancelled(bot)
+    return _wait_agent_ready(
+        bot,
+        pty,
+        workspace_id,
+        timeout=min(15.0, _ready_timeout(bot)),
+        since=since,
+    )
+
+
 def _finish_worker_startup(bot, workspace_id, pty, cwd, started=None):
     """Wait for one worker startup and perform at most one evidence-gated retry."""
     startup_started = float(started) if started is not None else time.time()
     if _wait_agent_ready(bot, pty, workspace_id, since=startup_started):
-        _clear_startup_failure(bot["name"])
-        return True
+        if (
+            started is None
+            or agent_runtime.runtime_spec(bot).name != "agy"
+            or _settle_agy_cold_start(bot, workspace_id, pty, startup_started)
+        ):
+            _clear_startup_failure(bot["name"])
+            return True
 
     if agent_runtime.uses_app_server(bot):
         record = _codex_startup_record(bot)
@@ -1481,8 +1508,12 @@ def _finish_worker_startup(bot, workspace_id, pty, cwd, started=None):
             screen_error = f"补发失败：{exc}"
         else:
             if _wait_agent_ready(bot, pty, workspace_id):
-                _clear_startup_failure(bot["name"])
-                return True
+                if (
+                    agent_runtime.runtime_spec(bot).name != "agy"
+                    or _settle_agy_cold_start(bot, workspace_id, pty, time.time())
+                ):
+                    _clear_startup_failure(bot["name"])
+                    return True
         try:
             screen = read_screen(pty, 100)
         except RuntimeError:
@@ -2154,11 +2185,7 @@ def replace_session(bot, defaults, *, create=False):
 
 _AGY_PROMPT_RE = re.compile(r"(?m)^─{4,}[ \t]*(?:\r?\n─+[ \t]*)*\r?\n[ \t]*>(?:[ \t]|$)")
 _AGY_DIVIDER_RE = re.compile(r"(?m)^─{4,}[ \t]*(?:\r?\n─+[ \t]*)*$")
-_AGY_EMPTY_PLACEHOLDER_RE = re.compile(
-    r"^(?:[A-Za-z][A-Za-z0-9\- ]{1,24}\s+mode:\s+[^\r\n]+\(shift\+tab to cycle\)"
-    r"|Type (?:your|a) message\.\.\.|Ask anything\.\.\.)$",
-    re.IGNORECASE,
-)
+_AGY_EMPTY_PLACEHOLDER_RE = agent_runtime._AGY_IDLE_PLACEHOLDER_RE
 _AGY_FEEDBACK_SURVEY_RE = re.compile(
     r"(?:\[1\]\s*Good[^\r\n]*\[0\]\s*Skip|"
     r"How(?:'s|\s+is)\s+the\s+CLI\s+experience\s+so\s+far\?|"
@@ -2209,7 +2236,8 @@ def _agy_surface_diagnosis(screen):
     if _agy_feedback_survey_active(screen):
         return False, "feedback_survey"
     draft = _agy_composer_draft(screen)
-    if draft == "" or bool(draft and _AGY_EMPTY_PLACEHOLDER_RE.fullmatch(draft)):
+    collapsed = re.sub(r"\s+", " ", draft).strip() if draft else draft
+    if collapsed == "" or bool(collapsed and agent_runtime._AGY_IDLE_PLACEHOLDER_RE.fullmatch(collapsed)):
         return True, "empty"
     if draft is None:
         non_empty = [ln.strip() for ln in (screen or "").splitlines() if ln.strip()]
@@ -5356,6 +5384,7 @@ def _run_bot(bot_name=None):
                             await reply(msg.chat_id, f"🔢 编号超范围（共 {len(_cdp)} 个）。再发 `/cd` 看清单。")
                         return
                     await asyncio.to_thread(clear_cd_pending, bot["name"])
+                peer_route = None
                 try:
                     network = await asyncio.to_thread(network_route.ensure_agent_proxy, apply=True)
                     if network.get("status") == "recovered":
@@ -5494,7 +5523,6 @@ def _run_bot(bot_name=None):
                     # from/to stamp may carry reply_to=<original mid>: results
                     # still enter the session but never trigger automatic echo/DM.
                     env_route = "route=p2a"
-                    peer_route = None
                     if is_group:
                         _gid = getattr(msg, "chat_id", "") or ""
                         _gname = _group_display(_gid)                          # via=<群名>（名册·API 源头·ARCH-140 §7）

@@ -228,11 +228,24 @@ def confirm_inbound(fb, bot, row):
     return accepted(inbox.get(row['id']))
 
 
+def current_daemon_fp(fb):
+    wmux_session = getattr(fb, 'wmux_session', None)
+    fp_fn = getattr(wmux_session, 'daemon_fingerprint', None)
+    if not callable(fp_fn):
+        return None
+    try:
+        raw = fp_fn()
+    except Exception:
+        return None
+    return raw if isinstance(raw, str) and raw else None
+
+
 def _register(fb, bot, job, ws, pty, marker, stamp=None):
     thread = _binding(fb, bot, ws, pty)
     stamp = stamp or job.get('_scheduled_stamp') or datetime.now(ZoneInfo(job.get('tz', 'Asia/Shanghai'))).strftime('%Y-%m-%d %H:%M')
     mid = f"cron:{job['name']}:{stamp}"
-    context = dict(job=job['name'], workspace_id=ws, pty=pty,
+    daemon_fp = current_daemon_fp(fb)
+    context = dict(job=job['name'], workspace_id=ws, pty=pty, daemon_fp=daemon_fp,
                    job_digest=prompt_digest(job['prompt']), stamp=stamp)
     return Inbox(fb.STATE_DIR, bot['name']).track_scheduled(mid, marker, thread, context)
 

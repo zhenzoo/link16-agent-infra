@@ -472,11 +472,58 @@ def alert_pending(fb, bot, log):
             _alert(fb, bot, inbox, row, row['error'] or '', log, pending=True)
 
 
+def _dead_submission_reason(fb, bot, row):
+    if not row or not row.get('payload'):
+        return None
+    try:
+        payload = json.loads(row['payload'])
+    except (ValueError, TypeError):
+        return None
+    sched = payload.get('scheduled') if isinstance(payload, dict) else None
+    if not isinstance(sched, dict):
+        return None
+    ws = sched.get('workspace_id')
+    pty = sched.get('pty')
+    saved_fp = sched.get('daemon_fp')
+    if not ws and not saved_fp:
+        return None
+    cur_fp = cron_delivery.current_daemon_fp(fb)
+    if saved_fp and cur_fp and cur_fp != saved_fp:
+        return 'Wmux 已重启，原定时投递所在会话已结束且未取得确认；不重复补发该次，后续定时恢复正常启动'
+    if ws and cur_fp:
+        try:
+            rec = fb.load_session(bot['name']) or {}
+        except Exception:
+            rec = {}
+        rec_fp = rec.get('daemon_fp') if isinstance(rec, dict) else None
+        if isinstance(rec, dict) and rec.get('workspace_id') == ws and isinstance(rec_fp, str) and rec_fp and rec_fp != cur_fp:
+            return 'Wmux 已重启，原定时投递所在会话已结束且未取得确认；不重复补发该次，后续定时恢复正常启动'
+    wmux_session = getattr(fb, 'wmux_session', None)
+    ws_fn = getattr(wmux_session, 'workspaces', None)
+    if ws and callable(ws_fn):
+        try:
+            windows = ws_fn()
+        except Exception:
+            windows = None
+        if isinstance(windows, list):
+            match = next((w for w in windows if isinstance(w, dict) and w.get('id') == ws), None)
+            if match is None:
+                return '原定时投递所在 Wmux 工作区已关闭，无法再取得确认；不重复补发该次，后续定时恢复正常启动'
+            ptys = match.get('ptyIds')
+            if pty and isinstance(ptys, list) and pty not in ptys:
+                return '原定时投递所在 Wmux 终端已关闭，无法再取得确认；不重复补发该次，后续定时恢复正常启动'
+    return None
+
+
 def process(fb, bot, jobs, fire, log):
     inbox = Inbox(fb.STATE_DIR, bot['name'])
     if turn_recovery.blocked(fb, bot):
         return  # Preserve all occurrences and budgets; no per-occurrence alerts.
-    for row in inbox.due_rows():
+    rows = sorted(
+        inbox.due_rows(),
+        key=lambda r: 0 if r['state'] in ('awaiting_confirmation', 'uncertain') else 1,
+    )
+    for row in rows:
         context = json.loads(row['schedule'])
         job = next((j for j in jobs if j.get('bot') == bot['name']
                     and j.get('name') == context['job']['name']), None)
@@ -504,6 +551,8 @@ def process(fb, bot, jobs, fire, log):
                 log(f"due[{row['id']}] 原生接收已确认")
             elif current['attempts'] >= cron_delivery.MAX_SUBMITS:
                 _alert(fb, bot, inbox, current, current['error'] or '提交重试已达上限', log)
+            elif (dead_reason := _dead_submission_reason(fb, bot, current)):
+                _alert(fb, bot, inbox, current, dead_reason, log)
             else:
                 refresh_queue_state(fb, bot, inbox, current)
             continue

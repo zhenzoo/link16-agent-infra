@@ -307,13 +307,14 @@ def _watchdog_waiting_for_short_limit(bot_name):
 
 
 def _deliver(fb, bot, job, pty, ws, marker):
+    import cron_delivery
     if fb.agent_runtime.runtime_name(bot) == 'codex':
-        import cron_delivery
         return cron_delivery.submit(fb, bot, job, ws, pty, marker)
     if job.get('_due_id'):
         inbox = cron_due.Inbox(fb.STATE_DIR, bot['name'])
+        daemon_fp = cron_delivery.current_daemon_fp(fb)
         row = inbox.track_scheduled(job['_due_id'], marker, None,
-                                   dict(job=job['name'], workspace_id=ws, pty=pty))
+                                   dict(job=job['name'], workspace_id=ws, pty=pty, daemon_fp=daemon_fp))
         if row['state'] != 'awaiting_confirmation' or not inbox.scheduled_attempt(row['id']):
             raise RuntimeError('到点任务已取消或已提交')
     return fb._inject(pty, ws, marker, runtime_bot=bot)

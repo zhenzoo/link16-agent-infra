@@ -143,3 +143,134 @@ def test_route_wait_does_not_duplicate_work(route_scene, case, monkeypatch):
         probe.assert_not_called()
     if case == "offline":
         assert fb.time.now == fb.CODEX_ROUTE_WAIT_SEC
+
+
+@pytest.mark.parametrize("profile", ["ccp", "cxp", "kp", "agy"])
+def test_pre_routing_ensure_session_failure_raises_non_retryable_not_peer_route_unbound(
+    tmp_path, monkeypatch, profile
+):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import bridge_inbox_channel
+
+    bot_cfg = {
+        "name": "bot-err",
+        "profile": profile,
+        "app_id": "cli_test",
+        "app_secret": "sec_test",
+        "at_name": "@bot-err",
+        "cwd": str(tmp_path),
+    }
+    captured = {}
+
+    class FakeChannel:
+        def __init__(self, *args, **kwargs):
+            self.dispatched = None
+
+        def on(self, *_args, **_kwargs):
+            pass
+
+        def bind_inbox(self, wake):
+            pass
+
+        async def start_background(self, timeout=None):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        async def dispatch_saved(self, payload, received, handler):
+            text_val = json.loads(payload["message"]["content"])["text"]
+            msg = SimpleNamespace(
+                id=payload["message"]["message_id"],
+                chat_id=payload["message"]["chat_id"],
+                chat_type=payload["message"]["chat_type"],
+                sender=SimpleNamespace(
+                    id=payload["sender"]["sender_id"]["open_id"],
+                    open_id=payload["sender"]["sender_id"]["open_id"],
+                    is_bot=False,
+                ),
+                text=text_val,
+                content_text=text_val,
+                mentions=[],
+                resources=[],
+                create_time=payload["message"]["create_time"],
+                link16_received=received,
+                raw_content_type="text",
+            )
+            await handler(msg)
+
+    async def fake_consume(inbox, dispatch, wake, stopping, log_fn):
+        payload = {
+            "message": {
+                "message_id": "om_fail_startup",
+                "message_type": "text",
+                "chat_type": "p2p",
+                "chat_id": "oc_dm",
+                "content": json.dumps({"text": "hello"}),
+                "create_time": str(int(time.time() * 1000)),
+            },
+            "sender": {"sender_id": {"open_id": "ou_owner"}},
+        }
+        inbox.receive(payload)
+        row = inbox.claim()
+        try:
+            await dispatch(json.loads(row["payload"]), row["received"])
+        except Exception as exc:
+            captured["exc"] = exc
+
+    import json
+    import time
+
+    sent_cards = []
+
+    async def fake_card_send(_ch, chat_id, text, bname, **_kw):
+        sent_cards.append((chat_id, text, bname))
+        return "card"
+
+    def run_sync(coro):
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            loop.close()
+
+    monkeypatch.setattr(fb, "STATE_DIR", tmp_path)
+    if profile == "agy":
+        reg = json.loads(fb.agent_runtime.PROFILE_REGISTRY_PATH.read_text(encoding="utf-8"))
+        reg["profiles"]["agy"] = {
+            "runtime": "agy", "home": "~/.gemini", "launcher": "direct", "label": "Antigravity CLI",
+        }
+        reg["default_profiles"]["agy"] = "agy"
+        reg_path = tmp_path / "profiles.json"
+        reg_path.write_text(json.dumps(reg), encoding="utf-8")
+        monkeypatch.setattr(fb.agent_runtime, "PROFILE_REGISTRY_PATH", reg_path)
+    monkeypatch.setattr(fb.os, "_exit", lambda code: (_ for _ in ()).throw(AssertionError(f"unexpected os._exit({code})")))
+    monkeypatch.setattr(fb, "load_bots", lambda: [dict(bot_cfg)])
+    monkeypatch.setattr(fb, "is_allowed", lambda *_a, **_kw: True)
+    monkeypatch.setattr(fb, "load_owner", lambda *_a: "ou_owner")
+    monkeypatch.setattr(fb, "thumbs_up", lambda *_a, **_kw: None)
+    monkeypatch.setattr(fb, "blog", lambda *_a, **_kw: None)
+    monkeypatch.setattr(fb, "card_send", fake_card_send)
+    monkeypatch.setattr(fb, "_catchup_missed_owner_dm", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(fb, "_reuse_check", lambda *_a: (False, False, "无会话记录"))
+    monkeypatch.setattr(fb, "current_cwd", lambda *_a: str(tmp_path))
+    monkeypatch.setattr(fb, "ensure_session", Mock(side_effect=RuntimeError("模拟启动未完成")))
+    monkeypatch.setattr(fb.network_route, "ensure_agent_proxy", lambda apply=True: {"status": "ok"})
+    monkeypatch.setattr(fb.bridge_inbox, "consume", fake_consume)
+    monkeypatch.setattr(bridge_inbox_channel, "DurableFeishuChannel", FakeChannel)
+    monkeypatch.setattr(bridge_inbox_channel, "install_fast_ssl_cafile_loader", lambda: None)
+    monkeypatch.setattr(asyncio, "run", run_sync)
+
+    fb._run_bot("bot-err")
+
+    assert isinstance(captured.get("exc"), fb.bridge_inbox.NonRetryableHandoffError)
+    assert "模拟启动未完成" in str(captured["exc"])
+    assert any("❌ 启动失败：模拟启动未完成" in text for _, text, _ in sent_cards)
+    assert not any("准备步骤失败" in text for _, text, _ in sent_cards)

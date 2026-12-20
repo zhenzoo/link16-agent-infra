@@ -40,6 +40,14 @@ CLAUDE_BLOCKING_PROMPT_FOOTER = "Enter to confirm"
 # Older trust dialogs numbered their options; with the trust wording that menu
 # alone already means "not a composer" for readiness.
 _CLAUDE_TRUST_MENU_RE = re.compile(r"(?m)^\s*❯?\s*1\.\s")
+_AGY_DIVIDER_PROMPT_RE = re.compile(r"(?m)^─{4,}[ \t]*(?:\r?\n─+[ \t]*)*\r?\n[ \t]*[❯›>](?:[ \t]|$)")
+_AGY_DIVIDER_LINE_RE = re.compile(r"(?m)^─{4,}[ \t]*(?:\r?\n─+[ \t]*)*$")
+_AGY_IDLE_PLACEHOLDER_RE = re.compile(
+    r"^(?:[A-Za-z][A-Za-z0-9\- ]{1,24}\s+mode:\s+.+\(shift\+tab to cycle\)"
+    r"|Type (?:your|a) message\.\.\.|Ask anything\.\.\.)$",
+    re.IGNORECASE,
+)
+_AGY_TURN_BODY_RE = re.compile(r"(?m)^\s*(?:[○●▸]\s+(?:Thought|Ran|Explored|Edited)\b|⚠\s+)")
 CODEX_TRUST_TEXT = "Do you trust the contents of this directory?"
 CODEX_APP_SERVER_READY_MARK = "LINK16_APP_SERVER_READY"
 KIMI_STARTUP_CONTRACT = "kimi-startup-v1"
@@ -1483,6 +1491,25 @@ def needs_kimi_update_dismissal(bot, screen: str) -> bool:
     )) and re.search(r"(?m)^\s*│\s*>\s*│\s*$", screen) is None
 
 
+def agy_empty_prompt_visible(screen: str) -> bool:
+    if not screen:
+        return False
+    starts = list(_AGY_DIVIDER_PROMPT_RE.finditer(screen))
+    if starts:
+        tail = screen[starts[-1].end():]
+        end_match = _AGY_DIVIDER_LINE_RE.search(tail)
+        if end_match:
+            if _AGY_TURN_BODY_RE.search(tail[end_match.end():]):
+                return False
+            body = re.sub(r"\s+", " ", tail[:end_match.start()]).strip()
+            return body == "" or _AGY_IDLE_PLACEHOLDER_RE.fullmatch(body) is not None
+    lines = list(re.finditer(r"(?m)^[ \t]*[❯›>][ \t]*(.*)$", screen))
+    if not lines:
+        return False
+    body = re.sub(r"\s+", " ", lines[-1].group(1)).strip()
+    return body == "" or _AGY_IDLE_PLACEHOLDER_RE.fullmatch(body) is not None
+
+
 def is_ready(bot, screen: str) -> bool:
     spec = runtime_spec(bot)
     screen = screen or ""
@@ -1541,9 +1568,7 @@ def is_ready(bot, screen: str) -> bool:
             "Authenticate", "Enter to confirm",
         )):
             return False
-        # Captured from real Antigravity CLI 1.5.14 idle composer in wmux:
-        # horizontal divider + bare `>` prompt line + `? for shortcuts` footer.
-        has_empty_prompt = re.search(r"(?m)^\s*[❯›>]\s*$", screen) is not None
+        has_empty_prompt = agy_empty_prompt_visible(screen)
         has_chrome = ("? for shortcuts" in screen or "────" in screen)
         return has_empty_prompt and has_chrome
     if spec.name == "custom":

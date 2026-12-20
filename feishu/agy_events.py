@@ -783,6 +783,76 @@ def activity_from_transcript(
     }
 
 
+def completed_prior_turn_records(
+    transcript_path: str | Path | None,
+    *,
+    conversation_id: str,
+    stop_cursor: dict | None = None,
+) -> list[dict]:
+    if not transcript_path or not conversation_id:
+        return []
+    rows = load_transcript(transcript_path)
+    user_indices = [idx for idx, (_ln, rec) in enumerate(rows) if _is_user_turn_start(rec)]
+    if len(user_indices) < 2:
+        return []
+    import turn_delivery_guard
+    cid = str(conversation_id)
+    cursor_step = None
+    if isinstance(stop_cursor, dict) and str(stop_cursor.get("conversation_id") or "") == cid:
+        if isinstance(stop_cursor.get("user_step"), int):
+            cursor_step = stop_cursor["user_step"]
+    recovered: list[dict] = []
+    for pos in range(len(user_indices) - 1):
+        u_start = user_indices[pos]
+        u_end = user_indices[pos + 1]
+        u_line, u_rec = rows[u_start]
+        u_step = _step_id(u_line, u_rec)
+        if cursor_step is not None and u_step <= cursor_step:
+            continue
+        prompt = strip_user_wrappers(u_rec.get("content"))
+        if "[飞书 " not in prompt:
+            continue
+        route = turn_delivery_guard.route_from_prompt(prompt)
+        final_texts: list[str] = []
+        last_ans_step = u_step
+        for ln, rec in rows[u_start + 1 : u_end]:
+            if rec.get("type") != "PLANNER_RESPONSE":
+                continue
+            tcalls = rec.get("tool_calls")
+            if isinstance(tcalls, list) and len(tcalls) > 0:
+                continue
+            txt = str(rec.get("content") or "").strip()
+            if txt:
+                final_texts.append(txt)
+                last_ans_step = _step_id(ln, rec)
+        if not final_texts:
+            continue
+        latest_text = final_texts[-1]
+        only_no_reply = a2a_anti_loop.is_no_reply(latest_text)
+        record = {
+            "kind": "answer",
+            "runtime": "agy",
+            "session": cid,
+            "anchor": f"agy:{cid}:{u_step}",
+            "answer_step": last_ans_step,
+            "has_new_content": True,
+            "latest_text": latest_text,
+            "internal_wakeup": False,
+            "only_no_reply": bool(only_no_reply),
+            "text": latest_text + "\n\n---\n✅ 已完成",
+            "ts": int(time.time()),
+            "termination_reason": "PRIOR_TURN_RECOVERY",
+            "route": deepcopy(route),
+        }
+        recovered.append({
+            "user_step": u_step,
+            "prompt": prompt,
+            "route": route,
+            "answer": record,
+        })
+    return recovered
+
+
 def public_transcript_messages(transcript_path: str | Path) -> list[dict]:
     """Extract only public user/assistant text for bounded handoff context."""
     rows = load_transcript(transcript_path)

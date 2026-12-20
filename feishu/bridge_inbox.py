@@ -512,9 +512,19 @@ class Inbox:
 
     def scheduled_pending(self):
         with self.connect() as db:
-            return [dict(row) for row in db.execute("""SELECT * FROM messages
+            rows = [dict(row) for row in db.execute("""SELECT * FROM messages
                 WHERE id LIKE 'cron:%' AND payload IS NOT NULL
                 AND state IN ('awaiting_confirmation','uncertain') ORDER BY seq""")]
+        out = []
+        for row in rows:
+            if row.get('schedule'):
+                try:
+                    if json.loads(row['schedule']).get('phase') == 'stopped':
+                        continue
+                except (ValueError, TypeError):
+                    pass
+            out.append(row)
+        return out
 
     def scheduled_latest(self, job):
         with self.connect() as db:
@@ -630,7 +640,7 @@ class Inbox:
                 context['session_reset'] = True
             if context_cleared:
                 context['context_cleared'] = True
-            state = 'failed' if failed and row['state'] == 'scheduled' else row['state']
+            state = 'failed' if failed and row['state'] in ('scheduled', 'awaiting_confirmation', 'uncertain') else row['state']
             keep_retry = (
                 pending_notice is not None
                 or (queue is not None and delay == 0 and error is None and phase is None and not failed)
