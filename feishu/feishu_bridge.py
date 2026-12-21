@@ -1301,6 +1301,8 @@ def _wait_agent_ready(bot, pty, workspace_id=None, timeout=None, since=None, req
                 # Trust was written before launch; never answer the dialog
                 # (its default is "No, exit"). Fail now with the real cause.
                 return False
+            if agent_runtime.agy_login_prompt(bot, scr):
+                return False
             if agent_runtime.needs_trust_confirmation(bot, scr):
                 if workspace_id and not trust_sent:
                     wmux("enter", pty, "--allow-ws", workspace_id)
@@ -1398,6 +1400,113 @@ def _settle_agy_cold_start(bot, workspace_id, pty, since):
     )
 
 
+def _recent_agy_oauth_network_error(bot, started=None):
+    if agent_runtime.runtime_name(bot) != "agy":
+        return None
+    try:
+        profile = agent_runtime.resolve_profile(bot, required=False)
+        home = profile.home_path if profile else Path.home() / ".gemini"
+    except Exception:
+        return None
+    root = home / "antigravity-cli"
+    cutoff = float(started) - 2.0 if started is not None else time.time() - 120.0
+    candidates = []
+    log_dir = root / "log"
+    try:
+        if log_dir.is_dir():
+            for entry in log_dir.glob("cli-*.log"):
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                if st.st_mtime >= cutoff:
+                    candidates.append((st.st_mtime, entry))
+    except OSError:
+        pass
+    cli_log = root / "cli.log"
+    try:
+        if cli_log.is_file():
+            st = cli_log.stat()
+            if st.st_mtime >= cutoff:
+                candidates.append((st.st_mtime, cli_log))
+    except OSError:
+        pass
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    pat = re.compile(
+        r"(?:token refresh failed due to network error:\s*|token validation failed due to network error[^:]*:\s*)(.+)",
+        re.IGNORECASE,
+    )
+    for _mtime, path in candidates[:3]:
+        try:
+            size = path.stat().st_size
+            with path.open("rb") as fh:
+                if size > 16384:
+                    fh.seek(size - 16384)
+                text = fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in reversed(text.splitlines()):
+            match = pat.search(line)
+            if match:
+                return re.sub(r"\s+", " ", match.group(1)).strip()[:140]
+    return None
+
+
+def _diagnose_startup_failure(bot, stage, reason, screen, *, started=None, account_route_exhausted=False):
+    if stage in {"claude-trust-modal", "bare-shell-retry-failed"}:
+        return stage, reason
+    runtime = agent_runtime.runtime_name(bot)
+    display = agent_runtime.display_name(bot)
+    agy_login = agent_runtime.agy_login_prompt(bot, screen)
+    agy_oauth_net = _recent_agy_oauth_network_error(bot, started) if runtime == "agy" else None
+    net_hint = agent_runtime.startup_network_error_hint(bot, screen, reason)
+    should_probe_proxy = False
+    if runtime in {"claude", "agy"}:
+        should_probe_proxy = True
+    elif runtime == "codex":
+        should_probe_proxy = bool(account_route_exhausted or net_hint)
+    egress = None
+    if should_probe_proxy and agent_runtime.uses_overseas_proxy(bot):
+        try:
+            egress = network_route.diagnose_proxy_egress()
+        except Exception:
+            egress = None
+    if isinstance(egress, dict) and egress.get("ok") is False:
+        kind = egress.get("kind")
+        proxy = egress.get("proxy") or "本地代理"
+        err = egress.get("error") or "连接失败"
+        if kind == "port_down":
+            return (
+                "network-proxy-unavailable",
+                f"网络/代理故障：本地代理 {proxy} 未开启监听，导致 {display} 启动连网失败；请先启动 VPN 客户端后重试",
+            )
+        if agy_login or agy_oauth_net:
+            return (
+                "network-proxy-unavailable",
+                f"网络/代理故障：本地代理 {proxy} 端口虽在监听，但上游 VPN 节点断流（{err}），导致 Antigravity CLI 无法刷新 Google OAuth 令牌并停在未登录页；请检查并切换 VPN 节点后重试",
+            )
+        return (
+            "network-proxy-unavailable",
+            f"网络/代理故障：本地代理 {proxy} 端口虽在监听，但上游 VPN 节点断流（{err}），导致 {display} 启动连网失败；请检查并切换 VPN 节点后重试",
+        )
+    if agy_oauth_net:
+        return (
+            "network-proxy-unavailable",
+            f"网络/代理故障：Antigravity CLI 启动期间刷新 Google OAuth 令牌遇网络错误（{agy_oauth_net}）并停在未登录页；请检查 VPN 节点连通性后重试",
+        )
+    if agy_login:
+        return (
+            "agy-not-signed-in",
+            "Antigravity CLI 弹出未登录页（当前代理出口连通正常）；请在本机终端重新完成 Google 登录后重试",
+        )
+    if net_hint:
+        return (
+            "network-proxy-unavailable",
+            f"网络/代理故障：{display} 启动连网失败（{net_hint}）；请检查本机网络或 VPN 节点后重试",
+        )
+    return stage, reason
+
+
 def _finish_worker_startup(bot, workspace_id, pty, cwd, started=None):
     """Wait for one worker startup and perform at most one evidence-gated retry."""
     startup_started = float(started) if started is not None else time.time()
@@ -1467,8 +1576,16 @@ def _finish_worker_startup(bot, workspace_id, pty, cwd, started=None):
             detail += "；已按裸 shell 证据自动恢复一次，仍未就绪"
         if record.get("stage") != "failed":
             detail += "；未取得终端会话响应和同线程回传确认"
+        stage, detail = _diagnose_startup_failure(
+            bot,
+            record.get("stage") or "worker-not-started",
+            detail,
+            screen,
+            started=startup_started,
+            account_route_exhausted=bool(record.get("account_route_exhausted")),
+        )
         _record_startup_failure(bot, workspace_id=workspace_id, pty=pty, cwd=cwd,
-                                stage=record.get("stage") or "worker-not-started", reason=detail, screen=screen)
+                                stage=stage, reason=detail, screen=screen)
         return False
 
     if agent_runtime.runtime_spec(bot).name == "kimi":
@@ -1485,9 +1602,16 @@ def _finish_worker_startup(bot, workspace_id, pty, cwd, started=None):
                 screen = read_screen(pty, 100)
             except RuntimeError:
                 screen = ""
+            stage, detail = _diagnose_startup_failure(
+                bot,
+                record.get("stage") or "worker-exited",
+                detail,
+                screen,
+                started=startup_started,
+            )
             _record_startup_failure(
                 bot, workspace_id=workspace_id, pty=pty, cwd=cwd,
-                stage=record.get("stage") or "worker-exited", reason=detail, screen=screen,
+                stage=stage, reason=detail, screen=screen,
             )
             return False
 
@@ -1529,6 +1653,13 @@ def _finish_worker_startup(bot, workspace_id, pty, cwd, started=None):
         stage = "agent-started-not-ready"
         reason = screen_error or "agent 已在启动或被弹窗阻塞；为防重复输入，未补发启动命令"
 
+    stage, reason = _diagnose_startup_failure(
+        bot,
+        stage,
+        reason,
+        screen,
+        started=startup_started,
+    )
     _record_startup_failure(
         bot,
         workspace_id=workspace_id,
@@ -2042,6 +2173,13 @@ def _ensure_session_unlocked(bot):
             if (record.get("stage") == "failed" and record.get("account_route_exhausted") is True
                     and record.get("profile") == launch["profile"] and not record.get("thread_id")):
                 failure_type = _CodexRouteUnavailable
+            else:
+                saved_failure = _load_startup_failure(bot["name"]) or {}
+                if saved_failure.get("stage") == "network-proxy-unavailable":
+                    raise network_route.AgentProxyUnavailable(
+                        saved_failure.get("reason")
+                        or f"网络/代理故障：{agent_runtime.display_name(bot)} 启动连网失败，请检查 VPN 节点后重试"
+                    )
         raise failure_type(
             f"{agent_runtime.display_name(bot)} 启动未完成："
             + ((_load_startup_failure(bot["name"]) or {}).get("reason") or "未取得就绪信号") + "。"
@@ -5394,6 +5532,12 @@ def _run_bot(bot_name=None):
                     # Rebuilding a terminal does not necessarily create a new native conversation.
                     reusable, ws_present, _ = await asyncio.to_thread(_reuse_check, bot, rec)
                     if not reusable and not (rec or {}).get("pending_launch"):
+                        if network.get("status") == "listening" and agent_runtime.uses_overseas_proxy(bot):
+                            egress = await asyncio.to_thread(
+                                network_route.diagnose_proxy_egress, network.get("proxy")
+                            )
+                            if isinstance(egress, dict) and egress.get("ok") is False:
+                                raise network_route.AgentProxyUnavailable(egress["detail"])
                         # 让用户一眼看出用【哪个账号 + 哪个目录】起会话·各自标「默认 / 已切」（ensure_session 实际就在 current_cwd 起）
                         _dir = await asyncio.to_thread(current_cwd, bot)
                         _acc_lbl, _dir_lbl = runtime_labels(_dir)
@@ -5404,7 +5548,7 @@ def _run_bot(bot_name=None):
                     try:
                         ws, pty, created, pinned = await asyncio.to_thread(ensure_session, bot)
                     except Exception as exc:
-                        if isinstance(exc, bridge_inbox.RetryableHandoffError) or wmux_session.transport_unavailable(exc):
+                        if isinstance(exc, (bridge_inbox.RetryableHandoffError, network_route.AgentProxyUnavailable)) or wmux_session.transport_unavailable(exc):
                             raise  # Local transport is recoverable before terminal submission.
                         raise bridge_inbox.NonRetryableHandoffError(str(exc)) from exc
                     # 入站附件：真下载字节到 inbox，注入【本地路径】而非 SDK 的 `![image](key)` 占位。
@@ -6061,7 +6205,8 @@ def _run_bot(bot_name=None):
                     if row.get('state') == 'command':
                         notice = '❌ 控制命令执行未完成，操作结果未确认。原命令已保留，不会自动重复执行；请检查桥日志中的失败原因。'
                     elif row.get('state') == 'processing' and isinstance(exc, network_route.AgentProxyUnavailable):
-                        notice = (f'⚠️ **VPN 代理检查未通过**\n{exc.user_message}\n'
+                        header = '⚠️ **网络/代理故障**' if '网络/代理故障' in str(exc.user_message) else '⚠️ **VPN 代理检查未通过**'
+                        notice = (f'{header}\n{exc.user_message}\n'
                                   '原消息已保存，尚未送达终端。代理恢复后会自动重试。')
                     elif row.get('state') == 'processing':
                         detail = recovery or getattr(exc, 'user_message', None) or '准备步骤失败，我会自动重试。'

@@ -626,3 +626,81 @@ def test_expired_awaiting_confirmation_cron_transitions_to_failed_and_clears_pen
     assert s.inbox.scheduled_pending() == []
     assert not s.inbox.has_session_reset_blockers(None)
     assert s.inbox.get(s.row['id'])['state'] == 'done'
+
+
+@pytest.mark.parametrize('runtime', ['claude', 'codex', 'agy'])
+def test_cron_cold_start_proxy_egress_down_preserves_start_budget_and_recovers(
+    scheduled, monkeypatch, runtime
+):
+    import time
+    import network_route
+
+    s = scheduled
+    s.bot['agent'] = runtime
+    s.path.unlink()
+    s.fb.agent_runtime.uses_overseas_proxy = lambda b: b['agent'] in {'claude', 'codex', 'agy'}
+    s.fb._reuse_check = lambda bot, rec: (False, False, '无会话记录')
+    egress_state = {
+        'ok': False,
+        'kind': 'egress_down',
+        'proxy': 'http://127.0.0.1:7897',
+        'error': 'TimeoutError: timed out',
+        'detail': '网络/代理故障：本地代理 http://127.0.0.1:7897 端口虽在监听，但上游 VPN 节点断流/连不上外网（TimeoutError: timed out）；请检查并切换 VPN 节点后重试',
+    }
+    s.fb.network_route = SimpleNamespace(
+        AgentProxyUnavailable=network_route.AgentProxyUnavailable,
+        diagnose_proxy_egress=lambda *_a, **_kw: dict(egress_state),
+        ensure_agent_proxy=lambda **_kw: {'status': 'listening', 'proxy': 'http://127.0.0.1:7897'},
+    )
+    if runtime == 'codex':
+        def submit_new(fb, bot, job, pty, ws, marker):
+            row = s.inbox.track_scheduled(job['_due_id'], marker, 'new-thread', {'job': job['name'], 'workspace_id': ws, 'pty': pty})
+            assert s.inbox.scheduled_attempt(row['id'])
+            return s.inbox.confirm(marker, 'new-thread')
+        monkeypatch.setattr(cron, '_deliver', submit_new)
+
+    before = time.time()
+    s.process()
+
+    waiting = s.inbox.get(s.row['id'])
+    assert waiting['state'] == 'scheduled'
+    assert json.loads(waiting['schedule'])['starts'] == 0
+    assert '网络/代理故障' in waiting['error']
+    assert waiting['retry_at'] >= before + due.NETWORK_RETRY_SEC - 2
+    s.fb._ensure_session_unlocked.assert_not_called()
+
+    with s.inbox.connect() as db:
+        db.execute('UPDATE messages SET received=? WHERE id=?', (time.time() - 125, s.row['id']))
+    due.alert_pending(s.fb, s.bot, lambda m: None)
+    s.fb._send_owner_card_message.assert_called_once()
+    notice = s.fb._send_owner_card_message.call_args.args[3]
+    assert '网络/代理故障' in notice
+    for forbidden in ('⚠️', '!', '！', '未知'):
+        assert forbidden not in notice
+
+    egress_state.update(ok=True, kind='ok', error='', detail='')
+    s.resume()
+    s.process()
+
+    done = s.inbox.get(s.row['id'])
+    assert done['state'] == 'done'
+    assert json.loads(done['schedule'])['starts'] == 1
+    assert done['attempts'] == 1
+
+
+def test_cron_kimi_cold_start_not_blocked_by_overseas_proxy_outage(scheduled):
+    import network_route
+
+    s = scheduled
+    s.bot['agent'] = 'kimi'
+    s.path.unlink()
+    s.fb.agent_runtime.uses_overseas_proxy = lambda b: b['agent'] in {'claude', 'codex', 'agy'}
+    s.fb._reuse_check = lambda bot, rec: (False, False, '无会话记录')
+    diag = Mock(side_effect=AssertionError('kimi must not be blocked by overseas proxy egress'))
+    s.fb.network_route = SimpleNamespace(
+        AgentProxyUnavailable=network_route.AgentProxyUnavailable,
+        diagnose_proxy_egress=diag,
+    )
+    s.process()
+    diag.assert_not_called()
+    assert s.inbox.get(s.row['id'])['state'] == 'done'

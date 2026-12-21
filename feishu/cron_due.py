@@ -12,6 +12,7 @@ import turn_recovery
 
 MAX_STARTS = 3
 RETRY_SEC = 20
+NETWORK_RETRY_SEC = 60
 MAX_AGE_SEC = 24 * 60 * 60
 ALERT_RETRY_BACKOFF_SEC = 60.0
 _ALERT_RETRY_AFTER = {}
@@ -115,11 +116,48 @@ def _clear_for_fresh_context(fb, bot, job, inbox, log):
     return res
 
 
+def _require_proxy_egress_for_cold_start(fb, bot, *, fresh=False, pending_launch=False):
+    if pending_launch:
+        return
+    nr = getattr(fb, 'network_route', None)
+    diag_fn = getattr(nr, 'diagnose_proxy_egress', None)
+    overseas_fn = getattr(getattr(fb, 'agent_runtime', None), 'uses_overseas_proxy', None)
+    if not callable(diag_fn) or not callable(overseas_fn) or not overseas_fn(bot):
+        return
+    needs_cold = bool(fresh)
+    if not needs_cold:
+        reuse_fn = getattr(fb, '_reuse_check', None)
+        if not callable(reuse_fn):
+            return
+        try:
+            rec = fb.load_session(bot['name'])
+            reusable, _, _ = reuse_fn(bot, rec)
+        except Exception:
+            return
+        needs_cold = not reusable
+    if not needs_cold:
+        return
+    egress = diag_fn()
+    if not isinstance(egress, dict) or egress.get('ok') is not False:
+        return
+    if egress.get('kind') == 'port_down':
+        ensure_fn = getattr(nr, 'ensure_agent_proxy', None)
+        if callable(ensure_fn):
+            res = ensure_fn(apply=True)
+            if isinstance(res, dict) and res.get('status') in {'listening', 'recovered'}:
+                egress = diag_fn(res.get('proxy'))
+                if isinstance(egress, dict) and egress.get('ok') is True:
+                    return
+    exc_cls = getattr(nr, 'AgentProxyUnavailable', RuntimeError)
+    raise exc_cls(egress.get('detail') or '网络/代理故障：本地代理出口不可达，请检查 VPN 节点后重试')
+
+
 def start_session(fb, bot, job, log):
     """Use the same start and launch recovery ledger for both session modes."""
     pending_launch = resume(fb, bot, job)
     fresh = job.get('fresh_session') is True
     clear_before = job.get('clear_before') is True
+    _require_proxy_egress_for_cold_start(fb, bot, fresh=fresh, pending_launch=pending_launch)
     if fresh and not pending_launch:
         inbox = Inbox(fb.STATE_DIR, bot['name'])
         context = json.loads(inbox.get(job['_due_id'])['schedule'])
@@ -368,9 +406,10 @@ def error(fb, bot, job, exc):
     if job.get('_due_id'):
         err_text = str(exc or '')
         busy_wait = any(k in err_text for k in ('尚未确认空闲', '待处理或尚未确认的消息', '等待用户选择'))
+        proxy_wait = type(exc).__name__ == 'AgentProxyUnavailable' or '网络/代理故障' in err_text
         inbox = Inbox(fb.STATE_DIR, bot['name'])
         inbox.due_update(
-            job['_due_id'], error=exc, delay=RETRY_SEC, phase='pending')
+            job['_due_id'], error=exc, delay=NETWORK_RETRY_SEC if proxy_wait else RETRY_SEC, phase='pending')
         if busy_wait:
             act_state = 'waiting' if '等待用户' in err_text else 'active'
             record_queue_state(
@@ -572,7 +611,8 @@ def process(fb, bot, jobs, fire, log):
             error(fb, bot, attempt, exc)
         current = inbox.get(row['id'])
         if current['state'] == 'scheduled':
-            # All pre-submission exits are deferred; busy waiting uses no budget.
-            inbox.due_update(row['id'], delay=RETRY_SEC, phase='pending')
+            err_text = str(current.get('error') or '')
+            delay = NETWORK_RETRY_SEC if '网络/代理故障' in err_text else RETRY_SEC
+            inbox.due_update(row['id'], delay=delay, phase='pending')
         elif cron_delivery.accepted(current):
             log(f"due[{row['id']}] 原生接收已确认")

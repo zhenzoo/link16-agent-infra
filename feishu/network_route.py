@@ -458,6 +458,60 @@ def ensure_agent_proxy(*, apply=False, expected=None, probe_url="https://www.gst
         return {"status": "recovered", "detail": detail + "；已热更新运行端口并验证出口，客户端持久设置未改。"}
 
 
+def diagnose_proxy_egress(
+    proxy: str | None = None,
+    *,
+    url: str = "https://www.gstatic.com/generate_204",
+    timeout: float = 3.0,
+    probe_fn=None,
+):
+    expected = _normalize_proxy(proxy if proxy is not None else proxy_url())
+    if not expected or not _is_loopback_proxy(expected):
+        return {"ok": True, "kind": "unmanaged", "proxy": None, "error": "", "detail": ""}
+    display = _proxy_display(expected)
+    try:
+        listening = _listening(expected)
+    except OSError as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        return {
+            "ok": False,
+            "kind": "port_error",
+            "proxy": display,
+            "error": err,
+            "detail": f"网络/代理故障：本地代理 {display} 端口检测异常（{err}）；请检查 VPN 客户端后重试",
+        }
+    if not listening:
+        return {
+            "ok": False,
+            "kind": "port_down",
+            "proxy": display,
+            "error": "ConnectionRefusedError",
+            "detail": f"网络/代理故障：本地代理 {display} 未开启监听；请先启动 VPN 客户端后重试",
+        }
+    fn = probe_fn or probe_route
+    result = fn(url, "proxy", expected, timeout=timeout, sample_bytes=64)
+    if result.ok:
+        return {
+            "ok": True,
+            "kind": "ok",
+            "proxy": display,
+            "elapsed_ms": result.elapsed_ms,
+            "error": "",
+            "detail": "",
+        }
+    err = result.error or (f"HTTP {result.status}" if result.status else "连接失败")
+    return {
+        "ok": False,
+        "kind": "egress_down",
+        "proxy": display,
+        "error": err,
+        "detail": (
+            f"网络/代理故障：本地代理 {display} 端口虽在监听，但上游 VPN 节点断流/连不上外网"
+            f"（{err}）；请检查并切换 VPN 节点后重试"
+        ),
+    }
+
+
 def diagnose_proxy_candidates(url: str, prefer: str, candidates, *, timeout: float = 5.0,
                               sample_bytes: int = 64 * 1024, min_gain: float = 0.15,
                               probe_fn=None):

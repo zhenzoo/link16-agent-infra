@@ -274,3 +274,203 @@ def test_pre_routing_ensure_session_failure_raises_non_retryable_not_peer_route_
     assert "模拟启动未完成" in str(captured["exc"])
     assert any("❌ 启动失败：模拟启动未完成" in text for _, text, _ in sent_cards)
     assert not any("准备步骤失败" in text for _, text, _ in sent_cards)
+
+
+@pytest.mark.parametrize(
+    ("profile", "runtime_name", "screen", "detail", "egress_down", "expect_network"),
+    [
+        ("ccp", "claude", "Unable to connect to Anthropic services", "", True, True),
+        ("cxp", "codex", "model unavailable", "account route failed", True, True),
+        ("agy", "agy", "Welcome to the Antigravity CLI. You are currently not signed in.", "", True, True),
+        ("kp", "kimi", "dial tcp 1.2.3.4:443: i/o timeout", "worker failed: i/o timeout", False, True),
+        ("kp", "kimi", "normal kimi error", "config parse error", True, False),
+    ],
+)
+def test_startup_network_proxy_failure_classified_across_all_four_platforms(
+    tmp_path, monkeypatch, profile, runtime_name, screen, detail, egress_down, expect_network
+):
+    import json
+
+    if profile == "agy":
+        reg = json.loads(fb.agent_runtime.PROFILE_REGISTRY_PATH.read_text(encoding="utf-8"))
+        reg["profiles"]["agy"] = {
+            "runtime": "agy", "home": "~/.gemini", "launcher": "direct", "label": "Antigravity CLI",
+        }
+        reg["default_profiles"]["agy"] = "agy"
+        reg_path = tmp_path / "profiles.json"
+        reg_path.write_text(json.dumps(reg), encoding="utf-8")
+        monkeypatch.setattr(fb.agent_runtime, "PROFILE_REGISTRY_PATH", reg_path)
+
+    bot = {"name": f"bot-{runtime_name}", "profile": profile, "agent": runtime_name}
+    egress_res = (
+        {
+            "ok": False,
+            "kind": "egress_down",
+            "proxy": "http://127.0.0.1:7897",
+            "error": "TimeoutError: timed out",
+            "detail": "网络/代理故障：上游 VPN 节点断流",
+        }
+        if egress_down
+        else {"ok": True, "kind": "ok", "proxy": "http://127.0.0.1:7897", "error": "", "detail": ""}
+    )
+    monkeypatch.setattr(fb, "_recent_agy_oauth_network_error", lambda *_a, **_kw: None)
+    monkeypatch.setattr(fb.network_route, "diagnose_proxy_egress", lambda *_a, **_kw: egress_res)
+
+    stage, reason = fb._diagnose_startup_failure(
+        bot,
+        "agent-started-not-ready",
+        detail or "agent 已在启动或被弹窗阻塞",
+        screen,
+        account_route_exhausted=(runtime_name == "codex"),
+    )
+    if expect_network:
+        assert stage == "network-proxy-unavailable"
+        assert "网络/代理故障" in reason
+    else:
+        assert stage == "agent-started-not-ready"
+        assert "网络/代理故障" not in reason
+
+
+@pytest.mark.parametrize("profile", ["ccp", "cxp", "agy"])
+def test_dm_cold_start_proxy_egress_down_alerts_network_proxy_fault_without_spawning(
+    tmp_path, monkeypatch, profile
+):
+    import asyncio
+    import json
+    import time
+    from types import SimpleNamespace
+    import bridge_inbox_channel
+
+    bot_cfg = {
+        "name": "bot-net",
+        "profile": profile,
+        "app_id": "cli_test",
+        "app_secret": "sec_test",
+        "at_name": "@bot-net",
+        "cwd": str(tmp_path),
+    }
+    captured = {}
+
+    class FakeChannel:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def on(self, *_args, **_kwargs):
+            pass
+
+        def bind_inbox(self, wake):
+            pass
+
+        async def start_background(self, timeout=None):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        async def dispatch_saved(self, payload, received, handler):
+            text_val = json.loads(payload["message"]["content"])["text"]
+            msg = SimpleNamespace(
+                id=payload["message"]["message_id"],
+                chat_id=payload["message"]["chat_id"],
+                chat_type=payload["message"]["chat_type"],
+                sender=SimpleNamespace(
+                    id=payload["sender"]["sender_id"]["open_id"],
+                    open_id=payload["sender"]["sender_id"]["open_id"],
+                    is_bot=False,
+                ),
+                text=text_val,
+                content_text=text_val,
+                mentions=[],
+                resources=[],
+                create_time=payload["message"]["create_time"],
+                link16_received=received,
+                raw_content_type="text",
+            )
+            await handler(msg)
+
+    async def fake_consume(inbox, dispatch, wake, stopping, log_fn):
+        payload = {
+            "message": {
+                "message_id": "om_proxy_down",
+                "message_type": "text",
+                "chat_type": "p2p",
+                "chat_id": "oc_dm",
+                "content": json.dumps({"text": "hello"}),
+                "create_time": str(int(time.time() * 1000)),
+            },
+            "sender": {"sender_id": {"open_id": "ou_owner"}},
+        }
+        inbox.receive(payload)
+        row = inbox.claim()
+        try:
+            await dispatch(json.loads(row["payload"]), row["received"])
+        except Exception as exc:
+            captured["exc"] = exc
+
+    sent_cards = []
+
+    async def fake_card_send(_ch, chat_id, text, bname, **_kw):
+        sent_cards.append((chat_id, text, bname))
+        return "card"
+
+    def run_sync(coro):
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            loop.close()
+
+    monkeypatch.setattr(fb, "STATE_DIR", tmp_path)
+    if profile == "agy":
+        reg = json.loads(fb.agent_runtime.PROFILE_REGISTRY_PATH.read_text(encoding="utf-8"))
+        reg["profiles"]["agy"] = {
+            "runtime": "agy", "home": "~/.gemini", "launcher": "direct", "label": "Antigravity CLI",
+        }
+        reg["default_profiles"]["agy"] = "agy"
+        reg_path = tmp_path / "profiles.json"
+        reg_path.write_text(json.dumps(reg), encoding="utf-8")
+        monkeypatch.setattr(fb.agent_runtime, "PROFILE_REGISTRY_PATH", reg_path)
+    ensure_mock = Mock(side_effect=AssertionError("ensure_session must not spawn when proxy egress is down"))
+    monkeypatch.setattr(fb.os, "_exit", lambda code: (_ for _ in ()).throw(AssertionError(f"unexpected os._exit({code})")))
+    monkeypatch.setattr(fb, "load_bots", lambda: [dict(bot_cfg)])
+    monkeypatch.setattr(fb, "is_allowed", lambda *_a, **_kw: True)
+    monkeypatch.setattr(fb, "load_owner", lambda *_a: "ou_owner")
+    monkeypatch.setattr(fb, "thumbs_up", lambda *_a, **_kw: None)
+    monkeypatch.setattr(fb, "blog", lambda *_a, **_kw: None)
+    monkeypatch.setattr(fb, "card_send", fake_card_send)
+    monkeypatch.setattr(fb, "_catchup_missed_owner_dm", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(fb, "_reuse_check", lambda *_a: (False, False, "无会话记录"))
+    monkeypatch.setattr(fb, "current_cwd", lambda *_a: str(tmp_path))
+    monkeypatch.setattr(fb, "ensure_session", ensure_mock)
+    monkeypatch.setattr(
+        fb.network_route,
+        "ensure_agent_proxy",
+        lambda apply=True: {"status": "listening", "proxy": "http://127.0.0.1:7897"},
+    )
+    monkeypatch.setattr(
+        fb.network_route,
+        "diagnose_proxy_egress",
+        lambda *_a, **_kw: {
+            "ok": False,
+            "kind": "egress_down",
+            "proxy": "http://127.0.0.1:7897",
+            "error": "TimeoutError: timed out",
+            "detail": "网络/代理故障：本地代理 http://127.0.0.1:7897 端口虽在监听，但上游 VPN 节点断流/连不上外网（TimeoutError: timed out）；请检查并切换 VPN 节点后重试",
+        },
+    )
+    monkeypatch.setattr(fb.bridge_inbox, "consume", fake_consume)
+    monkeypatch.setattr(bridge_inbox_channel, "DurableFeishuChannel", FakeChannel)
+    monkeypatch.setattr(bridge_inbox_channel, "install_fast_ssl_cafile_loader", lambda: None)
+    monkeypatch.setattr(asyncio, "run", run_sync)
+
+    fb._run_bot("bot-net")
+
+    assert isinstance(captured.get("exc"), fb.network_route.AgentProxyUnavailable)
+    ensure_mock.assert_not_called()
+    assert any("网络/代理故障" in text and "上游 VPN 节点断流" in text for _, text, _ in sent_cards)
+    assert not any("正在用账号" in text for _, text, _ in sent_cards)

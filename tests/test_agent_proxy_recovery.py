@@ -217,6 +217,33 @@ class AgentProxyRecoveryTests(unittest.TestCase):
             rows = nr.discover_proxy_candidates(self.EXPECTED, common_ports=())
         self.assertEqual([r.url for r in rows], [self.EXPECTED, "http://127.0.0.1:7890"])
 
+    def test_diagnose_proxy_egress_distinguishes_ok_port_down_egress_down_and_unmanaged(self):
+        self.assertEqual(nr.diagnose_proxy_egress("")["kind"], "unmanaged")
+        self.assertTrue(nr.diagnose_proxy_egress("http://corp.example:8080")["ok"])
+
+        self.port = 7890
+        down = nr.diagnose_proxy_egress(self.EXPECTED)
+        self.assertFalse(down["ok"])
+        self.assertEqual(down["kind"], "port_down")
+        self.assertIn("网络/代理故障", down["detail"])
+        self.assertIn("127.0.0.1:7897", down["detail"])
+
+        self.port = 7897
+        self.probe.side_effect = lambda *a, **k: nr.ProbeResult(
+            "proxy", False, 3000, error="TimeoutError: timed out"
+        )
+        egress = nr.diagnose_proxy_egress(self.EXPECTED)
+        self.assertFalse(egress["ok"])
+        self.assertEqual(egress["kind"], "egress_down")
+        self.assertIn("网络/代理故障", egress["detail"])
+        self.assertIn("上游 VPN 节点断流", egress["detail"])
+        self.assertIn("TimeoutError", egress["detail"])
+
+        self.probe.side_effect = lambda *a, **k: nr.ProbeResult("proxy", True, 120, status=204)
+        healthy = nr.diagnose_proxy_egress(self.EXPECTED)
+        self.assertTrue(healthy["ok"])
+        self.assertEqual(healthy["kind"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,6 +48,17 @@ _AGY_IDLE_PLACEHOLDER_RE = re.compile(
     re.IGNORECASE,
 )
 _AGY_TURN_BODY_RE = re.compile(r"(?m)^\s*(?:[○●▸]\s+(?:Thought|Ran|Explored|Edited)\b|⚠\s+)")
+_STARTUP_NETWORK_ERROR_PATTERNS = (
+    re.compile(r"token refresh failed due to network error[^\r\n]{0,120}", re.IGNORECASE),
+    re.compile(r"oauth2\.googleapis\.com[^\r\n]{0,100}(?:eof|timeout|timed out|refused|reset)", re.IGNORECASE),
+    re.compile(r"model unavailable", re.IGNORECASE),
+    re.compile(r"unable to connect to anthropic[^\r\n]{0,80}", re.IGNORECASE),
+    re.compile(r"context deadline exceeded", re.IGNORECASE),
+    re.compile(r"i/o timeout", re.IGNORECASE),
+    re.compile(r"\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN)\b"),
+    re.compile(r"(?:connection error|connection reset|connection refused|socket hang up|fetch failed|proxy error|network error)", re.IGNORECASE),
+    re.compile(r"dial tcp [^\r\n]{0,80}(?:timeout|refused|eof|reset)", re.IGNORECASE),
+)
 CODEX_TRUST_TEXT = "Do you trust the contents of this directory?"
 CODEX_APP_SERVER_READY_MARK = "LINK16_APP_SERVER_READY"
 KIMI_STARTUP_CONTRACT = "kimi-startup-v1"
@@ -1491,6 +1502,32 @@ def needs_kimi_update_dismissal(bot, screen: str) -> bool:
     )) and re.search(r"(?m)^\s*│\s*>\s*│\s*$", screen) is None
 
 
+def uses_overseas_proxy(bot) -> bool:
+    return runtime_name(bot) in {"claude", "codex", "agy"}
+
+
+def agy_login_prompt(bot, screen: str) -> bool:
+    if runtime_name(bot) != "agy":
+        return False
+    text = screen or ""
+    if "You are currently not signed in" in text:
+        return True
+    return "Select login method" in text and (
+        "Continue with Google" in text or "enterprise SSO" in text
+    )
+
+
+def startup_network_error_hint(bot, screen: str, detail: str = "") -> str | None:
+    combined = "\n".join(part for part in (detail or "", screen or "") if part)
+    if not combined:
+        return None
+    for pat in _STARTUP_NETWORK_ERROR_PATTERNS:
+        match = pat.search(combined)
+        if match:
+            return re.sub(r"\s+", " ", match.group(0)).strip()[:140]
+    return None
+
+
 def agy_empty_prompt_visible(screen: str) -> bool:
     if not screen:
         return False
@@ -1563,7 +1600,7 @@ def is_ready(bot, screen: str) -> bool:
             and re.search(r"(?m)^\s*│\s*>\s*│\s*$", screen) is not None
         )
     if spec.name == "agy":
-        if any(block in screen for block in (
+        if agy_login_prompt(bot, screen) or any(block in screen for block in (
             "Do you trust", "Trust this folder", "Sign in with Google",
             "Authenticate", "Enter to confirm",
         )):

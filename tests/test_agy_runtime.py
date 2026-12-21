@@ -708,6 +708,96 @@ class AgyHookAndProfileTests(unittest.TestCase):
                 close_mock.assert_called_once_with("ws-bad")
                 self.assertIsNone(fb.load_session("lab4")["failed_launch"])
 
+    def test_agy_login_prompt_fails_fast_and_classifies_proxy_outage_vs_signed_out(self):
+        import time
+        import feishu_bridge as fb
+
+        login_screen = (
+            "     ▄▀▀▄\n"
+            "    ▀▀▀▀▀▀\n"
+            " Welcome to the Antigravity CLI. You are currently not signed in.\n\n"
+            " Select login method:\n"
+            " > 1. Continue with Google\n"
+            "   2. Use enterprise SSO\n"
+            "   ↑/↓ Navigate · enter Select"
+        )
+        bot = {"name": "lab4", "profile": "agy"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            agy_home = root / "home"
+            log_dir = agy_home / "antigravity-cli" / "log"
+            log_dir.mkdir(parents=True)
+            spec = runtime.ProfileSpec("agy", "agy", str(agy_home), "direct")
+
+            with patch.object(runtime, "profile_spec", return_value=spec), \
+                 patch.object(runtime, "resolve_profile", return_value=spec):
+                self.assertFalse(runtime.is_ready(bot, login_screen))
+                self.assertTrue(runtime.agy_login_prompt(bot, login_screen))
+
+                t0 = time.monotonic()
+                with patch.object(fb, "STATE_DIR", state_dir), \
+                     patch.object(fb, "read_screen", return_value=login_screen), \
+                     patch.object(fb.time, "sleep"):
+                    self.assertFalse(fb._wait_agent_ready(bot, "pty-login", "ws-login", timeout=60))
+                self.assertLess(time.monotonic() - t0, 2.0)
+
+                started = time.time()
+                (log_dir / "cli-20261222_000030.log").write_text(
+                    'W1222 00:00:32.706033 264 browser.go:402] token refresh failed due to network error: '
+                    'Post "https://oauth2.googleapis.com/token": EOF\n',
+                    encoding="utf-8",
+                )
+                with patch.object(fb, "STATE_DIR", state_dir), \
+                     patch.object(fb, "read_screen", return_value=login_screen), \
+                     patch.object(fb, "_startup_retryable_shell", return_value=False), \
+                     patch.object(
+                         fb.network_route,
+                         "diagnose_proxy_egress",
+                         return_value={
+                             "ok": False,
+                             "kind": "egress_down",
+                             "proxy": "http://127.0.0.1:7897",
+                             "error": "TimeoutError: timed out",
+                             "detail": "网络/代理故障：上游 VPN 节点断流",
+                         },
+                     ):
+                    self.assertFalse(fb._finish_worker_startup(bot, "ws-1", "pty-1", tmp, started=started))
+                    rec = fb._load_startup_failure("lab4")
+                    self.assertEqual(rec["stage"], "network-proxy-unavailable")
+                    self.assertIn("网络/代理故障", rec["reason"])
+                    self.assertIn("上游 VPN 节点断流", rec["reason"])
+                    self.assertIn("Google OAuth", rec["reason"])
+
+                with patch.object(fb, "STATE_DIR", state_dir), \
+                     patch.object(fb, "read_screen", return_value=login_screen), \
+                     patch.object(fb, "_startup_retryable_shell", return_value=False), \
+                     patch.object(
+                         fb.network_route,
+                         "diagnose_proxy_egress",
+                         return_value={"ok": True, "kind": "ok", "proxy": "http://127.0.0.1:7897", "error": "", "detail": ""},
+                     ):
+                    self.assertFalse(fb._finish_worker_startup(bot, "ws-2", "pty-2", tmp, started=started))
+                    rec2 = fb._load_startup_failure("lab4")
+                    self.assertEqual(rec2["stage"], "network-proxy-unavailable")
+                    self.assertIn("网络/代理故障", rec2["reason"])
+                    self.assertIn("oauth2.googleapis.com", rec2["reason"])
+
+                (log_dir / "cli-20261222_000030.log").unlink()
+                with patch.object(fb, "STATE_DIR", state_dir), \
+                     patch.object(fb, "read_screen", return_value=login_screen), \
+                     patch.object(fb, "_startup_retryable_shell", return_value=False), \
+                     patch.object(
+                         fb.network_route,
+                         "diagnose_proxy_egress",
+                         return_value={"ok": True, "kind": "ok", "proxy": "http://127.0.0.1:7897", "error": "", "detail": ""},
+                     ):
+                    self.assertFalse(fb._finish_worker_startup(bot, "ws-3", "pty-3", tmp, started=started))
+                    rec3 = fb._load_startup_failure("lab4")
+                    self.assertEqual(rec3["stage"], "agy-not-signed-in")
+                    self.assertIn("代理出口连通正常", rec3["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
