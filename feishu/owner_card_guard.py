@@ -345,16 +345,27 @@ def build_owner_card_payloads(
                 raise OwnerCardEnforcementError(f"0 号位汇报未通过二元验收门禁：{exc}") from exc
 
     import bridge_outbox
+    import card_continuity_probe
     import feishu_bridge
     import session_work
 
     eff_budget = int(budget) if budget is not None else int(bridge_outbox.ANSWER_TARGET_BUDGET)
-    chunks = bridge_outbox._ans_chunks(body, budget=eff_budget)
+    at_prefix_len = len(_normalize_card_mentions("", ats))
+    total = 1 if max(len(body), len(feishu_bridge._linkify(body))) + at_prefix_len <= eff_budget else 2
+    while True:
+        part_hdr_len = 0 if total == 1 else len(f"**{total}/{total}**\n\n")
+        chunk_budget = max(1, eff_budget - part_hdr_len - at_prefix_len)
+        chunks = bridge_outbox._ans_chunks(body, budget=chunk_budget)
+        actual = len(chunks)
+        needed_hdr = 0 if actual == 1 else len(f"**{actual}/{actual}**\n\n")
+        if needed_hdr <= part_hdr_len:
+            total = actual
+            break
+        total = actual
     if not chunks:
         raise OwnerCardEnforcementError("交互卡片分段结果为空")
 
     sd = Path(state_dir) if state_dir is not None else STATE_DIR
-    total = len(chunks)
     payloads: list[dict] = []
     for idx, chunk in enumerate(chunks, 1):
         part_text = f"**{idx}/{total}**\n\n{chunk}" if total > 1 else chunk
@@ -366,7 +377,11 @@ def build_owner_card_payloads(
         }
         if bot_name:
             payload = session_work.apply_banner(payload, bot_name, sd, work=workline)
-        payloads.append(validate_card_payload(payload))
+        validated = validate_card_payload(payload)
+        anomalies = card_continuity_probe.probe_single_card_payload(validated)
+        if anomalies and bot_name:
+            card_continuity_probe.record_continuity_anomaly(sd, bot_name, anomalies)
+        payloads.append(validated)
     return payloads
 
 

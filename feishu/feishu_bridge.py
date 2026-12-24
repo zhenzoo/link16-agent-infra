@@ -149,7 +149,7 @@ import profile_bootstrap  # noqa: E402  (按主人显式 /account 自动纳管�
 import agent_quota  # noqa: E402  (本机 profile 实时额度唯一真源)
 import artifact_delivery  # noqa: E402  (本机全局在线产物交付策略)
 import session_work  # noqa: E402  (每 bot「📌 项目 · 任务」工作行·钉在每张卡片顶部+摘要)
-from outbound_links import sanitize_outbound_links  # noqa: E402  (飞书出站链接安全·卡片/回退/群共用)
+from outbound_links import linkify_card_markdown, sanitize_outbound_links, split_code_regions, unwrap_url_code  # noqa: E402  (飞书出站链接安全·卡片/回退/群共用)
 
 
 
@@ -3098,31 +3098,11 @@ _CODE_URL_ONLY_RE = re.compile(r"```[ \t\r\n]*(https?://[^\s`]+)[ \t\r\n]*```|`[
 
 
 def _unwrap_url_code(text):
-    """把【整体就是一个 URL】的行内反引号/代码围栏拆成裸 URL（让它能被 linkify 成可点链接）。非 URL 代码不动。"""
-    if not text:
-        return text or ""
-    return _CODE_URL_ONLY_RE.sub(lambda m: m.group(1) or m.group(2), text)
+    return unwrap_url_code(text)
 
 
 def _linkify(text):
-    """出站【内容清洗 + 裸 URL linkify】（飞书卡片不自动 linkify 裸 URL·`[文字](url)` 才可点）。
-    已在 `[..](..)` 里的（前面是 `(`/`]`/`/`）不动·防双包。（2026-06-15 Publisher「链接点不了」根因）
-    **清洗（2026-06-18·log 实证 230099/230001·见 `_test_blockB_repro.py`）**：
-      ① markdown 图片语法 `![alt](src)` → `「图:alt」` 纯文本——桥发的是文字卡、没有真 image_key，
-         `![..](..)` 会让飞书把 src 当 image_key → **230099 整卡被拒**、退 markdown 又因 invalid href
-         **230001** → 只能落纯文本（drainer 还会逐次重发→刷屏）。中和成纯文本即根治。
-      ② URL 尾随标点剥到链接外（`_link_one`）。
-    ⚠️ 两项**只在非代码区**做（``` 围栏 / 行内 `code` 原样留：代码块里 linkify 会让飞书判该段失效、
-    URL 整行【消失】·2026-06-16 social_media 实证；代码块里讲 `![..]()` 语法也该原样）。"""
-    if not text:
-        return text or ""
-    text = sanitize_outbound_links(text)
-    text = _unwrap_url_code(text)                     # 先拆纯-URL 反引号→裸 URL（否则下面按代码区跳过→飞书不可点·2026-06-29）
-    parts = _CODE_REGION_RE.split(text)
-    for i in range(0, len(parts), 2):                 # 偶数下标=非代码区；奇数=代码区原样留
-        seg = _IMG_MD_RE.sub(lambda m: f"「图:{m.group(1).strip()}」" if m.group(1).strip() else "「图」", parts[i])
-        parts[i] = _BARE_URL_RE.sub(_link_one, seg)
-    return "".join(parts)
+    return linkify_card_markdown(text)
 
 
 def _forwarded_card_text(msg):
@@ -3168,7 +3148,10 @@ def _forwarded_card_text(msg):
 # ---------- 入站附件（你发飞书的图/文件）----------
 # SDK 把图片/文件渲成 content_text 的 `![image](key)` / `<file key=.. name=../>` 占位（key=飞书资源 key·非路径）。
 # 必须 ① 真下载字节 ② 注入【本地路径】而非占位（占位以 `!` 开头 → Claude TUI 当 bash 模式跑 `[image](..)` 报错·2026-06-16 实证）。
-_MEDIA_MARKUP_RE = re.compile(r'!\[image\]\([^)]*\)|<(?:file|audio|video|media)\b[^>]*/?>')
+_MEDIA_MARKUP_RE = re.compile(
+    r'!\[image\]\([^)]*\)|<(?:file|audio|video|media)\s+[^>]*(?:key|name|src|duration)\s*=[^>]*/?>',
+    re.IGNORECASE,
+)
 _RESOURCE_CHUNK_BYTES = 8 * 1024 * 1024
 _RESOURCE_MAX_CHUNK_BYTES = 32 * 1024 * 1024
 _CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)

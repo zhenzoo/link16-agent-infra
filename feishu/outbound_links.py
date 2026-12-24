@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 
 
-_CODE_REGION_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.DOTALL)
+_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|[\r\n]|$)")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
+_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*[\r\n]*$")
 _MD_LINK_RE = re.compile(
     r"(?<!!)\[([^\]\n]+)\]\((<[^>\n]+>|(?:\\.|[^()\n]|\([^()\n]*\))+)\)"
 )
@@ -13,32 +15,127 @@ _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _WINDOWS_DRIVE_RE = re.compile(r"^/?[A-Za-z]:[\\/]")
 _BARE_FILE_URI_RE = re.compile(r"(?<![\w(])file:///[^\s<>\]\)]+", re.IGNORECASE)
 _BLOCKQUOTE_PREFIX_RE = re.compile(r"^[ \t]*(?:>[ \t]*)+", re.MULTILINE)
+_BARE_URL_RE = re.compile(r"(?<![\(\[\]/])\bhttps?://[^\s<>\)\]\*\u0080-\U0010ffff]+")
+_IMG_MD_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+_URL_TRAIL = ".,;:'\"。，、；：！？"
+_CODE_URL_ONLY_RE = re.compile(
+    r"```[ \t\r\n]*(https?://[^\s`]+)[ \t\r\n]*```|`[ \t]*(https?://[^\s`]+)[ \t]*`"
+)
+
+
+def _split_inline_code_line(line: str) -> list[tuple[str, bool]]:
+    if "`" not in line:
+        return [(line, False)]
+    out: list[tuple[str, bool]] = []
+    n = len(line)
+    pos = 0
+    plain_start = 0
+    while pos < n:
+        if line[pos] != "`":
+            pos += 1
+            continue
+        run_end = pos
+        while run_end < n and line[run_end] == "`":
+            run_end += 1
+        tick_len = run_end - pos
+        search = run_end
+        close_start = -1
+        while search < n:
+            if line[search] != "`":
+                search += 1
+                continue
+            cand_end = search
+            while cand_end < n and line[cand_end] == "`":
+                cand_end += 1
+            if cand_end - search == tick_len:
+                close_start = search
+                break
+            search = cand_end
+        if close_start >= 0:
+            if pos > plain_start:
+                out.append((line[plain_start:pos], False))
+            close_end = close_start + tick_len
+            out.append((line[pos:close_end], True))
+            pos = close_end
+            plain_start = pos
+        else:
+            pos = run_end
+    if plain_start < n:
+        out.append((line[plain_start:], False))
+    return out
+
+
+def split_code_regions(text: str) -> list[tuple[str, bool]]:
+    """Split text into alternating (segment, is_code) pairs honoring CommonMark fences and inline code."""
+    if not text:
+        return []
+    lines = _LINE_RE.findall(text)[:-1]
+    raw_parts: list[tuple[str, bool]] = []
+    open_fence: tuple[str, int] | None = None
+    fence_buf: list[str] = []
+
+    for line in lines:
+        if open_fence is not None:
+            fence_buf.append(line)
+            m_close = _FENCE_CLOSE_RE.match(line)
+            if m_close:
+                marker = m_close.group(1)
+                if marker[0] == open_fence[0] and len(marker) >= open_fence[1]:
+                    raw_parts.append(("".join(fence_buf), True))
+                    fence_buf = []
+                    open_fence = None
+            continue
+
+        stripped_eol = line.rstrip("\r\n")
+        m_open = _FENCE_OPEN_RE.match(stripped_eol)
+        if m_open:
+            marker = m_open.group(1)
+            info = m_open.group(2)
+            if not (marker[0] == "`" and "`" in info):
+                open_fence = (marker[0], len(marker))
+                fence_buf = [line]
+                continue
+
+        raw_parts.extend(_split_inline_code_line(line))
+
+    if fence_buf:
+        raw_parts.append(("".join(fence_buf), True))
+
+    merged: list[tuple[str, bool]] = []
+    for seg, is_code in raw_parts:
+        if not seg:
+            continue
+        if merged and merged[-1][1] == is_code:
+            merged[-1] = (merged[-1][0] + seg, is_code)
+        else:
+            merged.append((seg, is_code))
+    return merged
 
 
 def _flatten_blockquotes(text: str) -> str:
-    """Turn Markdown quotes into plain paragraphs without touching code.
-
-    Feishu card Markdown can silently hide a blockquote nested under a list.
-    A temporary marker lets us detect quote groups across inline-code splits,
-    add stable paragraph spacing, and restore every code region byte-for-byte.
-    """
+    """Turn Markdown quotes into plain paragraphs without touching code."""
     marker = "\ue000FEISHU_QUOTE\ue001"
     while marker in text:
         marker += "\ue002"
 
-    parts = _CODE_REGION_RE.split(text)
+    regions = split_code_regions(text)
     changed = False
-    for index in range(0, len(parts), 2):
-        parts[index], count = _BLOCKQUOTE_PREFIX_RE.subn(marker, parts[index])
+    rebuilt: list[str] = []
+    for seg, is_code in regions:
+        if is_code:
+            rebuilt.append(seg)
+            continue
+        updated, count = _BLOCKQUOTE_PREFIX_RE.subn(marker, seg)
         changed = changed or bool(count)
+        rebuilt.append(updated)
     if not changed:
         return text
 
-    marked = "".join(parts)
+    marked = "".join(rebuilt)
     lines = marked.splitlines(keepends=True)
     quoted = [line.startswith(marker) for line in lines]
     newline = "\r\n" if "\r\n" in text else "\n"
-    result = []
+    result: list[str] = []
     for index, line in enumerate(lines):
         if not quoted[index]:
             result.append(line)
@@ -79,7 +176,6 @@ def _is_local(target: str) -> bool:
         return True
     if target.startswith(("\\\\", "/")):
         return True
-    # mailto:, tel:, data:, and other explicit schemes are not filesystem paths.
     return not _SCHEME_RE.match(target)
 
 
@@ -117,29 +213,25 @@ def _stands_alone(segment: str, match: re.Match[str]) -> bool:
 
 
 def _visible_non_code_text(text: str) -> str:
-    parts = _CODE_REGION_RE.split(text or "")
     visible = []
-    for index in range(0, len(parts), 2):
-        visible.append(_MD_LINK_RE.sub(lambda m: m.group(1), parts[index]))
+    for seg, is_code in split_code_regions(text or ""):
+        if not is_code:
+            visible.append(_MD_LINK_RE.sub(lambda m: m.group(1), seg))
     return "\n".join(visible)
 
 
 def sanitize_outbound_links(text: str) -> str:
-    """Make Feishu Markdown content-safe and delivery targets identifiable.
-
-    Blockquotes become plain paragraphs because Feishu can hide nested quotes.
-    Code regions, anchors, images, and ordinary inline web links are preserved.
-    The function stays idempotent because card and fallback paths may both apply
-    it.
-    """
+    """Make Feishu Markdown content-safe and delivery targets identifiable."""
     if not text:
         return text or ""
 
     text = _flatten_blockquotes(text)
-    exposed = []
-    parts = _CODE_REGION_RE.split(text)
-    for index in range(0, len(parts), 2):
-        segment = parts[index]
+    exposed: list[str] = []
+    out_parts: list[str] = []
+    for segment, is_code in split_code_regions(text):
+        if is_code:
+            out_parts.append(segment)
+            continue
 
         def replace_link(match: re.Match[str]) -> str:
             label, raw_target = match.group(1), match.group(2)
@@ -152,15 +244,60 @@ def sanitize_outbound_links(text: str) -> str:
                         exposed.append(target)
             return match.group(0)
 
-        segment = _MD_LINK_RE.sub(replace_link, segment)
-        segment = _BARE_FILE_URI_RE.sub(
-            lambda m: _local_display(m.group(0)), segment
+        updated = _MD_LINK_RE.sub(replace_link, segment)
+        updated = _BARE_FILE_URI_RE.sub(
+            lambda m: _local_display(m.group(0)), updated
         )
-        parts[index] = segment
+        out_parts.append(updated)
 
-    result = "".join(parts)
+    result = "".join(out_parts)
     visible = _visible_non_code_text(result)
     missing = [url for url in exposed if url not in visible]
     if missing:
         result = result.rstrip() + "\n\n原始链接：\n" + "\n".join(missing)
     return result
+
+
+def _link_one_url(match: re.Match[str]) -> str:
+    url = match.group(0)
+    trail = ""
+    while url and url[-1] in _URL_TRAIL:
+        trail = url[-1] + trail
+        url = url[:-1]
+    return f"[{url}]({url}){trail}" if url else match.group(0)
+
+
+def unwrap_url_code(text: str) -> str:
+    """Unwrap backticks or plain fences that wrap only a single HTTP(S) URL."""
+    if not text:
+        return text or ""
+    out: list[str] = []
+    for seg, is_code in split_code_regions(text):
+        if is_code:
+            m = _CODE_URL_ONLY_RE.fullmatch(seg)
+            if m:
+                out.append(m.group(1) or m.group(2))
+            else:
+                out.append(seg)
+        else:
+            out.append(seg)
+    return "".join(out)
+
+
+def linkify_card_markdown(text: str) -> str:
+    """Apply full Feishu Card 2.0 markdown sanitization and bare URL linkification."""
+    if not text:
+        return text or ""
+    text = sanitize_outbound_links(text)
+    text = unwrap_url_code(text)
+    parts: list[str] = []
+    for seg, is_code in split_code_regions(text):
+        if is_code:
+            parts.append(seg)
+        else:
+            cleaned = _IMG_MD_RE.sub(
+                lambda m: f"「图:{m.group(1).strip()}」" if m.group(1).strip() else "「图」",
+                seg,
+            )
+            parts.append(_BARE_URL_RE.sub(_link_one_url, cleaned))
+    return "".join(parts)

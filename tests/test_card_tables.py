@@ -117,7 +117,18 @@ def test_multiple_tables_do_not_share_headers_and_code_is_not_a_table():
 def test_non_table_and_malformed_table_are_not_reinterpreted():
     for source in ("a|b\n---\nx|y", "|a|b|\n|---|\n|x|y|", "~~~\n|a|b|\n|-|-|\n~~~"):
         assert not card_tables.table_spans(source)
+        table_only = [
+            card_tables.render_slice(source, s, e, r)
+            for s, e, r in card_tables.split_tables(source, 18, outbox._split_exact)
+        ]
+        assert table_only == outbox._split_exact(source, 18)
+    for source in ("a|b\n---\nx|y", "|a|b|\n|---|\n|x|y|"):
         assert outbox._ans_chunks(source, 18) == outbox._split_exact(source, 18)
+    fenced = "~~~\n|a|b|\n|-|-|\n~~~"
+    fenced_chunks = outbox._ans_chunks(fenced, 18)
+    assert all(len(c) <= 18 for c in fenced_chunks)
+    assert all(c.count("~~~") == 2 for c in fenced_chunks)
+    assert all(not table_cells(c) for c in fenced_chunks)
 
 
 def test_unicode_line_separator_is_cell_text_not_an_offset_boundary():

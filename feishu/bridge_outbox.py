@@ -19,8 +19,11 @@ import uuid
 from pathlib import Path
 
 import a2a_anti_loop
+import card_continuity_probe
+import card_paginator
 import session_work
 import card_tables
+from outbound_links import linkify_card_markdown
 from user_text import problems as text_problems, zero_seat_report_problems
 
 PROGRESS_TAIL = 20          # 合并进度卡最多显示最近 N 步（旧·已不用）
@@ -697,6 +700,8 @@ ANSWER_TARGET_BUDGET = CARD_BUDGET - ANSWER_GUARD_CHARS
 ANSWER_SPLIT_POLICY_LEGACY = "answer-v1-hard2800"
 ANSWER_SPLIT_POLICY_GUARD10 = "answer-v2-target2790-guard10"
 ANSWER_SPLIT_POLICY_TABLES = "answer-v3-tables-target2790"
+ANSWER_SPLIT_POLICY_STRUCTURED = "answer-v4-structured-target2790"
+_RECIPE_POLICIES = frozenset({ANSWER_SPLIT_POLICY_TABLES, ANSWER_SPLIT_POLICY_STRUCTURED})
 
 
 def _text_sha(text):
@@ -771,7 +776,7 @@ def _answer_fragment(answer_id, content, index, total, content_start, *,
     content_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
     display = content if display is None else display
     identity = f"{answer_id}:{index}:{total}:{content_sha}"
-    if split_policy == ANSWER_SPLIT_POLICY_TABLES:
+    if split_policy in _RECIPE_POLICIES:
         identity += f":{split_policy}:{_text_sha(display)}"
     fragment_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     rendered = display if total == 1 else f"**回复 {index}/{total}**\n\n{display}"
@@ -787,7 +792,7 @@ def _answer_fragment(answer_id, content, index, total, content_start, *,
         "hard_budget": hard_budget, "guard_used": bool(guard_chars),
         "guard_chars": guard_chars,
     }
-    if split_policy == ANSWER_SPLIT_POLICY_TABLES:
+    if split_policy in _RECIPE_POLICIES:
         result.update(render_recipe=recipe or {}, rendered_sha256=_text_sha(rendered))
     return result
 
@@ -799,6 +804,27 @@ def _answer_fragments(record, text, route, budget=CARD_BUDGET, *,
     if budget <= 0 or hard_budget < budget:
         raise ValueError("answer fragment budget 非法")
     answer_id = _answer_id(record, text, route)
+    if split_policy == ANSWER_SPLIT_POLICY_STRUCTURED:
+        total = 1 if max(len(text), len(linkify_card_markdown(text))) <= budget else 2
+        while True:
+            title = "" if total == 1 else f"**回复 {total}/{total}**\n\n"
+            slices = card_paginator.split_structured(
+                text, budget - len(title), _split_exact, linkify_fn=linkify_card_markdown,
+            )
+            actual = len(slices)
+            needed = "" if actual == 1 else f"**回复 {actual}/{actual}**\n\n"
+            if len(needed) <= len(title):
+                total = actual
+                break
+            total = actual
+        return [
+            _answer_fragment(
+                answer_id, text[start:end], index, total, start,
+                render_target=budget, hard_budget=hard_budget, split_policy=split_policy,
+                display=card_paginator.render_slice(text, start, end, recipe), recipe=recipe,
+            )
+            for index, (start, end, recipe) in enumerate(slices, 1)
+        ]
     if split_policy == ANSWER_SPLIT_POLICY_TABLES:
         total = 1 if len(text) <= budget else 2
         while True:
@@ -875,12 +901,17 @@ def _answer_fragments_from_manifest(record, text, route, manifest, *,
                 or end < start or end > len(text)):
             raise RuntimeError("answer fragment manifest conflict")
         recipe, display = None, None
-        if split_policy == ANSWER_SPLIT_POLICY_TABLES:
+        if split_policy in _RECIPE_POLICIES:
             recipe = saved.get("render_recipe")
             if not isinstance(recipe, dict):
                 raise RuntimeError("answer fragment manifest conflict")
             try:
-                display = card_tables.render_slice(text, start, end, recipe)
+                renderer = (
+                    card_paginator.render_slice
+                    if split_policy == ANSWER_SPLIT_POLICY_STRUCTURED
+                    else card_tables.render_slice
+                )
+                display = renderer(text, start, end, recipe)
             except (ValueError, TypeError, IndexError):
                 raise RuntimeError("answer fragment manifest conflict") from None
         fragment = _answer_fragment(
@@ -891,7 +922,7 @@ def _answer_fragments_from_manifest(record, text, route, manifest, *,
         if (saved.get("content_sha256") != fragment["content_sha256"]
                 or saved.get("fragment_id") != fragment["fragment_id"]
                 or saved_guard != fragment["guard_chars"]
-                or (split_policy == ANSWER_SPLIT_POLICY_TABLES
+                or (split_policy in _RECIPE_POLICIES
                     and saved.get("rendered_sha256") != fragment["rendered_sha256"])):
             raise RuntimeError("answer fragment manifest conflict")
         fragments.append(fragment)
@@ -902,9 +933,10 @@ def _answer_fragments_from_manifest(record, text, route, manifest, *,
 
 
 def _ans_chunks(text, budget=CARD_BUDGET):
-    """Progress/ask cards share table pagination; pending sends freeze the text."""
-    return [card_tables.render_slice(text, start, end, recipe)
-            for start, end, recipe in card_tables.split_tables(text, budget, _split_exact)]
+    """Progress/ask cards share structured pagination; pending sends freeze the text."""
+    return card_paginator.paginate_chunks(
+        text, budget, _split_exact, linkify_fn=linkify_card_markdown,
+    )
 
 
 class RetrySend(Exception):
@@ -1304,15 +1336,20 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
         if saved is None or not saved.get("split_policy"):
             split_policy = (ANSWER_SPLIT_POLICY_GUARD10 if saved is None
                             else ANSWER_SPLIT_POLICY_LEGACY)
-            if (saved is None and (route or {}).get("kind") != "a2a"
-                    and card_tables.table_spans(text)):
-                split_policy = ANSWER_SPLIT_POLICY_TABLES
+            if saved is None and (route or {}).get("kind") != "a2a":
+                if card_paginator.needs_structured_pagination(
+                    text, ANSWER_TARGET_BUDGET, linkify_fn=linkify_card_markdown,
+                ):
+                    split_policy = ANSWER_SPLIT_POLICY_STRUCTURED
+                elif card_tables.table_spans(text):
+                    split_policy = ANSWER_SPLIT_POLICY_TABLES
         else:
             split_policy = saved.get("split_policy")
         policy_targets = {
             ANSWER_SPLIT_POLICY_LEGACY: CARD_BUDGET,
             ANSWER_SPLIT_POLICY_GUARD10: ANSWER_TARGET_BUDGET,
             ANSWER_SPLIT_POLICY_TABLES: ANSWER_TARGET_BUDGET,
+            ANSWER_SPLIT_POLICY_STRUCTURED: ANSWER_TARGET_BUDGET,
         }
         if split_policy not in policy_targets:
             raise RuntimeError("answer split policy conflict")

@@ -551,10 +551,11 @@ def apply_banner(payload: dict, bot: str, state_dir=None, *, work=None) -> dict:
     body_text = first.get("content") if first else ""
     progress = work.get("progress") or ""
     if first is not None and progress:
-        room = CARD_HARD - len(str(body_text or "")) - 7      # 7 = "\n\n---\n\n" 分割线；超了只裁进度链
-        if len(progress) > room:
-            progress = progress[: max(1, room - 1)].rstrip() + "…"
-        first["content"] = f"{progress}\n\n---\n\n{body_text or ''}"
+        room = CARD_HARD - len(str(body_text or "")) - 7
+        if room >= 8:
+            if len(progress) > room:
+                progress = progress[: max(1, room - 1)].rstrip() + "…"
+            first["content"] = f"{progress}\n\n---\n\n{body_text or ''}"
     config = payload.setdefault("config", {})
     if isinstance(config, dict):
         config["summary"] = {"content": summary_text(bot, body_text, state_dir, work=work)}
