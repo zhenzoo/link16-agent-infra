@@ -292,3 +292,202 @@ def test_four_platform_stop_and_outbox_gates_enforce_zero_seat_p2a_only(tmp_path
     agy_out = json.loads(proc_agy.stdout)
     assert agy_out["decision"] == "continue"
     assert "REPORT.SCRATCH_AS_DELIVERABLE" in agy_out["reason"]
+
+
+def test_bridge_footer_stripped_for_all_four_platforms_and_true_violation_still_blocked(tmp_path, monkeypatch):
+    monkeypatch.setattr(zsg, "registered_zero_seats", lambda: ZERO_SEATS)
+    real_skill = tmp_path / "SKILL.md"
+    real_skill.write_text("# skill\n", encoding="utf-8")
+
+    report_body = (
+        "截至 **18:22**，四步里前两步已提前验收完成：\n\n"
+        "1. **封装仓库级技能（5 号）**。\n"
+        f"   - 验收：✅ **{real_skill.as_posix()}**\n\n"
+        "2. **38 条语义守恒 FV（2 号）**。\n"
+        "   - 验收：✅ 以上正文即验收结果\n\n"
+        "3. **6 大主题飞书 Evidence 查证（3 号）**。\n"
+        "   - 验收：❌ 未出成品，预计 18:32\n\n"
+        "4. **双端一次收口并交付对照要点（5 号）**。\n"
+        "   - 验收：❌ 未出成品，预计 18:55\n\n"
+        "⏱ 交付时间节点\n"
+        "- ⭐ 18:55｜双端收口验收闭环"
+    )
+
+    footers = [
+        "\n\n---\n✅ 已完成",
+        "\n\n---\n✅ 已完成 · 🔧12 💭3 · 🪙出1.4k·入9.8k",
+        "\r\n\r\n---\r\n✅ 已完成",
+    ]
+    for footer in footers:
+        with_footer = report_body + footer
+        res = rfv.check_report(with_footer, bot="tb26-baseball", require_report=False, check_fs=True)
+        assert res["ok"] is True, res["issues"]
+        assert user_text.zero_seat_report_problems(with_footer, bot="tb26-baseball", route={"kind": "p2a"}) == []
+        assert user_text.stop_feedback(with_footer, bot="tb26-baseball", route={"kind": "p2a"}) == {}
+        payloads = owner_card_guard.build_owner_card_payloads(
+            with_footer, bot_name="tb26-baseball", state_dir=tmp_path,
+        )
+        assert len(payloads) >= 1
+
+    casual_with_footer = "收到，任务已转派 2 号查证 PRD，稍后回报。\n\n---\n✅ 已完成"
+    assert rfv.is_zero_seat_report_text(casual_with_footer) is False
+    assert user_text.zero_seat_report_problems(casual_with_footer, bot="tb26-baseball", route={"kind": "p2a"}) == []
+
+    sent_cards = []
+
+    async def fake_new_card(text, route=None, purpose="answer", fragment=None):
+        sent_cards.append((text, route, purpose))
+        return {"ok": True, "message_id": f"om_ok_{len(sent_cards)}"}
+
+    state = {
+        "turn": None, "steps": [], "usage": {}, "seg_start": 0, "cur_mid": None,
+        "flushed": 0, "last_flush": 0, "sent": set(), "picker_active": False,
+        "pending_docs": [{
+            "url": "https://example.feishu.cn/docx/doxcn123",
+            "title": "PRD-124",
+            "route": {"kind": "p2a"},
+            "local_path": real_skill.as_posix(),
+            "ts": 100,
+        }],
+    }
+    rec_with_footer = {
+        "kind": "answer",
+        "session": "s-footer",
+        "anchor": "a-footer",
+        "text": report_body + "\n\n---\n✅ 已完成",
+        "route": {"kind": "p2a"},
+        "turn_key": "tk-footer-pass",
+    }
+    rejected_hits = []
+    asyncio.run(bridge_outbox.drain_batch(
+        [rec_with_footer],
+        new_card=fake_new_card,
+        edit_card=None,
+        send_plain=lambda *_a, **_k: pytest.fail("must not downgrade"),
+        state=state,
+        coalesce_sec=0,
+        clock=lambda: 100,
+        force_flush=True,
+        bot_name="tb26-baseball",
+        on_text_rejected=lambda r, issues: rejected_hits.append(issues),
+    ))
+    assert rejected_hits == []
+    assert len(sent_cards) == 1
+    assert "✅ 已完成" in sent_cards[0][0]
+    assert "https://example.feishu.cn/docx/doxcn123" in sent_cards[0][0]
+
+    true_conflict = (
+        "1. **存在真实二元冲突的任务**。\n"
+        f"   - 验收：✅ **{real_skill.as_posix()}** / ❌ 未出成品，预计 19:00\n\n"
+        "---\n✅ 已完成"
+    )
+    conflict_issues = user_text.zero_seat_report_problems(true_conflict, bot="tb26-baseball", route={"kind": "p2a"})
+    assert any("REPORT.MISSING_BINARY_VERDICT" in x for x in conflict_issues)
+
+    true_missing_eta = (
+        "1. **缺少预计时间的未完成项**。\n"
+        "   - 验收：❌ 未出成品\n\n"
+        "---\n✅ 已完成 · 🔧2 💭1"
+    )
+    eta_issues = user_text.zero_seat_report_problems(true_missing_eta, bot="tb26-baseball", route={"kind": "p2a"})
+    assert any("REPORT.FAIL_MISSING_ETA_OR_DECISION" in x for x in eta_issues)
+
+
+def test_outbox_drainer_passes_footer_report_and_records_observable_rejection(tmp_path, monkeypatch):
+    monkeypatch.setattr(zsg, "registered_zero_seats", lambda: ZERO_SEATS)
+    bot = "tb26-baseball"
+    good_text = (
+        "1. **任务推进中**。\n"
+        "   - 验收：❌ 未出成品，预计 18:55\n\n"
+        "---\n✅ 已完成"
+    )
+    bad_text = (
+        "1. **任务缺预计时间**。\n"
+        "   - 验收：❌ 未出成品\n\n"
+        "---\n✅ 已完成"
+    )
+    assert bridge_outbox.append_record(str(tmp_path), bot, {
+        "kind": "answer", "session": "s1", "anchor": "a1",
+        "text": good_text, "route": {"kind": "p2a"}, "turn_key": "tk-good",
+    })
+    assert bridge_outbox.append_record(str(tmp_path), bot, {
+        "kind": "answer", "session": "s1", "anchor": "a2",
+        "text": bad_text, "route": {"kind": "p2a"}, "turn_key": "tk-bad",
+    })
+    eof = Path(bridge_outbox.outbox_path(str(tmp_path), bot)).stat().st_size
+
+    async def run_case():
+        done = asyncio.Event()
+        sent = []
+        offsets = []
+        reject_events = []
+
+        async def fake_new_card(text, route=None, purpose="answer", fragment=None):
+            sent.append((text, route, purpose))
+            return {"ok": True, "message_id": f"om_sent_{len(sent)}"}
+
+        async def no_edit(*_a, **_k):
+            return {"ok": True}
+
+        async def no_plain(*_a, **_k):
+            raise AssertionError("owner p2a must not downgrade to plain text")
+
+        def save_hwm(off):
+            offsets.append(off)
+            if off >= eof:
+                done.set()
+
+        async def asleep(_delay):
+            await asyncio.sleep(0)
+
+        task = asyncio.create_task(bridge_outbox.outbox_drainer(
+            bot,
+            state_dir=str(tmp_path),
+            new_card=fake_new_card,
+            edit_card=no_edit,
+            send_plain=no_plain,
+            asleep=asleep,
+            hwm_load=lambda: 0,
+            hwm_save=save_hwm,
+            on_text_rejected=reject_events.append,
+            clock=lambda: 1798194217,
+            poll=0,
+            coalesce_sec=0,
+        ))
+        try:
+            await asyncio.wait_for(done.wait(), timeout=3)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        return sent, offsets, reject_events
+
+    sent, offsets, reject_events = asyncio.run(run_case())
+    assert len(sent) == 1
+    assert "预计 18:55" in sent[0][0]
+    assert offsets[-1] == eof
+
+    assert len(reject_events) == 1
+    ev = reject_events[0]
+    assert ev["bot"] == bot
+    assert ev["kind"] == "answer"
+    assert ev["turn_key"] == "tk-bad"
+    assert ev["route"] == {"kind": "p2a"}
+    assert "REPORT.FAIL_MISSING_ETA_OR_DECISION" in ev["rules"]
+    assert Path(ev["receipt_path"]).is_file()
+    assert "text" not in ev
+    receipts_file = tmp_path / f"bridge-receipts-{bot}.jsonl"
+    assert ev["receipts_log"] == str(receipts_file)
+    assert receipts_file.is_file()
+    rows = [json.loads(ln) for ln in receipts_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["tid"] == "drain"
+    assert row["kind"] == "text_rejected"
+    assert row["record_kind"] == "answer"
+    assert row["delivered"] is False
+    assert row["via"] == "text-lint"
+    assert row["turn_key"] == "tk-bad"
+    assert "REPORT.FAIL_MISSING_ETA_OR_DECISION" in row["err"]
+    assert row["lint_receipt"] == ev["receipt_path"]
+    assert row["ts"] == 1798194217

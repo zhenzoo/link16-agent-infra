@@ -5844,11 +5844,23 @@ def _run_bot(bot_name=None):
                 f"{event.get('error_type')}: {event.get('error')}",
             )
 
+        def _drainer_text_rejected(event):
+            rules = ", ".join(event.get("rules") or []) or "text-lint"
+            route = event.get("route")
+            route_kind = (route.get("kind") or "p2a") if isinstance(route, dict) else "p2a"
+            blog(
+                bname,
+                "🚫 drainer text-lint 拒发 "
+                f"offset={event.get('offset')} kind={event.get('kind') or '-'} "
+                f"route={route_kind} turn_key={event.get('turn_key') or '-'} "
+                f"rules={rules} receipt={event.get('receipt_path') or '-'}",
+            )
+
         def _start_drainer():
             holder["d"] = asyncio.create_task(bridge_outbox.outbox_drainer(
                 bname, state_dir=ad, new_card=_new_card, edit_card=_edit_card,
                 send_plain=_send_plain, asleep=asyncio.sleep, on_error=_drainer_error,
-                coalesce_sec=10.0))
+                on_text_rejected=_drainer_text_rejected, coalesce_sec=10.0))
 
         _start_drainer()
 

@@ -16,6 +16,8 @@ FEISHU_DIR = Path(__file__).resolve().parent
 if str(FEISHU_DIR) not in sys.path:
     sys.path.insert(0, str(FEISHU_DIR))
 
+import a2a_anti_loop
+
 _DUPLICATE_SECTION_RE = re.compile(
     r"(?m)^\s*(?:#{1,4}\s*.*(?:二元验收(?:状态|汇总|总表|清单|看板|一览)|验收状态(?:总表|汇总|清单))|"
     r"\*{0,2}(?:二元验收(?:状态|汇总|总表|清单|看板|一览)|验收状态(?:总表|汇总|清单)|总验收表)\*{0,2}[：:]?\s*$)"
@@ -194,7 +196,7 @@ def extract_report_items(body: str) -> list[dict[str, Any]]:
 
 
 def is_zero_seat_report_text(text: str) -> bool:
-    body = (text or "").strip()
+    body = a2a_anti_loop.strip_bridge_footer(text)
     if not body:
         return False
     if _DUPLICATE_SECTION_RE.search(body):
@@ -232,7 +234,7 @@ def check_report(
     no_online_modified: bool = False,
     source_label: str = "",
 ) -> dict[str, Any]:
-    text = (body or "").strip()
+    text = a2a_anti_loop.strip_bridge_footer(body)
     applies = require_report or is_zero_seat_report_text(text)
     if not applies:
         return {

@@ -29,7 +29,7 @@ P2A_NO_REPLY_FALLBACK_ALERT = (
 _PEER_STAMP_RE = re.compile(
     r"\[飞书_from_([^\]\s]+?)_to_([^\]\s]+?)(?:\s+reply_to=([^\]\s]+))?\]"
 )
-_BRIDGE_FOOTER_RE = re.compile(r"\n{1,2}---\n✅\s*已完成[^\n]*\Z")
+_BRIDGE_FOOTER_RE = re.compile(r"(?:\r?\n){1,2}---[ \t]*\r?\n✅\s*已完成[^\r\n]*\Z")
 _NO_REPLY_EXACT_RE = re.compile(
     r"^(?:\[\s*NO_REPLY\s*\]|NO_REPLY)[.。!！]*$",
     re.IGNORECASE,

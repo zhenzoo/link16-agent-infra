@@ -10,7 +10,9 @@ def problems(text, fmt="markdown"):
 
 
 def zero_seat_report_problems(text, *, bot=None, route=None, require_report=False):
-    if not bot or not str(text or "").strip():
+    import a2a_anti_loop
+    cleaned = a2a_anti_loop.strip_bridge_footer(text)
+    if not bot or not cleaned:
         return []
     if isinstance(route, dict) and route.get("kind") and route.get("kind") != "p2a":
         return []
@@ -18,15 +20,17 @@ def zero_seat_report_problems(text, *, bot=None, route=None, require_report=Fals
     if not zero_seat_guard.is_zero_seat(bot):
         return []
     import check_zero_seat_report_fv
-    res = check_zero_seat_report_fv.check_report(text, bot=str(bot), require_report=require_report)
+    res = check_zero_seat_report_fv.check_report(cleaned, bot=str(bot), require_report=require_report)
     return list(res.get("issues") or [])
 
 
 def stop_feedback(text, *, bot=None, route=None):
+    import a2a_anti_loop
+    cleaned = a2a_anti_loop.strip_bridge_footer(text)
     review = []
-    errors = inspect(text, review=review)
+    errors = inspect(cleaned, review=review)
     if bot:
-        errors = list(errors) + zero_seat_report_problems(text, bot=bot, route=route, require_report=False)
+        errors = list(errors) + zero_seat_report_problems(cleaned, bot=bot, route=route, require_report=False)
     if errors:
         return {"decision": "block", "reason": "text-lint\n" + "\n".join(errors[:12])}
     if review:

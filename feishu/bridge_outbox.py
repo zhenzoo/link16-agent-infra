@@ -958,11 +958,12 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
     n = 0
 
     def rejected(record, text):
-        if not text.strip():
+        clean = a2a_anti_loop.strip_bridge_footer(text)
+        if not clean:
             return False
-        issues = list(text_problems(text))
+        issues = list(text_problems(clean))
         if bot_name and record.get("kind") == "answer":
-            issues.extend(zero_seat_report_problems(text, bot=bot_name, route=record.get("route")))
+            issues.extend(zero_seat_report_problems(clean, bot=bot_name, route=record.get("route")))
         if not issues:
             return False
         if on_text_rejected is None:
@@ -1514,13 +1515,14 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
                 # as 「回复 1/5–5/5」 at Stop).  Edited-in-place or unconfirmed
                 # deliveries are not in the list and are still sent here.
                 continue
+            lint_body = a2a_anti_loop.strip_bridge_footer(text)
             route = r.get("route")                         # 本轮回信路由（bridge_stop 在 Stop 时钉进记录·防异步 drain 撞下一轮覆盖）
             matched_docs = [
                 doc for doc in (state.get("pending_docs") or [])
                 if _route_key(doc.get("route")) == _route_key(route)
             ]
             text = _answer_with_docs(text, matched_docs)
-            if not silent_no_reply and rejected(r, text):
+            if not silent_no_reply and rejected(r, lint_body):
                 continue
             already = (state.get("answer_delivery", {}).get("answers", {}).get(_answer_id(r, text, route)) or {})
             if already.get("completed_at") is not None:
@@ -1621,8 +1623,33 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
 
 
 # ---------- 常驻 drainer ----------
+def _append_rejection_receipt(state_dir, bot, record, issues, lint_file, ts):
+    target = Path(state_dir) / f"bridge-receipts-{bot}.jsonl"
+    rules = [str(item).split(" · ", 1)[0] for item in issues[:12]]
+    route = record.get("route") if isinstance(record.get("route"), dict) else {"kind": "p2a"}
+    entry = {
+        "tid": "drain",
+        "kind": "text_rejected",
+        "record_kind": record.get("kind"),
+        "route": route,
+        "turn_key": _request_key(record),
+        "delivered": False,
+        "via": "text-lint",
+        "err": "; ".join(rules[:4])[:160] or "text_lint_rejected",
+        "rules": rules,
+        "issues": list(issues[:12]),
+        "lint_receipt": str(lint_file),
+        "len": len(str(record.get("text") or "")),
+        "ts": int(ts),
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return target
+
+
 async def outbox_drainer(bot, *, state_dir, new_card, edit_card, send_plain, asleep,
-                         hwm_load=None, hwm_save=None, on_error=None,
+                         hwm_load=None, hwm_save=None, on_error=None, on_text_rejected=None,
                          clock=time.time, poll=0.5, coalesce_sec=3.0):
     """常驻：增量 drain → 统一卡片流(进度卡原地长大/满轮换/回复多卡/ask 结构化卡)。HWM 防重放·绝不崩。
     deps（均 coroutine）：new_card(text)->mid|None · edit_card(mid,text)->bool · send_plain(text)。
@@ -1641,13 +1668,30 @@ async def outbox_drainer(bot, *, state_dir, new_card, edit_card, send_plain, asl
              "answer_delivery": load_answer_state(state_dir, bot),
              **load_progress_state(state_dir, bot)}
     def record_text_rejection(record, issues):
-        # The original remains in the private outbox. A replay rewrites the same record.
-        # Failed receipt persistence raises before the high-water mark advances.
         from bridge_injection import atomic_write_json
         key = hashlib.sha256(_canonical_json(record).encode("utf-8")).hexdigest()
-        atomic_write_json(Path(state_dir) / "text-lint" / bot / (key + ".json"),
+        lint_file = Path(state_dir) / "text-lint" / bot / (key + ".json")
+        atomic_write_json(lint_file,
                           {"delivered": False, "kind": record.get("kind"),
                            "turn_key": _request_key(record), "issues": issues[:12]})
+        receipts_file = _append_rejection_receipt(state_dir, bot, record, issues, lint_file, clock())
+        if on_text_rejected is not None:
+            route = record.get("route") if isinstance(record.get("route"), dict) else {"kind": "p2a"}
+            event = {
+                "bot": bot,
+                "offset": offset,
+                "kind": record.get("kind"),
+                "route": route,
+                "turn_key": _request_key(record),
+                "rules": [str(item).split(" · ", 1)[0] for item in issues[:12]],
+                "issues": list(issues[:12]),
+                "receipt_path": str(lint_file),
+                "receipts_log": str(receipts_file),
+            }
+            try:
+                on_text_rejected(event)
+            except Exception:
+                pass
     deps = dict(
         new_card=new_card, edit_card=edit_card, send_plain=send_plain,
         persist_answer=lambda delivery: save_answer_state(state_dir, bot, delivery),

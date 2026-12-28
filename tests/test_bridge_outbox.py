@@ -861,6 +861,59 @@ class BridgeOutboxTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("supersecret", errors[0]["error"])
             self.assertEqual(offsets, [])
 
+    async def test_outbox_drainer_text_rejection_writes_receipt_and_notifies_callback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = "lint-bot"
+            bad = {
+                "kind": "answer", "session": "s", "anchor": "a1",
+                "text": "|配件|单件预估成本|\n|---|---|\n|三脚架|¥840–1,165|\n\n---\n✅ 已完成",
+                "route": {"kind": "p2a"}, "turn_key": "tk-lint-bad",
+            }
+            self.assertTrue(bridge_outbox.append_record(tmp, bot, bad))
+            eof = Path(bridge_outbox.outbox_path(tmp, bot)).stat().st_size
+            done = asyncio.Event()
+            offsets = []
+            rejections = []
+
+            async def no_send(*_args, **_kwargs):
+                self.fail("rejected record must not be sent")
+
+            async def asleep(_delay):
+                await asyncio.sleep(0)
+
+            def save_hwm(off):
+                offsets.append(off)
+                if off >= eof:
+                    done.set()
+
+            task = asyncio.create_task(bridge_outbox.outbox_drainer(
+                bot, state_dir=tmp, new_card=no_send, edit_card=no_send,
+                send_plain=no_send, asleep=asleep, hwm_load=lambda: 0,
+                hwm_save=save_hwm, on_text_rejected=rejections.append,
+                clock=lambda: 1798194300, poll=0, coalesce_sec=0,
+            ))
+            try:
+                await asyncio.wait_for(done.wait(), timeout=2)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+            self.assertEqual(offsets[-1], eof)
+            self.assertEqual(len(rejections), 1)
+            self.assertEqual(rejections[0]["bot"], bot)
+            self.assertEqual(rejections[0]["turn_key"], "tk-lint-bad")
+            self.assertTrue(any(r.startswith("TABLE.VALUE") for r in rejections[0]["rules"]))
+            receipts_path = Path(tmp) / f"bridge-receipts-{bot}.jsonl"
+            self.assertTrue(receipts_path.is_file())
+            rows = [json.loads(line) for line in receipts_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["kind"], "text_rejected")
+            self.assertFalse(rows[0]["delivered"])
+            self.assertEqual(rows[0]["via"], "text-lint")
+            self.assertEqual(rows[0]["turn_key"], "tk-lint-bad")
+            self.assertTrue(Path(rows[0]["lint_receipt"]).is_file())
+
     async def test_fragment_ack_survives_restart_and_only_missing_parts_retry(self):
         class FragmentCards:
             def __init__(self, fail_parts=()):
