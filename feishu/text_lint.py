@@ -64,6 +64,15 @@ _INSTALL_LABEL_RE = re.compile(
 _INSTALL_EXCLUDE_RE = re.compile(r"(?:时$|固件|应用|软件|驱动|系统|App)", re.I)
 _STEP_ARROW_RE = re.compile(r"(?:→|->|⇒)")
 _PAREN_SPAN_RE = re.compile(r"[（(][^（）()]*[）)]")
+_QUOTE_SPAN_RE = re.compile(r"「[^「」]*」|『[^『』]*』|“[^“”]*”|\"[^\"\n]*\"")
+_UNICODE_BULLET_LINE_RE = re.compile(r"^([ \t]*)[•◦▪▫‣⁃][ \t]+(.*)$")
+_FENCE_LINE_RE = re.compile(r"^[ \t]*(```+|~~~+)")
+_TOPIC_COLON_PREFIX_RE = re.compile(r"^[^\s，。！？；：:]{2,18}[：:]\s*\S{4,}")
+_BOARD_OR_META_LINE_RE = re.compile(
+    r"^(?:🧭|✅|🔄|⏳|⏸|⏱|📌|📄|🖼|🎬|⚠️|https?://|file:///|[A-Za-z]:[/\\]|图(?:注|例)\s*[：:]|说明\s*[：:])"
+)
+_SENTENCE_SPLIT_RE = re.compile(r"[。！？!?]+|(?<!\d)\.(?=\s|$)")
+_INTERNAL_STRUCT_RE = re.compile(r"[：:+＋→]|->")
 # Match ≥2 sequential inline numbered items packed into one paragraph or list item without line breaks.
 # Preserves circled digits ①-⑳ (not NFKC-folded) and excludes bare meta-mentions (e.g. "①②", "先试①，再试②", "第 1、2 行").
 _INLINE_LIST_PATTERNS = (
@@ -756,16 +765,216 @@ def inline_list_issues(source, fmt="markdown"):
     return [item for item in inspect(source, fmt) if item.startswith("LIST.INLINE ")]
 
 
-def dense_prose(block):
-    """Only measure this paragraph or the direct prose of this item, never its children."""
-    parts = []
-    for word in block.find_all(string=True):
-        if word.find_parent(["p", "li"]) is not block or word.find_parent(["code", "table"]):
+def _normalize_unicode_bullets(markdown):
+    out = []
+    fence = None
+    for line in (markdown or "").splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        eol = line[len(stripped):]
+        fm = _FENCE_LINE_RE.match(stripped)
+        if fm:
+            marker = fm.group(1)[0]
+            if fence is None:
+                fence = marker
+            elif fence == marker:
+                fence = None
+            out.append(line)
             continue
-        parts.append(str(word))
-    value = re.sub(r"https?://\S+", "", "".join(parts))
-    sentences = re.findall(r"[。！？!?]+|(?<!\d)\.(?=\s|$)", value)
-    return len(re.sub(r"\s+", "", value)) >= 120 and len(sentences) >= 3
+        if fence is not None or stripped.lstrip().startswith(">"):
+            out.append(line)
+            continue
+        bm = _UNICODE_BULLET_LINE_RE.match(stripped)
+        if bm:
+            out.append(f"{bm.group(1)}- {bm.group(2)}{eol}")
+        else:
+            out.append(line)
+    return "".join(out)
+
+
+def _strip_quotes(value):
+    prev = None
+    cur = value or ""
+    for _ in range(3):
+        if cur == prev:
+            break
+        prev = cur
+        cur = _QUOTE_SPAN_RE.sub(" ", cur)
+    return cur
+
+
+def _strip_parens(value):
+    prev = None
+    cur = value or ""
+    for _ in range(3):
+        if cur == prev:
+            break
+        prev = cur
+        cur = _PAREN_SPAN_RE.sub(" ", cur)
+    return cur
+
+
+def _sentence_count(value):
+    cleaned = _strip_quotes(re.sub(r"https?://\S+", " ", value or ""))
+    cleaned = re.sub(r"␣", " ", cleaned)
+    parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(cleaned) if re.sub(r"[\s,，；;：:·\-—]+", "", p)]
+    return len(parts)
+
+
+def _flat_stack_problem(block, *, preserve_newlines=False, container_breaks=None, node_breaks=None):
+    if block.name not in {"p", "li"}:
+        return None
+    segments = _direct_prose_segments(
+        block,
+        preserve_newlines=preserve_newlines,
+        container_breaks=container_breaks,
+        node_breaks=node_breaks,
+    )
+    for seg in segments:
+        if _BOARD_OR_META_LINE_RE.match(seg):
+            continue
+        body = _strip_parens(_strip_quotes(seg))
+        semi_parts = [p.strip() for p in re.split(r"[；;]+", body) if p.strip()]
+        if len(semi_parts) >= 4:
+            real_clauses = [
+                p for p in semi_parts
+                if len(re.sub(r"[\s␣]+", "", p)) >= 4
+                or ("␣" in p and len(re.sub(r"[\s␣]+", "", p)) >= 2)
+            ]
+            if len(real_clauses) >= 4:
+                return ("分号", len(real_clauses))
+        for clause in re.split(r"[。！？!?；;]+", body):
+            if clause.count("、") < 3:
+                continue
+            raw_items = [item.strip() for item in clause.split("、") if item.strip()]
+            if len(raw_items) < 4:
+                continue
+            trimmed = list(raw_items)
+            first = trimmed[0]
+            if "：" in first:
+                trimmed[0] = first.rsplit("：", 1)[-1].strip()
+            elif ":" in first:
+                trimmed[0] = first.rsplit(":", 1)[-1].strip()
+            trimmed[-1] = re.split(r"[，,]", trimmed[-1], maxsplit=1)[0].strip()
+            plain_lens = [len(re.sub(r"[\s␣]+", "", item)) for item in trimmed]
+            non_code_items = sum(1 for n in plain_lens if n >= 2)
+            long_items = sum(1 for n in plain_lens if n >= 8)
+            structured_items = sum(
+                1 for item, n in zip(trimmed, plain_lens)
+                if n >= 5 and _INTERNAL_STRUCT_RE.search(item)
+            )
+            if (
+                long_items >= 4
+                or (structured_items >= 3 and len(trimmed) >= 4)
+                or (len(trimmed) >= 8 and non_code_items >= 6)
+            ):
+                return ("顿号", len(trimmed))
+    return None
+
+
+def _leading_bold_label(block):
+    for child in block.children:
+        name = getattr(child, "name", None)
+        if name is None:
+            if str(child).strip():
+                return None
+            continue
+        if name in {"strong", "b"}:
+            label = text_of(child)
+            return label if len(label) >= 2 else None
+        return None
+    return None
+
+
+def _is_topic_paragraph(block):
+    if block.name != "p":
+        return False
+    raw = text_of(block)
+    if not raw or _BOARD_OR_META_LINE_RE.match(raw):
+        return False
+    bold = _leading_bold_label(block)
+    if bold:
+        rest = raw[len(bold):].strip()
+        if len(rest) >= 6:
+            return True
+    return bool(_TOPIC_COLON_PREFIX_RE.match(raw))
+
+
+def _flat_list_item_problem(block):
+    if block.name != "li" or block.find(["ul", "ol"]) is not None:
+        return None
+    segments = _direct_prose_segments(block)
+    if not segments:
+        return None
+    joined = " ".join(segments)
+    if _BOARD_OR_META_LINE_RE.match(joined):
+        return None
+    bold = _leading_bold_label(block)
+    if bold:
+        after_bold = joined[len(bold):].lstrip("：:。！？!?. \t") if joined.startswith(bold) else joined
+        body_sents = _sentence_count(after_bold)
+        if body_sents >= 3:
+            return (bold[:24], body_sents)
+        return None
+    total_sents = _sentence_count(joined)
+    if total_sents >= 4:
+        return (joined[:24], total_sents)
+    return None
+
+
+def _inspect_markdown_hierarchy(dom, add):
+    has_any_list_or_table = bool(dom.find(["ul", "ol", "table"]))
+    checked_p_ids = set()
+    for parent in [dom] + dom.find_all(["div", "section", "article", "main", "body"]):
+        children = [c for c in parent.children if getattr(c, "name", None) is not None]
+        i = 0
+        while i < len(children):
+            if children[i].name != "p" or children[i].find_parent(["li", "table", "blockquote", "pre", "figure"]):
+                i += 1
+                continue
+            run = []
+            while i < len(children) and children[i].name == "p":
+                run.append(children[i])
+                i += 1
+            if len(run) < 3 or any(id(p) in checked_p_ids for p in run):
+                continue
+            for p in run:
+                checked_p_ids.add(id(p))
+            topic_run = []
+            for p in run:
+                if _is_topic_paragraph(p):
+                    topic_run.append(p)
+                else:
+                    if len(topic_run) >= 3:
+                        break
+                    topic_run = []
+            if len(topic_run) >= 3:
+                add(
+                    "LIST.NO_HIERARCHY",
+                    f"连续主题分段({len(topic_run)}段)",
+                    f"连续 {len(topic_run)} 个主题用分段平铺、缺少层级结构；请改为多层级缩进的无序列表（bullet points），不要用连续分段替代列表。",
+                )
+                continue
+            if not has_any_list_or_table:
+                prose_run = []
+                for p in run:
+                    raw = text_of(p)
+                    if not raw or _BOARD_OR_META_LINE_RE.match(raw):
+                        if len(prose_run) >= 3:
+                            break
+                        prose_run = []
+                        continue
+                    if _sentence_count(raw) >= 2:
+                        prose_run.append(p)
+                    else:
+                        if len(prose_run) >= 3:
+                            break
+                        prose_run = []
+                if len(prose_run) >= 3 and sum(_sentence_count(text_of(p)) for p in prose_run) >= 6:
+                    add(
+                        "LIST.NO_HIERARCHY",
+                        f"连续大段({len(prose_run)}段)",
+                        f"连续 {len(prose_run)} 个多句段落平铺且全文缺少列表层级；请改为多层级缩进的无序列表（bullet points），不要用连续分段替代列表。",
+                    )
 
 
 def metric(label):
@@ -853,6 +1062,7 @@ def inspect(source, fmt="markdown", *, review=None, file_mode=False):
     if fmt != "html":
         # Metadata, verbatim quotations and code are not editorial output.
         source = re.sub(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)", "", source, count=1, flags=re.S)
+        source = _normalize_unicode_bullets(source)
         source = MarkdownIt("commonmark", {"html": True}).enable("table").render(source)
     dom = BeautifulSoup(source, "html.parser")
     ws_map = _white_space_map(dom)
@@ -934,10 +1144,12 @@ def inspect(source, fmt="markdown", *, review=None, file_mode=False):
             continue
         add("FIGURE.CAPTION", f"独立图片{index}", "图下补可见的图注或图例。")
 
+    if fmt != "html":
+        _inspect_markdown_hierarchy(dom, add)
+
     for index, block in enumerate(dom.find_all(["p", "li", "td", "h1", "h2", "h3"]), 1):
         value = text_of(block)
-        if review is not None and block.name in {"li", "p"} and dense_prose(block):
-            review.append(f"PROSE.DENSE 文本块{index} · 若同时说明证据、判断和动作，请按问题分段或加二级列表。")
+        in_table = block.find_parent("table") is not None
         if review is not None and block.name in {"li", "p"} and not block.find(["code", "p", "ul", "ol"]):
             note = next(wording_notes(value), None)
             if note:
@@ -961,8 +1173,41 @@ def inspect(source, fmt="markdown", *, review=None, file_mode=False):
                     add(
                         "LIST.INLINE",
                         pos_label,
-                        f"同一段落、列表项或单元格内堆叠多个序号项（{inline_kind}）；请将每个序号项单独换行成结构化列表或独立段落。",
+                        f"同一段落、列表项或单元格内堆叠多个序号项（{inline_kind}）；请将每个序号项单独换行并改为多层级缩进列表（bullet points）。",
                     )
+        if fmt != "html" and block.name in {"p", "li"} and not in_table and not _inside_inactive_or_banner(block):
+            if block.name == "p" and block.find_parent("li") is not None:
+                pass
+            else:
+                stack_hit = _flat_stack_problem(
+                    block,
+                    preserve_newlines=_preserves_newlines(block, ws_map),
+                    container_breaks=container_breaks,
+                    node_breaks=node_breaks,
+                )
+                if stack_hit:
+                    sep_label, count = stack_hit
+                    pos_label = f"段落{index}" if block.name == "p" else f"列表项{index}"
+                    add(
+                        "LIST.FLAT_STACK",
+                        pos_label,
+                        f"同一条内用{sep_label}平铺堆砌了 {count} 个并列子项、缺少层级；请拆为多层级缩进的无序列表（bullet points），不要挤在同一行。",
+                    )
+                if block.name == "li":
+                    flat_li = _flat_list_item_problem(block)
+                    if flat_li:
+                        lead, sent_count = flat_li
+                        add(
+                            "LIST.NO_HIERARCHY",
+                            f"列表项{index}",
+                            f"列表项「{lead}」把 {sent_count} 句明细挤在单层内、缺少子层级；请拆为缩进的二级 bullet points（如 `  - `），不要写成长段单层墙。",
+                        )
+                elif review is not None and block.name == "p":
+                    sents = _sentence_count(value)
+                    if sents >= 4 and not _BOARD_OR_META_LINE_RE.match(value):
+                        review.append(
+                            f"LIST.FLAT_REVIEW 段落{index} · 单段包含 {sents} 句说明；若含并列要点或明细，建议改为多层级缩进的无序列表（bullet points），不要堆成大段。"
+                        )
         if block.name == "p":
             previous = block.find_previous_sibling()
             if value and previous and previous.name == "p" and value == text_of(previous) and str(block) == str(previous):
@@ -995,17 +1240,19 @@ def inspect_report(source, fmt="markdown", *, review=None, file_mode=False, sour
         },
         "covers": (
             "Markdown／HTML／纯文本人读稿件：数值格单位与格式（TABLE.VALUE）、表后复述（TABLE.REPEAT）、"
-            "空/重复列表项（LIST.EMPTY/REPEAT）、段落/列表项/单元格内联多序号堆叠（LIST.INLINE）、"
+            "空/重复列表项（LIST.EMPTY/REPEAT）、行内多序号堆叠（LIST.INLINE）、"
+            "顿号/分号多子项平铺缺层级（LIST.FLAT_STACK）、连续主题分段或单层多句墙缺多层级缩进（LIST.NO_HIERARCHY）、"
             "HTML 表格安装长句/未分点规格/大段叙述（TABLE.CELL_INSTALL_PROSE/UNBULLETED/VERBOSE）、"
-            "独立图缺图注（FIGURE.CAPTION）及 --file-mode 全文件禁注释与旁白"
+            "独立图缺图注（FIGURE.CAPTION）及 --file-mode 全文件禁注释与旁白（不对正文机械卡总字数）"
         ),
         "caught": (
-            "HTML 单元格将多步安装方式连成一长句、规格矩阵格同格分号堆砌未拆 <ul><li>、"
-            "单元格单段大段叙述废话、单元格或段落内 ①②③ / (1)(2) / 1. 2. 连写、数值格混写区间或缺币种、缺图注与文件注释"
+            "连续主题分段平铺代替多层级缩进 bullet points、单条列表项塞入多句明细缺子层级、"
+            "单条内用长串详述顿号或 3 个以上分号堆砌并列子项、行内 ①②③/(1)(2)/1. 2. 连写、"
+            "HTML 单元格长句/未分点规格/大段叙述、数值格混写区间或缺币种、缺图注与文件注释"
         ),
         "judge": (
-            "确定性排版与结构硬门禁，放行纯代码、逐字引文、SOP-153 旧文 .diff-old、合规 <ul><li> 列表与显式备注列；"
-            "业务事实准确度、方案优劣与工程数值真伪仍由作者与主人核原件裁决。"
+            "确定性多层级排版与结构硬门禁：不机械卡正文总字数，放行短答、单句事实、规范多层级缩进无序列表（- /   - 或 • /   ◦）、"
+            "纯代码、逐字引文、表格、SOP-153 旧文 .diff-old 与显式备注列；业务事实准确度与工程数值真伪仍由作者与主人核原件裁决。"
         ),
     }
 

@@ -425,3 +425,86 @@ def test_real_baseball_clean_baselines_zero_false_positives():
         if clean_path.is_file():
             issues = inspect(clean_path.read_text(encoding="utf-8-sig"), "html")
             assert issues == [], (clean_name, issues)
+
+
+def test_multilevel_indented_bullets_pass_without_word_count_cap():
+    long_multilevel_md = (
+        "- **四平台共享规范与检查器升级**\n"
+        "  - **规范精修**\n"
+        "    - 清理重复空泛表述并确立多层级缩进无序列表为默认汇报与整理形态。\n"
+        "    - 同步全部受管平台入口（Claude Code、Codex、Kimi Code、Antigravity CLI），确保各平台看到完全一致的沟通标准与交付要求。\n"
+        "  - **检查器规则调整**\n"
+        "    - 取消机械按字数触发的旧长段规则，避免有价值的详实说明因字数被误判。\n"
+        "    - 新增多层级结构检查，专门拦截把并列子项压成连续分段、单层多句墙或顿号／分号长串的写法。\n"
+        "    - 明确放行短答、单句事实、纯代码块、逐字引文、表格以及规范的多层级缩进列表。\n"
+        "- **验证与回归结果**\n"
+        "  - 全量核心单测与四平台模板同步测试通过，未引入新注释废话。\n"
+        "  - 现有清洁 HTML 基线文档保持零误报。\n"
+    )
+    review = []
+    assert inspect(long_multilevel_md, "markdown", review=review) == []
+    assert review == []
+
+    unicode_multilevel = (
+        "• 核心改动\n"
+        "  ◦ 第一层说明：统一四平台共享沟通真源。\n"
+        "    ▪ 同步 Claude、Codex、Kimi、Antigravity 入口文件。\n"
+        "    ▪ 核验 plan-check 锚点无漂移。\n"
+        "  ◦ 第二层说明：升级 text_lint.py 层级检测。\n"
+    )
+    assert inspect(unicode_multilevel, "markdown") == []
+
+
+@pytest.mark.parametrize("bad_md,expected_rule", [
+    (
+        "- 翻查 Wi-Fi 评审会核实广播策略；查在线表全部页签确认排期；"
+        "查算法 PRD 定夺球位口径；查音频三版优化日期与语音打点落位。",
+        "LIST.FLAT_STACK",
+    ),
+    (
+        "- 新揪出 4 处漏项：3.1.2 第三方麦隐形断链与漏语音打点、"
+        "5.2.1 漏三个计分牌字段＋越界新增元数据、7.1.2 推流鉴权异常整组缺失、"
+        "8.1 漏硬件可测防误报底线。",
+        "LIST.FLAT_STACK",
+    ),
+    (
+        "- 本轮核对涉及用户管理、订单中心、支付结算、物流追踪、消息通知、权限审计、数据报表、系统配置。",
+        "LIST.FLAT_STACK",
+    ),
+    (
+        "**音频模块改动**：新增无线麦状态上报并清理旧按键触发逻辑。\n\n"
+        "**图像模块改动**：补齐体验版本月份定义并更新主观验收。\n\n"
+        "**蓝牙模块改动**：把旧广播句改回占用标志位与 App 过滤。\n",
+        "LIST.NO_HIERARCHY",
+    ),
+    (
+        "第一部分说明网络切换过程。当前测试机仍连接公司内网并保留外网代理。\n\n"
+        "第二部分说明证书校验现状。当前机器缺少企业根证书但保留校验开关。\n\n"
+        "第三部分说明后续放行条件。收到明确授权后再安装根证书并复测页面。\n",
+        "LIST.NO_HIERARCHY",
+    ),
+    (
+        "- **模块升级总结。** 第一步已完成四平台真源核对。第二步已移除旧字数阈值。第三步已补充完整单测验证。",
+        "LIST.NO_HIERARCHY",
+    ),
+])
+def test_hierarchy_and_flat_stack_counterexamples_are_blocked(bad_md, expected_rule):
+    issues = inspect(bad_md, "markdown")
+    assert any(x.startswith(expected_rule + " ") for x in issues), (bad_md, issues)
+
+
+@pytest.mark.parametrize("safe_md", [
+    "是，已全部重启完成。",
+    "当前 13 个 bot 均已在线。所有会话均未中断。",
+    "- 涉及 Claude、Codex、Kimi、Antigravity 四个平台。",
+    "- 验证 `a2a_anti_loop.py`、`check_zero_seat_report_fv.py`、`user_text.py`、`bridge_outbox.py`、`feishu_bridge.py` 均通过。",
+    "- 验收原文：「完成架设并开拍；分别测试搬动与受踢；核对相机上报；未移动时不误报」",
+    "🧭 当前进度（主产物：PRD＝C:/demo/prd.html；计划全文＝C:/demo/plan.md；总 ETA 18:30）",
+    "```\n第一段说明。第二句说明。\n\n第二段说明。第二句说明。\n\n第三段说明。第二句说明。\n```",
+    "> **音频模块**：旧句。\n>\n> **图像模块**：旧句。\n>\n> **蓝牙模块**：旧句。",
+    "- 交付 1、2、3、4 结构的改动要点，全部已完成。",
+    "- **单层简明条目**：第一句交代改动结果。第二句交代验证边界。",
+])
+def test_hierarchy_checks_zero_false_positives_on_exempt_and_short_inputs(safe_md):
+    issues = inspect(safe_md, "markdown")
+    assert not any(x.startswith(("LIST.FLAT_STACK ", "LIST.NO_HIERARCHY ")) for x in issues), (safe_md, issues)

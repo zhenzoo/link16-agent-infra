@@ -188,7 +188,10 @@ class OwnerCardRenderingAndSendMsgTests(unittest.TestCase):
             (sd / "bridge-owner-bot1.json").write_text(
                 json.dumps({"open_id": "ou_owner_1"}), encoding="utf-8",
             )
-            long_text = "\n\n".join(f"第 {i} 段汇报内容，确认测试与验证结果均已记录。" * 4 for i in range(1, 45))
+            long_text = "\n\n".join(
+                f"- **第 {i} 项汇报**\n  - 确认测试结果已完整记录。\n  - 确认验证结论已同步落盘。"
+                for i in range(1, 85)
+            )
             payloads = owner_card_guard.build_owner_card_payloads(
                 long_text, bot_name="bot1", state_dir=sd, enforce_text_lint=True,
             )
