@@ -429,9 +429,141 @@ class _WmuxCdpConflict(RuntimeError):
     pass
 
 
-def _wmux_port_owners():
-    if os.name != "nt":
-        return None
+def _wmux_port_owners_win32():
+    import ctypes
+    import ctypes.wintypes as wt
+    import socket
+    import struct
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+
+    kernel32.ProcessIdToSessionId.argtypes = [wt.DWORD, ctypes.POINTER(wt.DWORD)]
+    kernel32.ProcessIdToSessionId.restype = wt.BOOL
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.CloseHandle.restype = wt.BOOL
+    user32.IsWindowVisible.argtypes = [wt.HWND]
+    user32.IsWindowVisible.restype = wt.BOOL
+    user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
+    user32.GetWindow.restype = wt.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wt.DWORD
+    iphlpapi.GetExtendedTcpTable.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wt.DWORD),
+        wt.BOOL,
+        wt.ULONG,
+        wt.INT,
+        wt.ULONG,
+    ]
+    iphlpapi.GetExtendedTcpTable.restype = wt.DWORD
+
+    cur_session = wt.DWORD()
+    if not kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(cur_session)):
+        raise OSError(ctypes.get_last_error(), "ProcessIdToSessionId failed")
+
+    class _ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD),
+            ("cntUsage", wt.DWORD),
+            ("th32ProcessID", wt.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wt.DWORD),
+            ("cntThreads", wt.DWORD),
+            ("th32ParentProcessID", wt.DWORD),
+            ("pcPriClassBase", wt.LONG),
+            ("dwFlags", wt.DWORD),
+            ("szExeFile", wt.WCHAR * 260),
+        ]
+
+    kernel32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    kernel32.Process32FirstW.restype = wt.BOOL
+    kernel32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    kernel32.Process32NextW.restype = wt.BOOL
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == invalid_handle:
+        raise OSError(ctypes.get_last_error(), "CreateToolhelp32Snapshot failed")
+
+    wmux_pids = []
+    try:
+        entry = _ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                if entry.szExeFile.lower() == "wmux.exe":
+                    wmux_pids.append(int(entry.th32ProcessID))
+                if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(snap)
+
+    in_session = set()
+    for pid in wmux_pids:
+        sid = wt.DWORD()
+        if kernel32.ProcessIdToSessionId(pid, ctypes.byref(sid)) and sid.value == cur_session.value:
+            in_session.add(pid)
+
+    windows = set()
+    if in_session:
+        enum_proc_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        user32.EnumWindows.argtypes = [enum_proc_type, wt.LPARAM]
+        user32.EnumWindows.restype = wt.BOOL
+
+        def _visit(hwnd, _lparam):
+            if user32.IsWindowVisible(hwnd) and not user32.GetWindow(hwnd, 4):
+                pid = wt.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value in in_session:
+                    windows.add(int(pid.value))
+            return True
+
+        cb = enum_proc_type(_visit)
+        if not user32.EnumWindows(cb, 0):
+            raise OSError(ctypes.get_last_error(), "EnumWindows failed")
+
+    size = wt.DWORD(0)
+    buf = None
+    for _ in range(4):
+        ret = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, 2, 3, 0)
+        if ret == 0 and buf is not None:
+            break
+        if ret == 122:
+            buf = ctypes.create_string_buffer(max(int(size.value), 64))
+            continue
+        raise OSError(ret, f"GetExtendedTcpTable failed ({ret})")
+    else:
+        raise OSError(122, "GetExtendedTcpTable buffer growth exceeded retries")
+
+    count = struct.unpack_from("<I", buf, 0)[0]
+    listeners = []
+    for idx in range(count):
+        offset = 4 + idx * 24
+        if offset + 24 > len(buf):
+            break
+        state, laddr, lport, _raddr, _rport, opid = struct.unpack_from("<6I", buf, offset)
+        if state != 2:
+            continue
+        ip = socket.inet_ntoa(struct.pack("<I", laddr))
+        if ip in ("127.0.0.1", "0.0.0.0"):
+            listeners.append({
+                "LocalPort": int(socket.ntohs(lport & 0xFFFF)),
+                "OwningProcess": int(opid),
+            })
+
+    return {
+        "ok": True,
+        "windows": sorted(windows),
+        "wmux": sorted(wmux_pids),
+        "listeners": listeners,
+    }
+
+
+def _wmux_port_owners_powershell(timeout=25):
     import bridge_process
     script = """
 $ErrorActionPreference = 'Stop'
@@ -445,7 +577,19 @@ $listeners = @(Get-NetTCPConnection -State Listen | Where-Object {
 } | Select-Object LocalPort,OwningProcess)
 @{ok=$true; windows=$windows; wmux=@($apps.Id); listeners=$listeners} | ConvertTo-Json -Depth 3 -Compress
 """
-    return bridge_process._envelope(bridge_process._powershell(script, 10))
+    try:
+        return bridge_process._envelope(bridge_process._powershell(script, timeout))
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Wmux 端口归属查询超时（{timeout} 秒）") from exc
+
+
+def _wmux_port_owners():
+    if os.name != "nt":
+        return None
+    try:
+        return _wmux_port_owners_win32()
+    except Exception:
+        return _wmux_port_owners_powershell(timeout=25)
 
 
 def _wmux_claimed_ports(claims):
@@ -562,6 +706,44 @@ def enable_autonomy(workspace_id):
     return result
 
 
+def _format_autonomy_error(exc):
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"端口或进程查询超时（{exc.timeout} 秒）"
+    return str(exc)
+
+
+def _autonomy_error_retryable(exc):
+    if isinstance(exc, ValueError):
+        return False
+    msg = str(exc)
+    if any(mark in msg for mark in ("缺少原生 deck.mode", "Wmux Autonomy 开启未取得设置回执", "invalid workspace id")):
+        return False
+    return True
+
+
+def enable_autonomy_with_retry(workspace_id, *, retries=3, backoff=(1.0, 2.0, 3.0),
+                               cancelled=None, on_retry=None):
+    last_exc = None
+    for attempt in range(retries + 1):
+        if cancelled and cancelled():
+            raise RuntimeError("启动已让位给待处理的控制命令")
+        try:
+            return enable_autonomy(workspace_id)
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= retries or not _autonomy_error_retryable(exc):
+                raise
+            delay = backoff[min(attempt, len(backoff) - 1)] if backoff else 1.0
+            if on_retry:
+                on_retry(attempt + 1, retries, exc, delay)
+            deadline = time.monotonic() + delay
+            while (remaining := deadline - time.monotonic()) > 0:
+                if cancelled and cancelled():
+                    raise RuntimeError("启动已让位给待处理的控制命令")
+                time.sleep(min(0.25, remaining))
+    raise last_exc
+
+
 def send_command(pty, workspace_id, command):
     """A shell receives one printable line. Only a successful write gets Enter."""
     if not command.strip() or re.search(r"[\x00-\x1f\x7f-\x9f]|\[20[01]~", command):
@@ -625,7 +807,7 @@ def spawn(name, cmd="ccp", cwd=None, shell_init="bash", *, resume=None, cancelle
     try:
         autonomy = enable_autonomy(ws_id)
     except Exception as exc:
-        raise WmuxLaunchPending(pending, f"工作区已保留，正在等待 Autonomy 设置就绪：{exc}") from exc
+        raise WmuxLaunchPending(pending, f"工作区已保留，正在等待 Autonomy 设置就绪：{_format_autonomy_error(exc)}") from exc
     pty = _wait_first_pty(ws_id, **({'cancelled': cancelled} if cancelled else {}))
     pending["pty"] = pty
     if not pty:

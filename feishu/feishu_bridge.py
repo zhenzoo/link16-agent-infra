@@ -2212,9 +2212,11 @@ def stop_codex_session(bot):
             return status
 
 
-def ensure_session(bot):
+def ensure_session(bot, *, retry_pending=False):
     """跨进程串行地复用或创建 bot 会话，防两个外部触发器同时 spawn。"""
     with bridge_injection.injection_lock(STATE_DIR, "ensure-session", bot["name"]):
+        if retry_pending:
+            return _ensure_with_pending_retry_unlocked(bot)
         return _ensure_session_unlocked(bot)
 
 
@@ -2280,9 +2282,156 @@ def _wait_codex_route(bot, proxy):
     return False
 
 
+PENDING_LAUNCH_RETRY_BACKOFF = (1.5, 3.0, 4.0, 5.0)
+PENDING_LAUNCH_RECREATE_AFTER = 2
+
+
+def _summarize_pending_launch_reason(exc):
+    text = str(exc or "").strip()
+    if "Autonomy" in text:
+        if "端口" in text or "powershell" in text.lower() or "超时" in text:
+            return "Autonomy 端口探测超时"
+        if "0 个" in text:
+            return "Wmux 设置窗口暂未就绪"
+        if "未唯一就绪" in text:
+            return "Wmux 设置窗口尚未唯一就绪"
+        return "Autonomy 设置暂未就绪"
+    if "等待终端 pty" in text:
+        return "终端窗口暂未就绪"
+    if "shell 未就绪" in text:
+        return "终端 Shell 暂未就绪"
+    if "旧工作区尚未确认关闭" in text:
+        return "旧工作区关闭确认中"
+    return text[:80] or "启动准备暂未就绪"
+
+
+def _pending_launch_retryable(exc):
+    if isinstance(exc, bridge_inbox.StartupCancelled):
+        return False
+    text = str(exc or "")
+    non_retryable = (
+        "缺少原生 deck.mode",
+        "Wmux Autonomy 开启未取得设置回执",
+        "invalid workspace id",
+        "待启动工作区的账号已变化",
+    )
+    return not any(mark in text for mark in non_retryable)
+
+
+def _sleep_with_cancel(bot, seconds):
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        _check_startup_cancelled(bot)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.25, remaining))
+
+
+def _safe_close_unlaunched_pending_workspace(bot, expected_startup_id):
+    if not expected_startup_id:
+        return False
+    name = bot["name"]
+    rec = load_session(name) or {}
+    pending = rec.get("pending_launch")
+    if not isinstance(pending, dict):
+        return False
+    ws_id = pending.get("workspace_id")
+    if not ws_id or pending.get("startup_id") != expected_startup_id:
+        return False
+    try:
+        expected_profile = agent_runtime.profile_name(bot, required=True)
+    except Exception:
+        return False
+    if rec.get("profile") and rec.get("profile") != expected_profile:
+        return False
+    cur_fp = wmux_session.daemon_fingerprint()
+    if rec.get("daemon_fp") and cur_fp and rec.get("daemon_fp") != cur_fp:
+        return False
+    ws = wmux_session._ws(ws_id)
+    if ws is not None:
+        try:
+            wmux_session.close(ws_id)
+        except Exception:
+            ptys = list(ws.get("ptyIds") or [])
+            if ptys and not all(wmux_session.shell_tree_idle(p) for p in ptys):
+                return False
+            try:
+                wmux_session.close(ws_id, force=True)
+            except Exception:
+                return False
+    _merge_session(name, {
+        "workspace_id": None,
+        "pty": None,
+        "pending_launch": None,
+        "runtime_processes": None,
+    })
+    return True
+
+
+def _ensure_with_pending_retry_unlocked(bot):
+    name = bot["name"]
+    progress = bot.get("_update_progress")
+    backoff = PENDING_LAUNCH_RETRY_BACKOFF
+    max_retries = len(backoff)
+    last_exc = None
+    for attempt in range(max_retries + 1):
+        _check_startup_cancelled(bot)
+        try:
+            return _ensure_session_unlocked(bot)
+        except bridge_inbox.StartupCancelled:
+            raise
+        except bridge_inbox.RetryableHandoffError as exc:
+            last_exc = exc
+            if not _pending_launch_retryable(exc):
+                raise
+            rec = load_session(name) or {}
+            pending = rec.get("pending_launch") if isinstance(rec.get("pending_launch"), dict) else {}
+            startup_id = pending.get("startup_id")
+            reason = _summarize_pending_launch_reason(exc)
+            if attempt >= max_retries:
+                cleaned = _safe_close_unlaunched_pending_workspace(bot, startup_id)
+                tail = "已清理未启动的空工作区" if cleaned else "空工作区仍保留待后续复用或关闭"
+                raise RuntimeError(
+                    f"自动重试 {max_retries} 次后仍未就绪（{reason}），{tail}"
+                ) from exc
+            recreate = False
+            if startup_id and attempt == PENDING_LAUNCH_RECREATE_AFTER:
+                recreate = _safe_close_unlaunched_pending_workspace(bot, startup_id)
+                if not recreate:
+                    raise RuntimeError(
+                        f"自动重试第 {attempt + 1} 次前无法确认关闭空工作区，已停止重试（{reason}）"
+                    ) from exc
+            blog(
+                name,
+                f"🔁 启动等待自动重试 {attempt + 1}/{max_retries}：{reason}"
+                + ("（已清理空工作区重建）" if recreate else "（保留同一工作区）"),
+            )
+            if progress:
+                progress({
+                    "status": "launch_retry",
+                    "attempt": attempt + 1,
+                    "max_attempts": max_retries,
+                    "reason": reason,
+                    "recreate": recreate,
+                })
+            _sleep_with_cancel(bot, backoff[attempt])
+            after_sleep = load_session(name) or {}
+            if after_sleep.get("pty") and not after_sleep.get("pending_launch"):
+                raise RuntimeError("重试等待期间会话已被其他流程接管，已停止重复启动") from exc
+            if (after_sleep.get("profile")
+                    and after_sleep.get("profile") != agent_runtime.profile_name(bot, required=True)):
+                raise RuntimeError("重试等待期间账号已变化，已停止重复启动") from exc
+    raise last_exc
+
+
+def ensure_session_with_retry(bot):
+    return ensure_session(bot, retry_pending=True)
+
+
 def _new_session_unlocked(bot):
     try:
-        return _ensure_session_unlocked(bot)
+        return _ensure_with_pending_retry_unlocked(bot)
     except _CodexRouteUnavailable as exc:
         proxy = network_route.proxy_url()
         if not proxy or not network_route._is_loopback_proxy(proxy):
@@ -2304,7 +2453,7 @@ def _new_session_unlocked(bot):
             raise
         _check_startup_cancelled(bot)
         blog(name, "ChatGPT 连续两次连通，重新启动一次 Codex 空会话")
-        return _ensure_session_unlocked(bot)
+        return _ensure_with_pending_retry_unlocked(bot)
 
 
 def replace_session(bot, defaults, *, create=False):
@@ -5010,7 +5159,7 @@ def _run_bot(bot_name=None):
                                              "jsonl": None, "daemon_fp": None})   # 只清 runtime 指针·留账号与目录
                 _record_handoff_attempt(bot["name"], pack, "pending")
                 try:
-                    ws2, pty2, _created, _new_jsonl = await asyncio.to_thread(ensure_session, bot)   # ③ 主动起
+                    ws2, pty2, _created, _new_jsonl = await asyncio.to_thread(ensure_session, bot, retry_pending=True)
                 except Exception as _e:                                    # noqa: BLE001
                     _record_handoff_attempt(bot["name"], pack, "failed", str(_e))
                     await reply(
@@ -5054,10 +5203,16 @@ def _run_bot(bot_name=None):
                 durable_inbox.cancel_before(inbound_id)
                 bridge_outbox.pending_clear(str(STATE_DIR), bot["name"])
                 await reply(chat_id, f"🆕 正在结束旧会话并释放占用，再用默认账号 `{default_account()}` · 默认目录 `{default_cwd(bot)}` 起全新空会话（**不注入任何文本**）")
+                prev_ws = (load_session(bot["name"]) or {}).get("workspace_id")
                 try:
                     await asyncio.to_thread(replace_session, bot, account_default, create=True)
+                except bridge_inbox.StartupCancelled:
+                    await reply(chat_id, "⏹️ 本次新建已让位给新的控制命令。"); return
                 except Exception as e:
-                    await reply(chat_id, f"❌ 新建未完成：{str(e)[:200]}（旧会话未成功关闭时不会继续新建；启动现场可用 /screen 查看）"); return
+                    cur_ws = (load_session(bot["name"]) or {}).get("workspace_id")
+                    if prev_ws and cur_ws == prev_ws:
+                        await reply(chat_id, f"❌ 新建未完成：{str(e)[:200]}（旧会话未成功关闭，未继续新建；可用 /screen 查看）"); return
+                    await reply(chat_id, f"❌ 新建未完成：{str(e)[:200]}（可用 /screen 查看现场，或直接重新发 /new）"); return
                 await reply(chat_id, f"✅ 全新的 {agent_runtime.display_name(bot)} 已就绪·空的（没注入任何文本·账号+目录已回名册默认）——现在直接发消息就注入进去"); return
             if cmd == "/cd":
                 cur = await asyncio.to_thread(current_cwd, bot)
