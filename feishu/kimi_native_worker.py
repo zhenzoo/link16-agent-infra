@@ -258,6 +258,7 @@ class WireObserver:
                             self.state_dir, self.bot, route, session=self.session,
                             now=route["started_at"], turn_key=route["turn_key"],
                             metadata={"workline_gate": route["workline_gate"]} if route.get("workline_gate") else None,
+                            preserve_higher_priority=True,
                         )
                 # Timed notices have no source Wire row. Reinsert the durable
                 # notices immediately after their request to reconstruct ACK IDs
