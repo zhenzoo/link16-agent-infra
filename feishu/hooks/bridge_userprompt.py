@@ -88,6 +88,7 @@ def main():
         active = turn_delivery_guard.activate(
             sd, bot, route, session=session,
             metadata={"workline_gate": session_work.GATE_CONTRACT} if gate_on else None,
+            preserve_higher_priority=True,
         )
         if gate_on:
             session_work.begin_turn(

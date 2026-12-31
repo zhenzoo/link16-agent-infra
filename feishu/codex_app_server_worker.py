@@ -274,8 +274,37 @@ class MilestoneObserver:
         self.accumulator = MilestoneAccumulator()
         self.final_event_ids: set[str] = set()
         self.delivered_turn_keys: set[str] = set()
+        self.root_turn_routes: dict[str, dict] = {}
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _effective_route(self, root_turn: str | None) -> dict | None:
+        loaded = _load_route(self.state_dir, self.bot)
+        if not root_turn:
+            return loaded
+        pinned = self.root_turn_routes.get(root_turn)
+        if isinstance(loaded, dict):
+            loaded_prio = turn_delivery_guard.route_priority(loaded)
+            pinned_prio = turn_delivery_guard.route_priority(pinned) if isinstance(pinned, dict) else 0
+            if (isinstance(pinned, dict)
+                    and pinned_prio > loaded_prio
+                    and turn_delivery_guard.is_passive_a2a(loaded)):
+                return dict(pinned)
+            if loaded_prio > pinned_prio or (not turn_delivery_guard.is_passive_a2a(loaded) and loaded.get("active") is True):
+                snapshot = {
+                    **turn_delivery_guard.public_route(loaded),
+                    "active": True,
+                }
+                for key in ("turn_key", "workline_gate", "internal_wakeup"):
+                    if loaded.get(key) is not None:
+                        snapshot[key] = loaded[key]
+                self.root_turn_routes[root_turn] = snapshot
+                if len(self.root_turn_routes) > 32:
+                    oldest = next(iter(self.root_turn_routes))
+                    self.root_turn_routes.pop(oldest, None)
+        elif isinstance(pinned, dict):
+            return dict(pinned)
+        return loaded
 
     def start(self):
         self.thread.start()
@@ -388,7 +417,7 @@ class MilestoneObserver:
             event_id = str(event.get("event_id") or "")
             if event_id and event_id in self.final_event_ids:
                 return
-            active_route = _load_route(self.state_dir, self.bot)
+            active_route = self._effective_route(event.get("turn"))
             pub_route = turn_delivery_guard.public_route(active_route) if isinstance(active_route, dict) else None
             raw_final = str((event.get("payload") or {}).get("text") or "").strip()
             tk = str((active_route or {}).get("turn_key") or "")
@@ -456,7 +485,7 @@ class MilestoneObserver:
         if self.accumulator.apply(event):
             record = self.accumulator.progress_record(
                 session=self.root_thread,
-                route=_load_route(self.state_dir, self.bot),
+                route=self._effective_route(event.get("turn")),
             )
             record["ts"] = int(time.time())
             _append_jsonl(outbox, record)

@@ -957,11 +957,15 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
     state = {turn,steps,usage,seg_start,cur_mid,flushed,last_flush,sent}。返回动作数。"""
     n = 0
 
+    _PROGRESS_LINT_EXEMPT = ("LIST.NO_HIERARCHY ", "LIST.FLAT_STACK ")
+
     def rejected(record, text):
         clean = a2a_anti_loop.strip_bridge_footer(text)
         if not clean:
             return False
         issues = list(text_problems(clean))
+        if record.get("kind") == "progress":
+            issues = [item for item in issues if not str(item).startswith(_PROGRESS_LINT_EXEMPT)]
         if bot_name and record.get("kind") == "answer":
             issues.extend(zero_seat_report_problems(clean, bot=bot_name, route=record.get("route")))
         if not issues:
@@ -970,6 +974,23 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
             raise ValueError("text-lint\n" + "\n".join(issues[:12]))
         on_text_rejected(record, issues)
         return True
+
+    def progress_rejected(record):
+        steps_list = record.get("steps")
+        if not steps_list:
+            return rejected(record, str(record.get("label") or ""))
+        acked = state.get("v2_acked") or {} if record.get("contract") == "milestone-v1" else {}
+        for step in steps_list:
+            if not isinstance(step, dict) or step.get("kind") == "tool":
+                continue
+            eid = str(step.get("event_id") or "")
+            rev = int(step.get("revision") or 0)
+            if eid and eid in acked and int(acked.get(eid) or 0) >= rev:
+                continue
+            lbl = str(step.get("label") or "").strip()
+            if lbl and rejected(record, lbl):
+                return True
+        return False
 
     def _result(result):
         if isinstance(result, dict):
@@ -1573,9 +1594,7 @@ async def drain_batch(recs, *, new_card, edit_card, send_plain, state, coalesce_
             if on_ask:
                 on_ask(questions, key, r.get("session"))
         elif kind == "progress":
-            visible = "\n\n".join(str(step.get("label") or "") for step in r.get("steps") or []
-                                  if step.get("kind") != "tool")
-            if rejected(r, visible or str(r.get("label") or "")):
+            if progress_rejected(r):
                 continue
             if r.get("contract") == "milestone-v1":
                 turn = r.get("root_turn") or r.get("turn")
