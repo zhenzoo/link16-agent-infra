@@ -216,6 +216,41 @@ class AgentProfileTests(unittest.TestCase):
         self.assertNotIn("CLAUDE_CONFIG_DIR", codex)
         self.assertNotIn("CLAUDE_CODE_CHILD_SESSION", codex)
 
+    def test_kimi_launch_and_update_bypass_proxy_only_for_official_domains(self):
+        with patch.object(agent_runtime, "_require_profile_available"), \
+                patch.dict(agent_runtime.os.environ, {"NO_PROXY": "localhost,internal.example"}, clear=False):
+            kimi = agent_runtime.standalone_worker_cmd("kp", auto_update=True)
+            codex = agent_runtime.standalone_worker_cmd("cxp", auto_update=True)
+        expected = "localhost,internal.example,kimi.com,.kimi.com,moonshot.cn,.moonshot.cn"
+        self.assertEqual(kimi.count(f'NO_PROXY="{expected}"'), 2)
+        self.assertEqual(kimi.count(f'no_proxy="{expected}"'), 2)
+        self.assertNotIn("NO_PROXY=", codex)
+        self.assertNotIn("no_proxy=", codex)
+
+    def test_kimi_no_proxy_matrix_is_idempotent_and_preserves_existing_routes(self):
+        cases = (
+            {},
+            {"NO_PROXY": "localhost,internal.example"},
+            {"no_proxy": "127.0.0.1,.kimi.com"},
+            {
+                "NO_PROXY": "localhost,KIMI.COM,internal.example",
+                "no_proxy": "127.0.0.1,kimi.com,.moonshot.cn",
+            },
+        )
+        for base in cases:
+            with self.subTest(base=base):
+                first = agent_runtime.kimi_network_env(base)
+                second = agent_runtime.kimi_network_env(first)
+                self.assertEqual(first, second)
+                entries = first["NO_PROXY"].split(",")
+                self.assertEqual(len(entries), len({item.lower() for item in entries}))
+                lowered = {item.lower() for item in entries}
+                for domain in agent_runtime.KIMI_DIRECT_DOMAINS:
+                    self.assertIn(domain, lowered)
+                for existing in ("localhost", "127.0.0.1", "internal.example"):
+                    if any(existing in value for value in base.values()):
+                        self.assertIn(existing, entries)
+
     def test_only_interactive_launch_commands_run_the_update_entry(self):
         for profile in ("ccp", "cxp", "kp"):
             with self.subTest(profile=profile), \

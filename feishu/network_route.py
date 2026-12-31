@@ -319,14 +319,16 @@ def _sync_system_proxy(old_port, new_port):
                 ctypes.windll.wininet.InternetSetOptionW(None, option, None, 0)
 
 
-def ensure_agent_proxy(*, apply=False, expected=None, probe_url="https://www.gstatic.com/generate_204"):
-    """Bounded repair of the configured local terminal proxy, without model access.
+def ensure_agent_proxy(*, apply=False, expected=None, probe_url="https://www.gstatic.com/generate_204", runtime=None):
+    """Bounded repair for runtimes that require the configured local proxy.
 
     Healthy listeners are left alone. An absent client may be launched once per
     outage; a live compatible core may have its port aligned once per process.
     No process is killed, no subscription/node is changed, and no app settings
     file is edited behind its GUI. Failed verification rolls the runtime port back.
     """
+    if runtime == "kimi":
+        return {"status": "not_required", "runtime": "kimi"}
     expected = _normalize_proxy(expected or proxy_url())
     if os.name != "nt" or not expected or not _is_loopback_proxy(expected):
         return {"status": "unmanaged"}

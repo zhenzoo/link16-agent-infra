@@ -96,6 +96,47 @@ class AgentProxyRecoveryTests(unittest.TestCase):
     def saved(self):
         return json.loads((self.root / "agent-proxy-recovery.json").read_text(encoding="utf-8"))
 
+    def test_kimi_never_requires_or_repairs_a_local_proxy(self):
+        result = nr.ensure_agent_proxy(apply=True, expected=self.EXPECTED, runtime="kimi")
+        self.assertEqual(result, {"status": "not_required", "runtime": "kimi"})
+        self.listening.assert_not_called()
+        self.query.assert_not_called()
+        self.request.assert_not_called()
+        self.sync.assert_not_called()
+        self.launch.assert_not_called()
+        self.assertFalse((self.root / "agent-proxy-recovery.json").exists())
+
+    def test_kimi_bypass_is_stable_under_concurrent_proxy_outages(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.port = 0
+        self.rows = []
+        self.listening.side_effect = TimeoutError
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            results = list(pool.map(
+                lambda _: nr.ensure_agent_proxy(
+                    apply=True, expected=self.EXPECTED, runtime="kimi"
+                ),
+                range(256),
+            ))
+        self.assertTrue(all(row == {"status": "not_required", "runtime": "kimi"} for row in results))
+        self.listening.assert_not_called()
+        self.query.assert_not_called()
+        self.request.assert_not_called()
+        self.sync.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_overseas_runtimes_keep_the_historical_port_repair_path(self):
+        for runtime in ("claude", "codex", "agy"):
+            with self.subTest(runtime=runtime):
+                result = nr.ensure_agent_proxy(
+                    apply=False, expected=self.EXPECTED, runtime=runtime
+                )
+                self.assertEqual(result["status"], "would_align")
+                self.assertEqual(self.port, 7890)
+        self.sync.assert_not_called()
+        self.launch.assert_not_called()
+
     def test_dry_run_does_not_mutate_port_or_launch(self):
         self.assertEqual(self.run_repair(False)["status"], "would_align")
         self.assertEqual(self.port, 7890)

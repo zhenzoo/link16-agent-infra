@@ -17,7 +17,7 @@ read_when:
   - 新增账号 / 新增 worker 接入
   - 出现「起错号」「串账号」类症状
   - 改动 agent_runtime.py 或 agent_profile_cli.py
-last_reviewed: 2026-11-12
+last_reviewed: 2026-12-31
 ---
 # ARCH-120 · Agent Profile 运行档案与 worker 继承
 
@@ -426,7 +426,8 @@ Codex/Kimi runtime 适配、最小目标特例和不可复制的派生/私密状
 - 私人入口治理的 Kimi 模板注入同一 Claude 母版沟通段；生成目标为 registry home 下的 `AGENTS.md`。
   治理脚本与 launcher 必须解析同一个 effective registry，不能各自管理 committed 与 local 两份名单。
 - 飞书 `/account` 可显式选择已注册的 Kimi profile。额度状态保持 unknown；未验收可靠额度接口前，自动选号不选择 Kimi。
-- `worker_cmd()` 启动 `kimi_native_worker.py`，后者启动官方原生 TUI 和独立观察子进程；沿用现有桥注入、路由、outbox、卡片与 durable ACK，不复制发送引擎。
+- `worker_cmd()` 启动 `kimi_native_worker.py`，后者启动官方原生 TUI 和独立观察子进程。沿用现有桥注入、路由、outbox、卡片与 durable ACK，不复制发送引擎。
+- Kimi 官方认证与 API 域名由 `standalone_worker_cmd()` 和 `auto_update_prefix()` 合并进现有 `NO_PROXY`，保留内网与其他排除项。桥在投递前调用 `ensure_agent_proxy(runtime="kimi")` 直接返回 `not_required`，不启动 VPN、不改代理端口。Claude、Codex、AGY 仍执行原代理检查与有限恢复。
 - 所有注入来源共用 Kimi 状态规则：`bridge_activity=active` 时直接发送 Ctrl+S 的增强键盘 CSI-u 序列 `\x1b[115;5u`，把新输入 steer 进当前回合，不先按 `Enter` 入队；`idle` / `waiting` / `unknown` 只按 `Enter`。Codex 与 Claude 不发送 `Ctrl+S`。
 
 ### 11.1 会话与观察者身份

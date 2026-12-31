@@ -107,6 +107,27 @@ def _unset_shell_env(keys) -> str:
     return ("unset " + " ".join(safe) + "; ") if safe else ""
 
 
+KIMI_DIRECT_DOMAINS = ("kimi.com", ".kimi.com", "moonshot.cn", ".moonshot.cn")
+
+
+def kimi_network_env(base=None) -> dict[str, str]:
+    source = os.environ if base is None else base
+    entries = []
+    seen = set()
+    for key in ("NO_PROXY", "no_proxy"):
+        for value in str(source.get(key) or "").split(","):
+            value = value.strip()
+            if value and value.lower() not in seen:
+                entries.append(value)
+                seen.add(value.lower())
+    for domain in KIMI_DIRECT_DOMAINS:
+        if domain not in seen:
+            entries.append(domain)
+            seen.add(domain)
+    value = ",".join(entries)
+    return {"NO_PROXY": value, "no_proxy": value}
+
+
 @dataclass(frozen=True)
 class RuntimeSpec:
     name: str
@@ -1074,7 +1095,10 @@ def codex_saved_model_args(codex_home, cwd) -> list[str]:
 
 def auto_update_prefix(profile: ProfileSpec, project: Path) -> str:
     script = Path(project) / "feishu" / "agent_update.py"
-    return f"python {_q(script.as_posix())} ensure --profile {_q(profile.name)} && "
+    network = ""
+    if profile.runtime == "kimi":
+        network = " ".join(f"{key}={_q(value)}" for key, value in kimi_network_env().items()) + " "
+    return f"{network}python {_q(script.as_posix())} ensure --profile {_q(profile.name)} && "
 
 
 def standalone_worker_cmd(
@@ -1098,6 +1122,8 @@ def standalone_worker_cmd(
         if key in env and str(value) != env[key]:
             raise ValueError(f"不能通过 extra_env 覆盖 {key}")
         env[str(key)] = str(value)
+    if profile.runtime == "kimi":
+        env.update(kimi_network_env({**os.environ, **env}))
     if os.name == "nt" and provider_args:
         # Git Bash otherwise rewrites a native slash command such as /model
         # into <Git install>/model, even when shell-quoted. Provider argv is

@@ -5507,7 +5507,11 @@ def _run_bot(bot_name=None):
                     await asyncio.to_thread(clear_cd_pending, bot["name"])
                 peer_route = None
                 try:
-                    network = await asyncio.to_thread(network_route.ensure_agent_proxy, apply=True)
+                    network = await asyncio.to_thread(
+                        network_route.ensure_agent_proxy,
+                        apply=True,
+                        runtime=agent_runtime.runtime_name(bot),
+                    )
                     if network.get("status") == "recovered":
                         blog(bot["name"], network["detail"])
                     rec = load_session(bot["name"])

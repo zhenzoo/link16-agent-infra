@@ -262,7 +262,13 @@ def test_pre_routing_ensure_session_failure_raises_non_retryable_not_peer_route_
     monkeypatch.setattr(fb, "_reuse_check", lambda *_a: (False, False, "无会话记录"))
     monkeypatch.setattr(fb, "current_cwd", lambda *_a: str(tmp_path))
     monkeypatch.setattr(fb, "ensure_session", Mock(side_effect=RuntimeError("模拟启动未完成")))
-    monkeypatch.setattr(fb.network_route, "ensure_agent_proxy", lambda apply=True: {"status": "ok"})
+    def proxy_ok(apply=True, runtime=None, **_kw):
+        captured["proxy_runtime"] = runtime
+        if runtime == "kimi":
+            return {"status": "not_required", "runtime": "kimi"}
+        return {"status": "ok"}
+
+    monkeypatch.setattr(fb.network_route, "ensure_agent_proxy", proxy_ok)
     monkeypatch.setattr(fb.bridge_inbox, "consume", fake_consume)
     monkeypatch.setattr(bridge_inbox_channel, "DurableFeishuChannel", FakeChannel)
     monkeypatch.setattr(bridge_inbox_channel, "install_fast_ssl_cafile_loader", lambda: None)
@@ -274,6 +280,7 @@ def test_pre_routing_ensure_session_failure_raises_non_retryable_not_peer_route_
     assert "模拟启动未完成" in str(captured["exc"])
     assert any("❌ 启动失败：模拟启动未完成" in text for _, text, _ in sent_cards)
     assert not any("准备步骤失败" in text for _, text, _ in sent_cards)
+    assert captured["proxy_runtime"] == {"ccp": "claude", "cxp": "codex", "kp": "kimi", "agy": "agy"}[profile]
 
 
 @pytest.mark.parametrize(
@@ -450,7 +457,7 @@ def test_dm_cold_start_proxy_egress_down_alerts_network_proxy_fault_without_spaw
     monkeypatch.setattr(
         fb.network_route,
         "ensure_agent_proxy",
-        lambda apply=True: {"status": "listening", "proxy": "http://127.0.0.1:7897"},
+        lambda apply=True, **_kw: {"status": "listening", "proxy": "http://127.0.0.1:7897"},
     )
     monkeypatch.setattr(
         fb.network_route,
